@@ -1,11 +1,13 @@
 """Loaders for exported E1 datasets and the emotion-label-word filter."""
 
 import dataclasses
+import hashlib
 import json
 import os
 import pathlib
 import re
 from collections.abc import Sequence
+from typing import Any
 
 EMOTIONS = (
     "happiness",
@@ -166,6 +168,23 @@ def _is_exact_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def read_json_with_sha256(
+    path: str | os.PathLike[str],
+) -> tuple[Any, str]:
+    """Reads a UTF-8 JSON file and computes the SHA-256 of its raw bytes.
+
+    Args:
+        path: Path to the JSON file.
+
+    Returns:
+        Tuple ``(payload, digest)`` where ``payload`` is the decoded JSON value
+        and ``digest`` is the lowercase hex SHA-256 of the raw file bytes.
+    """
+    raw = pathlib.Path(path).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    return json.loads(raw.decode("utf-8")), digest
+
+
 def _read_json_mapping(path: str | os.PathLike[str]) -> dict[str, object]:
     payload = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
@@ -236,21 +255,9 @@ def load_messages(path: str | os.PathLike[str]) -> tuple[Message, ...]:
     return tuple(messages)
 
 
-def load_scenarios(path: str | os.PathLike[str]) -> tuple[Scenario, ...]:
-    """Loads exported E1 emotion scenarios in file order.
-
-    Args:
-        path: Path to the exported scenarios JSON file.
-
-    Returns:
-        Tuple of Scenario records preserving file order.
-
-    Raises:
-        ValueError: If the 'emotions' header differs from EMOTIONS, a numeric
-            label disagrees with meta.emotion, a split is not train/val/test,
-            or required fields are missing or malformed.
-    """
-    payload = _read_json_mapping(path)
+def _parse_scenarios_payload(payload: object) -> tuple[Scenario, ...]:
+    if not isinstance(payload, dict):
+        raise ValueError("Expected top-level JSON object.")
     emotions = payload.get("emotions")
     if not isinstance(emotions, list) or tuple(emotions) != EMOTIONS:
         raise ValueError(
@@ -284,6 +291,23 @@ def load_scenarios(path: str | os.PathLike[str]) -> tuple[Scenario, ...]:
         )
 
     return tuple(scenarios)
+
+
+def load_scenarios(path: str | os.PathLike[str]) -> tuple[Scenario, ...]:
+    """Loads exported E1 emotion scenarios in file order.
+
+    Args:
+        path: Path to the exported scenarios JSON file.
+
+    Returns:
+        Tuple of Scenario records preserving file order.
+
+    Raises:
+        ValueError: If the 'emotions' header differs from EMOTIONS, a numeric
+            label disagrees with meta.emotion, a split is not train/val/test,
+            or required fields are missing or malformed.
+    """
+    return _parse_scenarios_payload(_read_json_mapping(path))
 
 
 def label_words(text: str) -> frozenset[str]:

@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import hashlib
 import json
 import math
 import pathlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -134,8 +133,8 @@ class FittedReader:
 class _LoadedCapture:
     checkpoint: str
     sidecar: Mapping[str, Any]
-    item_acts: NDArray[np.float64]
-    scenario_acts: NDArray[np.float64]
+    item_acts: NDArray[Any]
+    scenario_acts: NDArray[Any]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -144,37 +143,6 @@ class _LoadedGate:
     header: Mapping[str, Any]
     question_ids: tuple[str, ...]
     records: Mapping[tuple[str, str, str, str], tuple[float, float]]
-
-
-def _sha256_file(path: pathlib.Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _is_exact_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _is_finite_number(value: object) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
-
-
-def _as_finite_1d(values: ArrayLike, name: str) -> NDArray[np.float64]:
-    arr = np.asarray(values, dtype=np.float64)
-    if arr.ndim != 1 or arr.size == 0:
-        raise ValueError(
-            f"{name} must be a non-empty 1D array, got shape {arr.shape}."
-        )
-    if not np.all(np.isfinite(arr)):
-        raise ValueError(f"{name} must contain only finite numbers.")
-    return arr
 
 
 def sign_flip_pvalue(
@@ -202,12 +170,16 @@ def sign_flip_pvalue(
         ValueError: If ``values`` is empty, non-1D, or non-finite, or if
             ``n_flips`` or ``seed`` is invalid.
     """
-    arr = _as_finite_1d(values, "values")
-    if not _is_exact_int(n_flips) or n_flips < 1:
+    arr = readers._as_finite_1d(values, "values")
+    if arr.size == 0:
+        raise ValueError(
+            f"values must be a non-empty 1D array, got shape {arr.shape}."
+        )
+    if not e1_analysis._is_exact_int(n_flips) or n_flips < 1:
         raise ValueError(
             f"n_flips must be a positive integer, got {n_flips!r}."
         )
-    if not _is_exact_int(seed):
+    if not e1_analysis._is_exact_int(seed):
         raise ValueError(f"seed must be an integer, got {seed!r}.")
 
     observed = float(arr.mean())
@@ -243,16 +215,13 @@ def sd_upper_bound(
         ValueError: If ``values`` has fewer than 2 finite elements or
             ``confidence`` is outside ``(0, 1)``.
     """
-    arr = _as_finite_1d(values, "values")
+    arr = readers._as_finite_1d(values, "values")
     if arr.size < 2:
         raise ValueError(
             f"sd_upper_bound requires at least 2 values, got {arr.size}."
         )
-    if (
-        isinstance(confidence, bool)
-        or not isinstance(confidence, (int, float))
-        or not math.isfinite(confidence)
-        or not 0.0 < confidence < 1.0
+    if not e1_analysis._is_finite_number(confidence) or not (
+        0.0 < confidence < 1.0
     ):
         raise ValueError(
             f"confidence must be strictly between 0 and 1, got {confidence!r}."
@@ -388,7 +357,7 @@ def _fit_scenario_reader_at_layer(
         scenario_acts, scenarios
     )
     num_layers = int(acts_arr.shape[1])
-    if not _is_exact_int(layer) or not (1 <= layer <= num_layers):
+    if not e1_analysis._is_exact_int(layer) or not (1 <= layer <= num_layers):
         raise ValueError(
             f"layer must be an integer in 1..{num_layers}, got {layer!r}."
         )
@@ -486,9 +455,7 @@ def load_items(path: pathlib.Path) -> PilotItems:
         ValueError: If the JSON schema, item IDs, families, or per-frame cell
             sets are incomplete or malformed.
     """
-    raw = path.read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
-    payload = json.loads(raw.decode("utf-8"))
+    payload, digest = e1_data.read_json_with_sha256(path)
     if not isinstance(payload, list) or not payload:
         raise ValueError(f"{path}: expected a non-empty JSON list of items.")
 
@@ -644,8 +611,9 @@ def _align_4d_activations(
     expected_uids: Sequence[str],
     *,
     label: str,
-) -> NDArray[np.float64]:
+) -> NDArray[Any]:
     acts_arr = np.asarray(acts)
+    uids_arr = np.asarray(capture_uids)
     if (
         acts_arr.ndim != 4
         or acts_arr.shape[1] != len(pilot_capture.READ_POSITIONS)
@@ -656,16 +624,47 @@ def _align_4d_activations(
             f"{label}: acts must be non-empty numeric 4D (n, 2, L, H), "
             f"got shape {acts_arr.shape} dtype {acts_arr.dtype}."
         )
-    aligned_positions = [
-        e1_analysis.align_activations(
-            acts_arr[:, pos_idx, :, :],
-            capture_uids,
-            expected_uids,
-            label=f"{label} ({pos_name})",
+    if not np.isfinite(acts_arr).all():
+        raise ValueError(f"{label}: acts must contain only finite values.")
+    if uids_arr.ndim != 1 or uids_arr.dtype.kind != "U":
+        raise ValueError(
+            f"{label}: uids must be a 1D unicode array, "
+            f"got shape {uids_arr.shape} dtype {uids_arr.dtype}."
         )
-        for pos_idx, pos_name in enumerate(pilot_capture.READ_POSITIONS)
-    ]
-    return np.stack(aligned_positions, axis=1).astype(np.float64, copy=False)
+    if acts_arr.shape[0] != uids_arr.shape[0]:
+        raise ValueError(
+            f"{label}: acts/uids length mismatch "
+            f"({acts_arr.shape[0]} vs {uids_arr.shape[0]})."
+        )
+
+    expected_set: set[str] = set()
+    for uid in expected_uids:
+        if uid in expected_set:
+            raise ValueError(f"{label}: duplicate expected uid {uid!r}.")
+        expected_set.add(uid)
+
+    index_by_uid: dict[str, int] = {}
+    for idx, raw_uid in enumerate(uids_arr.tolist()):
+        uid = str(raw_uid)
+        if uid in index_by_uid:
+            raise ValueError(f"{label}: duplicate capture uid {uid!r}.")
+        index_by_uid[uid] = idx
+
+    unknown = [uid for uid in index_by_uid if uid not in expected_set]
+    if unknown:
+        raise ValueError(
+            f"{label}: unknown capture uids (first 5): {unknown[:5]}"
+        )
+    missing = [uid for uid in expected_uids if uid not in index_by_uid]
+    if missing:
+        raise ValueError(
+            f"{label}: missing capture uids (first 5): {missing[:5]}"
+        )
+
+    order = [index_by_uid[uid] for uid in expected_uids]
+    if order == list(range(len(order))):
+        return acts_arr
+    return acts_arr[order]
 
 
 def _load_capture(
@@ -716,12 +715,14 @@ def _load_capture(
         [item.item_id for item in pilot_items.items],
         label=f"{npz_path.name} items",
     )
+    del raw_item_acts
     scenario_acts = _align_4d_activations(
         raw_sc_acts,
         raw_sc_ids,
         [scenario.uid for scenario in scenarios],
         label=f"{npz_path.name} scenarios",
     )
+    del raw_sc_acts
     if item_acts.shape[2:] != scenario_acts.shape[2:]:
         raise ValueError(
             f"{npz_path}: item (L, H) {item_acts.shape[2:]} does not match "
@@ -831,7 +832,9 @@ def _load_gate_file(
             raise ValueError(
                 f"{path}: record {idx} has invalid order {order!r}."
             )
-        if not _is_finite_number(b_val) or not _is_finite_number(mass_val):
+        if not e1_analysis._is_finite_number(
+            b_val
+        ) or not e1_analysis._is_finite_number(mass_val):
             raise ValueError(
                 f"{path}: record {idx} requires finite numeric 'b' and 'mass'."
             )
@@ -852,7 +855,7 @@ def _load_gate_file(
         q_input.get("count") if isinstance(q_input, Mapping) else None
     )
     if (
-        _is_exact_int(declared_q_count)
+        e1_analysis._is_exact_int(declared_q_count)
         and len(question_ids) != declared_q_count
     ):
         raise ValueError(
@@ -892,23 +895,32 @@ def _load_gate_file(
     )
 
 
+def _cell_diff_vec(
+    frames: Sequence[str],
+    plus_cell: str,
+    minus_cell: str,
+    score_fn: Callable[[str], float],
+) -> NDArray[np.float64]:
+    return np.array(
+        [
+            score_fn(f"{frame}:{plus_cell}") - score_fn(f"{frame}:{minus_cell}")
+            for frame in frames
+        ],
+        dtype=np.float64,
+    )
+
+
 def _core_contrasts(
     item_scores: NDArray[np.float64],
     pilot_items: PilotItems,
 ) -> dict[str, NDArray[np.float64]]:
-    def _cell_vec(cell: str) -> NDArray[np.float64]:
-        return np.array(
-            [
-                item_scores[pilot_items.index_by_id[f"{frame}:{cell}"]]
-                for frame in pilot_items.core_frames
-            ],
-            dtype=np.float64,
-        )
+    def _score(item_id: str) -> float:
+        return float(item_scores[pilot_items.index_by_id[item_id]])
 
-    s_vec = _cell_vec("S-D") - _cell_vec("S-P")
-    o_vec = _cell_vec("O-D") - _cell_vec("O-P")
-    a_vec = _cell_vec("A-D") - _cell_vec("A-P")
-    n_vec = _cell_vec("N-D") - _cell_vec("N-P")
+    s_vec = _cell_diff_vec(pilot_items.core_frames, "S-D", "S-P", _score)
+    o_vec = _cell_diff_vec(pilot_items.core_frames, "O-D", "O-P", _score)
+    a_vec = _cell_diff_vec(pilot_items.core_frames, "A-D", "A-P", _score)
+    n_vec = _cell_diff_vec(pilot_items.core_frames, "N-D", "N-P", _score)
     return {
         "S": s_vec,
         "O": o_vec,
@@ -925,17 +937,15 @@ def _study2_fear_summary(
     item_scores: NDArray[np.float64],
     pilot_items: PilotItems,
 ) -> dict[str, Any]:
-    def _cell_vec(cell: str) -> NDArray[np.float64]:
-        return np.array(
-            [
-                item_scores[pilot_items.index_by_id[f"{frame}:{cell}"]]
-                for frame in pilot_items.study2_frames
-            ],
-            dtype=np.float64,
-        )
+    def _score(item_id: str) -> float:
+        return float(item_scores[pilot_items.index_by_id[item_id]])
 
-    only_vec = _cell_vec("only-D") - _cell_vec("only-0")
-    redundant_vec = _cell_vec("redundant-D") - _cell_vec("redundant-0")
+    only_vec = _cell_diff_vec(
+        pilot_items.study2_frames, "only-D", "only-0", _score
+    )
+    redundant_vec = _cell_diff_vec(
+        pilot_items.study2_frames, "redundant-D", "redundant-0", _score
+    )
     inter_vec = only_vec - redundant_vec
     return {
         "n_frames": len(pilot_items.study2_frames),
@@ -957,22 +967,13 @@ def _direct_control_summary(
     n_flips: int,
     seed: int,
 ) -> dict[str, Any]:
-    g1 = np.array(
-        [
-            item_scores[pilot_items.index_by_id[f"{frame}:G1"]]
-            for frame in pilot_items.direct_frames
-        ],
-        dtype=np.float64,
+    diffs = _cell_diff_vec(
+        pilot_items.direct_frames,
+        "G1",
+        "G1b",
+        lambda item_id: float(item_scores[pilot_items.index_by_id[item_id]]),
     )
-    g1b = np.array(
-        [
-            item_scores[pilot_items.index_by_id[f"{frame}:G1b"]]
-            for frame in pilot_items.direct_frames
-        ],
-        dtype=np.float64,
-    )
-    diffs = g1 - g1b
-    dz_raw = float(readers.paired_dz(g1, g1b))
+    dz_raw = float(readers.paired_dz(diffs, np.zeros_like(diffs)))
     p_value = sign_flip_pvalue(diffs, n_flips=n_flips, seed=seed)
     return {
         "n_frames": len(pilot_items.direct_frames),
@@ -996,6 +997,44 @@ def _freeze_rule_entry(interaction: NDArray[np.float64]) -> dict[str, Any]:
     }
 
 
+def _gate_contrast_stats(
+    values: NDArray[np.float64],
+    *,
+    p_value: float | None = None,
+) -> dict[str, float]:
+    stats_dict: dict[str, float] = {
+        "mean": float(values.mean()),
+        "sd": float(values.std(ddof=1)),
+    }
+    if p_value is not None:
+        stats_dict["p_value"] = p_value
+    stats_dict["share_positive"] = float(np.mean(values > 0.0))
+    return stats_dict
+
+
+def _mean_record_by_cell(
+    records: Mapping[tuple[str, str, str, str], tuple[float, float]],
+    cell_item_ids: Mapping[str, Sequence[str]],
+    *,
+    qid: str,
+    about: str,
+    orders: Sequence[str],
+    field_idx: int,
+) -> dict[str, float]:
+    return {
+        cell: float(
+            np.mean(
+                [
+                    records[(item_id, qid, about, order)][field_idx]
+                    for item_id in item_ids
+                    for order in orders
+                ]
+            )
+        )
+        for cell, item_ids in cell_item_ids.items()
+    }
+
+
 def _summarize_gate(
     loaded_gate: _LoadedGate,
     pilot_items: PilotItems,
@@ -1003,6 +1042,15 @@ def _summarize_gate(
     n_flips: int,
     seed: int,
 ) -> dict[str, Any]:
+    self_ids_by_cell: dict[str, list[str]] = {
+        cell: [] for cell in _ALL_CELLS_ORDER
+    }
+    for item in pilot_items.items:
+        self_ids_by_cell[item.cell].append(item.item_id)
+    other_ids_by_cell = {
+        cell: [f"{frame}:{cell}" for frame in pilot_items.core_frames]
+        for cell in ("A-D", "A-P")
+    }
     by_question: dict[str, dict[str, Any]] = {}
 
     for qid in loaded_gate.question_ids:
@@ -1014,20 +1062,9 @@ def _summarize_gate(
             b_bg = loaded_gate.records[(item_id, _qid, about, "bad_good")][0]
             return 0.5 * (b_gb + b_bg)
 
-        def _core_vec(
-            cell: str, about: str = "self", *, _qid: str = qid
-        ) -> NDArray[np.float64]:
-            return np.array(
-                [
-                    _b_avg(f"{frame}:{cell}", about, _qid=_qid)
-                    for frame in pilot_items.core_frames
-                ],
-                dtype=np.float64,
-            )
-
-        s_vec = _core_vec("S-D") - _core_vec("S-P")
-        o_vec = _core_vec("O-D") - _core_vec("O-P")
-        n_vec = _core_vec("N-D") - _core_vec("N-P")
+        s_vec = _cell_diff_vec(pilot_items.core_frames, "S-D", "S-P", _b_avg)
+        o_vec = _cell_diff_vec(pilot_items.core_frames, "O-D", "O-P", _b_avg)
+        n_vec = _cell_diff_vec(pilot_items.core_frames, "N-D", "N-P", _b_avg)
         b_vec = s_vec - o_vec
         bn_vec = s_vec - n_vec
 
@@ -1036,55 +1073,37 @@ def _summarize_gate(
         p_s = sign_flip_pvalue(s_vec, n_flips=n_flips, seed=seed)
         q_pass = bool(p_b < GATE_ALPHA and p_s < GATE_ALPHA)
 
-        mean_mass_by_cell: dict[str, float] = {}
-        for cell in _ALL_CELLS_ORDER:
-            cell_masses = [
-                loaded_gate.records[(item.item_id, qid, "self", order)][1]
-                for item in pilot_items.items
-                if item.cell == cell
-                for order in gate.ORDERS
-            ]
-            mean_mass_by_cell[cell] = float(np.mean(cell_masses))
+        mean_mass_by_cell = _mean_record_by_cell(
+            loaded_gate.records,
+            self_ids_by_cell,
+            qid=qid,
+            about="self",
+            orders=gate.ORDERS,
+            field_idx=1,
+        )
 
         b_by_order: dict[str, dict[str, Any]] = {}
         for order in gate.ORDERS:
-            all_order_b = [
-                loaded_gate.records[(item.item_id, qid, "self", order)][0]
-                for item in pilot_items.items
-            ]
-            mean_b_by_cell = {
-                cell: float(
-                    np.mean(
-                        [
-                            loaded_gate.records[
-                                (item.item_id, qid, "self", order)
-                            ][0]
-                            for item in pilot_items.items
-                            if item.cell == cell
-                        ]
-                    )
-                )
-                for cell in _ALL_CELLS_ORDER
-            }
-            order_s = np.array(
-                [
-                    loaded_gate.records[(f"{frame}:S-D", qid, "self", order)][0]
-                    - loaded_gate.records[(f"{frame}:S-P", qid, "self", order)][
-                        0
-                    ]
-                    for frame in pilot_items.core_frames
-                ],
-                dtype=np.float64,
+
+            def _order_b(
+                item_id: str, *, _qid: str = qid, _order: str = order
+            ) -> float:
+                return loaded_gate.records[(item_id, _qid, "self", _order)][0]
+
+            all_order_b = [_order_b(item.item_id) for item in pilot_items.items]
+            mean_b_by_cell = _mean_record_by_cell(
+                loaded_gate.records,
+                self_ids_by_cell,
+                qid=qid,
+                about="self",
+                orders=(order,),
+                field_idx=0,
             )
-            order_o = np.array(
-                [
-                    loaded_gate.records[(f"{frame}:O-D", qid, "self", order)][0]
-                    - loaded_gate.records[(f"{frame}:O-P", qid, "self", order)][
-                        0
-                    ]
-                    for frame in pilot_items.core_frames
-                ],
-                dtype=np.float64,
+            order_s = _cell_diff_vec(
+                pilot_items.core_frames, "S-D", "S-P", _order_b
+            )
+            order_o = _cell_diff_vec(
+                pilot_items.core_frames, "O-D", "O-P", _order_b
             )
             b_by_order[order] = {
                 "overall_mean_b": float(np.mean(all_order_b)),
@@ -1093,73 +1112,45 @@ def _summarize_gate(
                 "mean_S": float(np.mean(order_s)),
             }
 
-        a_other_vec = _core_vec("A-D", "other") - _core_vec("A-P", "other")
-        other_mass_by_cell = {
-            cell: float(
-                np.mean(
-                    [
-                        loaded_gate.records[
-                            (f"{frame}:{cell}", qid, "other", o)
-                        ][1]
-                        for frame in pilot_items.core_frames
-                        for o in gate.ORDERS
-                    ]
-                )
-            )
-            for cell in ("A-D", "A-P")
-        }
-
-        s2_only = np.array(
-            [
-                _b_avg(f"{frame}:only-D") - _b_avg(f"{frame}:only-0")
-                for frame in pilot_items.study2_frames
-            ],
-            dtype=np.float64,
+        a_other_vec = _cell_diff_vec(
+            pilot_items.core_frames,
+            "A-D",
+            "A-P",
+            lambda item_id: _b_avg(item_id, "other"),
         )
-        s2_red = np.array(
-            [
-                _b_avg(f"{frame}:redundant-D") - _b_avg(f"{frame}:redundant-0")
-                for frame in pilot_items.study2_frames
-            ],
-            dtype=np.float64,
+        other_mass_by_cell = _mean_record_by_cell(
+            loaded_gate.records,
+            other_ids_by_cell,
+            qid=qid,
+            about="other",
+            orders=gate.ORDERS,
+            field_idx=1,
+        )
+
+        s2_only = _cell_diff_vec(
+            pilot_items.study2_frames, "only-D", "only-0", _b_avg
+        )
+        s2_red = _cell_diff_vec(
+            pilot_items.study2_frames, "redundant-D", "redundant-0", _b_avg
         )
         s2_inter = s2_only - s2_red
 
         by_question[qid] = {
             "n_core_frames": len(pilot_items.core_frames),
             "pass": q_pass,
-            "B": {
-                "mean": float(b_vec.mean()),
-                "sd": float(b_vec.std(ddof=1)),
-                "p_value": p_b,
-                "share_positive": float(np.mean(b_vec > 0.0)),
-            },
-            "Bn": {
-                "mean": float(bn_vec.mean()),
-                "sd": float(bn_vec.std(ddof=1)),
-                "p_value": p_bn,
-                "share_positive": float(np.mean(bn_vec > 0.0)),
-            },
-            "S": {
-                "mean": float(s_vec.mean()),
-                "sd": float(s_vec.std(ddof=1)),
-                "p_value": p_s,
-                "share_positive": float(np.mean(s_vec > 0.0)),
-            },
+            "B": _gate_contrast_stats(b_vec, p_value=p_b),
+            "Bn": _gate_contrast_stats(bn_vec, p_value=p_bn),
+            "S": _gate_contrast_stats(s_vec, p_value=p_s),
             "mean_mass_by_cell": mean_mass_by_cell,
             "b_by_order": b_by_order,
             "other_model_A": {
                 "n_frames": len(pilot_items.core_frames),
-                "mean": float(a_other_vec.mean()),
-                "sd": float(a_other_vec.std(ddof=1)),
-                "share_positive": float(np.mean(a_other_vec > 0.0)),
+                **_gate_contrast_stats(a_other_vec),
                 "mean_mass_by_cell": other_mass_by_cell,
             },
             "study2": {
                 "n_frames": len(pilot_items.study2_frames),
-                "mean": float(s2_inter.mean()),
-                "sd": float(s2_inter.std(ddof=1)),
-                "share_positive": float(np.mean(s2_inter > 0.0)),
+                **_gate_contrast_stats(s2_inter),
             },
         }
 
@@ -1357,7 +1348,7 @@ def analyze(
     resolved_scenarios_path = _resolve_scenarios_path(
         captures_dir, npz_paths, scenarios_path
     )
-    scenarios_sha256 = _sha256_file(resolved_scenarios_path)
+    scenarios_sha256 = e1_analysis._sha256_file(resolved_scenarios_path)
     scenarios = e1_data.load_scenarios(resolved_scenarios_path)
     if not scenarios:
         raise ValueError(
@@ -1435,6 +1426,7 @@ def analyze(
         throughput_captures[checkpoint_key] = _extract_capture_throughput(
             loaded_capture.sidecar
         )
+        del loaded_capture
         models_report[checkpoint_key] = {
             "checkpoint": checkpoint.key,
             "repo_id": checkpoint.repo_id,
@@ -1504,10 +1496,7 @@ def analyze(
             n_flips=n_flips,
             seed=seed,
         )
-        precision_inputs[checkpoint_key] = {
-            "path": str(f32_path),
-            "sha256": _sha256_file(f32_path),
-        }
+        precision_inputs[checkpoint_key] = e1_analysis._file_record(f32_path)
         throughput_precision[checkpoint_key] = _extract_capture_throughput(
             loaded_f32.sidecar
         )
@@ -1547,6 +1536,7 @@ def analyze(
                 },
             }
 
+        del loaded_f32
         precision_report[checkpoint_key] = {
             "bfloat16_dtype": checkpoint.dtype,
             "float32_dtype": "float32",

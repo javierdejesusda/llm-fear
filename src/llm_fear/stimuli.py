@@ -13,7 +13,7 @@ import types
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from llm_fear import models
+from llm_fear import e1_data, models
 
 type ItemFamily = Literal["core", "direct", "study2"]
 
@@ -223,10 +223,6 @@ class ItemTokenCount:
     counts: Mapping[str, int]
 
 
-def _is_exact_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
 def _require_non_empty_str(
     mapping: Mapping[str, object], key: str, context: str
 ) -> str:
@@ -386,7 +382,7 @@ def load_stimuli(path: str | os.PathLike[str]) -> Stimuli:
     if "version" not in payload:
         raise ValueError("Missing required key 'version'.")
     version = payload["version"]
-    if not _is_exact_int(version) or version != SCHEMA_VERSION:
+    if not e1_data._is_exact_int(version) or version != SCHEMA_VERSION:
         raise ValueError(
             f"Unsupported stimuli version {version!r}; "
             f"expected {SCHEMA_VERSION}."

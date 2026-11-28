@@ -139,3 +139,39 @@ def test_cuda_and_input_device_helpers(
     assert loading.cuda_device(offloaded) == torch.device("cuda", 0)
     assert loading.input_device(offloaded) == torch.device("cuda", 0)
     assert loading.device_map_counts(offloaded) == {"cpu": 1, "0": 1}
+
+
+def test_loaded_dtype_name_resolution_order() -> None:
+    from llm_fear import loading, models
+
+    spec = models.CHECKPOINTS["qwen3-1.7b"]
+    bf16_model = types.SimpleNamespace(dtype=torch.bfloat16)
+    f32_model = types.SimpleNamespace(dtype=torch.float32)
+    no_dtype_model = types.SimpleNamespace()
+
+    assert loading.loaded_dtype_name(bf16_model, spec, "float32") == "bfloat16"
+    assert loading.loaded_dtype_name(f32_model, spec, None) == "float32"
+    assert (
+        loading.loaded_dtype_name(no_dtype_model, spec, "float32") == "float32"
+    )
+    assert loading.loaded_dtype_name(no_dtype_model, spec, None) == spec.dtype
+    assert loading.loaded_dtype_name(no_dtype_model, spec) == spec.dtype
+
+
+def test_peak_gpu_memory_gib_handles_cpu_and_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_fear import loading
+
+    assert loading.peak_gpu_memory_gib(None) is None
+
+    seen: list[torch.device] = []
+
+    def fake_max_mem(device: torch.device) -> int:
+        seen.append(device)
+        return int(2.5 * 2**30)
+
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", fake_max_mem)
+    gpu = torch.device("cuda", 0)
+    assert loading.peak_gpu_memory_gib(gpu) == 2.5
+    assert seen == [gpu]

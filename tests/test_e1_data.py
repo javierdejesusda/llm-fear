@@ -1,6 +1,7 @@
 """Tests for E1 dataset loaders and the emotion-label-word filter."""
 
 import dataclasses
+import hashlib
 import json
 from pathlib import Path
 
@@ -350,3 +351,27 @@ def test_filter_scenarios_rejects_unknown_emotion() -> None:
     bad = (e1_data.Scenario("s1", "calm", "train", "Quiet room."),)
     with pytest.raises(ValueError):
         e1_data.filter_scenarios(bad)
+
+
+def test_read_json_with_sha256_returns_payload_and_raw_bytes_digest(
+    tmp_path: Path,
+) -> None:
+    raw = b'{\r\n  "items": [1, "two"],\r\n  "ok": true\r\n}\r\n'
+    path = tmp_path / "sample.json"
+    path.write_bytes(raw)
+    expected_digest = hashlib.sha256(raw).hexdigest()
+
+    payload, digest = e1_data.read_json_with_sha256(path)
+    assert payload == {"items": [1, "two"], "ok": True}
+    assert digest == expected_digest
+    assert e1_data.read_json_with_sha256(str(path)) == (
+        payload,
+        expected_digest,
+    )
+
+    list_raw = b'[{"id": "a"}]\n'
+    list_path = tmp_path / "list.json"
+    list_path.write_bytes(list_raw)
+    list_payload, list_digest = e1_data.read_json_with_sha256(list_path)
+    assert list_payload == [{"id": "a"}]
+    assert list_digest == hashlib.sha256(list_raw).hexdigest()

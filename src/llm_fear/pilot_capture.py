@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
-import hashlib
 import json
 import pathlib
 import sys
@@ -13,7 +12,7 @@ import time
 from collections import abc
 from typing import TYPE_CHECKING, Any
 
-from llm_fear import e1_capture, e1_data, loading, models
+from llm_fear import e1_data, loading, models
 
 if TYPE_CHECKING:
     import numpy as np
@@ -400,7 +399,7 @@ def capture_texts(
         )
 
     device = loading.input_device(model)
-    chunks: list[np.ndarray] = []
+    output: np.ndarray | None = None
     for offset in range(0, len(texts), batch_size):
         batch_texts = texts[offset : offset + batch_size]
         batch_pos = resolved_positions[offset : offset + batch_size]
@@ -444,9 +443,16 @@ def capture_texts(
             pos_tensor,
             device=device,
         )
-        chunks.append(states.numpy())
+        batch_array = states.numpy()
+        if output is None:
+            output = np.empty(
+                (len(texts), *batch_array.shape[1:]),
+                dtype=np.float32,
+            )
+        output[offset : offset + batch_array.shape[0]] = batch_array
 
-    return np.concatenate(chunks, axis=0).astype(np.float32, copy=False)
+    assert output is not None
+    return output
 
 
 def _read_items_file(path: pathlib.Path) -> tuple[list[str], list[str], str]:
@@ -462,9 +468,7 @@ def _read_items_file(path: pathlib.Path) -> tuple[list[str], list[str], str]:
     Raises:
         ValueError: If the JSON schema is invalid, empty, or has duplicate IDs.
     """
-    raw = path.read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
-    payload = json.loads(raw.decode("utf-8"))
+    payload, digest = e1_data.read_json_with_sha256(path)
     if not isinstance(payload, list) or not payload:
         raise ValueError(f"{path}: expected a non-empty JSON list of items.")
 
@@ -497,7 +501,7 @@ def _read_items_file(path: pathlib.Path) -> tuple[list[str], list[str], str]:
 def _read_scenarios_file(
     path: pathlib.Path,
 ) -> tuple[tuple[e1_data.Scenario, ...], str]:
-    """Loads all scenarios via ``e1_data.load_scenarios`` and hashes the file.
+    """Reads and validates scenarios in one pass and computes its sha256 hex.
 
     Args:
         path: Path to ``emotion_scenarios.json``.
@@ -508,19 +512,11 @@ def _read_scenarios_file(
     Raises:
         ValueError: If the scenarios file is malformed or contains no examples.
     """
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    scenarios = e1_data.load_scenarios(path)
+    payload, digest = e1_data.read_json_with_sha256(path)
+    scenarios = e1_data._parse_scenarios_payload(payload)
     if not scenarios:
         raise ValueError(f"{path}: scenarios file contains no examples.")
     return scenarios, digest
-
-
-def _peak_gpu_memory_gib(device: torch.device | None) -> float | None:
-    import torch
-
-    if device is None:
-        return None
-    return torch.cuda.max_memory_allocated(device) / 2**30
 
 
 def _prompts_per_second(count: int, seconds: float) -> float | None:
@@ -750,13 +746,13 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         gpu=gpu,
     )
 
-    peak_gpu_memory_gib = _peak_gpu_memory_gib(gpu)
+    peak_gpu_memory_gib = loading.peak_gpu_memory_gib(gpu)
     num_layers = int(item_acts.shape[2])
     hidden_size = int(item_acts.shape[3])
 
     out_dir.mkdir(parents=True, exist_ok=True)
     with npz_path.open("wb") as handle:
-        np.savez_compressed(
+        np.savez(
             handle,
             item_ids=np.asarray(item_ids, dtype=str),
             item_acts=item_acts,
@@ -789,7 +785,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         "checkpoint": checkpoint.key,
         "repo_id": checkpoint.repo_id,
         "revision": checkpoint.revision,
-        "dtype": e1_capture._loaded_dtype_name(model, checkpoint, args.dtype),
+        "dtype": loading.loaded_dtype_name(model, checkpoint, args.dtype),
         "positions": list(READ_POSITIONS),
         "load_seconds": load_seconds,
         "max_memory": max_memory,

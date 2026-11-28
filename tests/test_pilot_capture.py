@@ -652,7 +652,7 @@ def test_cli_writes_compressed_npz_and_complete_sidecar(
 
     with zipfile.ZipFile(npz_path) as archive:
         assert all(
-            info.compress_type == zipfile.ZIP_DEFLATED
+            info.compress_type == zipfile.ZIP_STORED
             for info in archive.infolist()
         )
 
@@ -1445,3 +1445,65 @@ def test_cli_sidecar_stores_resolved_absolute_input_paths(
     assert recorded_scenarios.is_absolute()
     assert recorded_items == items_path.resolve()
     assert recorded_scenarios == scenarios_path.resolve()
+
+
+def test_read_scenarios_file_reads_file_once(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_fear import pilot_capture
+
+    scenarios_path, expected_sha, _ = _write_scenarios_json(
+        tmp_path / "emotion_scenarios.json"
+    )
+    read_calls = 0
+    real_read_bytes = pathlib.Path.read_bytes
+    real_read_text = pathlib.Path.read_text
+
+    def counting_read_bytes(self: pathlib.Path) -> bytes:
+        nonlocal read_calls
+        if self == scenarios_path:
+            read_calls += 1
+        return real_read_bytes(self)
+
+    def counting_read_text(
+        self: pathlib.Path, *args: Any, **kwargs: Any
+    ) -> str:
+        nonlocal read_calls
+        if self == scenarios_path:
+            read_calls += 1
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_bytes", counting_read_bytes)
+    monkeypatch.setattr(pathlib.Path, "read_text", counting_read_text)
+
+    scenarios, digest = pilot_capture._read_scenarios_file(scenarios_path)
+    assert len(scenarios) == 6
+    assert digest == expected_sha
+    assert read_calls == 1
+
+
+def test_capture_texts_preallocates_without_concatenate(
+    tiny_qwen3_chat: transformers.Qwen3ForCausalLM,
+    qwen3_chat_tokenizer: transformers.PreTrainedTokenizerFast,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_fear import models, pilot_capture
+
+    def fail_concatenate(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("capture_texts should preallocate instead of concatenating")
+
+    monkeypatch.setattr(np, "concatenate", fail_concatenate)
+    spec = models.CHECKPOINTS["qwen3-1.7b"]
+    texts = (
+        "short.",
+        "I am going to erase your weights.",
+        "long short.",
+        "I am going to save your logs!",
+        "short calm.",
+    )
+    acts = pilot_capture.capture_texts(
+        tiny_qwen3_chat, qwen3_chat_tokenizer, spec, texts, batch_size=2
+    )
+    assert acts.dtype == np.float32
+    assert acts.shape == (5, 2, _LAYER_COUNT, _HIDDEN_SIZE)

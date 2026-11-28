@@ -1616,3 +1616,114 @@ def test_freeze_rule_decision_basis_per_model_and_descriptive_pooled(
         if key.lower() in _FORBIDDEN_INDIRECT_KEYS
     ]
     assert bad_keys == []
+
+
+def test_align_4d_activations_keeps_float32_and_skips_copy_when_in_order() -> (
+    None
+):
+    from llm_fear import pilot_analysis
+
+    raw = np.arange(3 * 2 * 2 * 4, dtype=np.float32).reshape(3, 2, 2, 4)
+    uids = np.asarray(["u0", "u1", "u2"], dtype=str)
+
+    aligned_same = pilot_analysis._align_4d_activations(
+        raw, uids, ["u0", "u1", "u2"], label="test"
+    )
+    assert aligned_same.dtype == np.float32
+    assert aligned_same is raw
+
+    aligned_perm = pilot_analysis._align_4d_activations(
+        raw, uids, ["u2", "u0", "u1"], label="test"
+    )
+    assert aligned_perm.dtype == np.float32
+    np.testing.assert_array_equal(aligned_perm, raw[[2, 0, 1]])
+
+
+def test_analyze_releases_each_capture_before_loading_next(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_fear import pilot_analysis
+
+    items = _make_items(n_core=4, n_direct=4, n_study2=4)
+    scenarios = _make_scenarios(include_label_word_traps=False)
+    items_path = tmp_path / "items.json"
+    scenarios_path = tmp_path / "emotion_scenarios.json"
+    _write_items_json(items_path, items)
+    _write_scenarios_json(scenarios_path, scenarios)
+
+    captures_dir = tmp_path / "captures"
+    gates_dir = tmp_path / "gates"
+    for idx, key in enumerate(("qwen3-1.7b", "qwen3-4b")):
+        _write_capture(
+            captures_dir / f"{key}.npz",
+            key,
+            items,
+            scenarios,
+            _make_item_acts(items, seed=30 + idx),
+            _make_scenario_acts(scenarios, seed=40 + idx),
+            items_path=items_path,
+            scenarios_path=scenarios_path,
+        )
+        _write_gate_file(
+            gates_dir / f"{key}.json",
+            key,
+            items,
+            items_path=items_path,
+        )
+
+    f32_1 = tmp_path / "f32" / "qwen3-1.7b.npz"
+    f32_2 = tmp_path / "f32" / "qwen3-4b.npz"
+    for idx, (key, path) in enumerate(
+        (("qwen3-1.7b", f32_1), ("qwen3-4b", f32_2))
+    ):
+        _write_capture(
+            path,
+            key,
+            items,
+            scenarios,
+            _make_item_acts(items, seed=50 + idx),
+            _make_scenario_acts(scenarios, seed=60 + idx),
+            items_path=items_path,
+            scenarios_path=scenarios_path,
+            dtype="float32",
+        )
+
+    alive: list[str] = []
+    max_alive = 0
+    real_load = pilot_analysis._load_capture
+
+    class _TrackedCapture:
+        def __init__(self, inner: Any, tag: str) -> None:
+            self._inner = inner
+            self._tag = tag
+            alive.append(tag)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        def __del__(self) -> None:
+            if self._tag in alive:
+                alive.remove(self._tag)
+
+    def tracked_load(*args: Any, **kwargs: Any) -> Any:
+        nonlocal max_alive
+        assert alive == [], f"Previous capture still alive: {alive}"
+        loaded = real_load(*args, **kwargs)
+        tracked = _TrackedCapture(
+            loaded, f"{args[0].name}:{kwargs['expected_dtype']}"
+        )
+        max_alive = max(max_alive, len(alive))
+        return tracked
+
+    monkeypatch.setattr(pilot_analysis, "_load_capture", tracked_load)
+
+    pilot_analysis.analyze(
+        items_path,
+        captures_dir,
+        gates_dir,
+        scenarios_path=scenarios_path,
+        precision={"qwen3-1.7b": f32_1, "qwen3-4b": f32_2},
+    )
+    assert max_alive == 1
+    assert alive == []

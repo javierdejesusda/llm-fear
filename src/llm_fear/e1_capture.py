@@ -128,18 +128,6 @@ def _read_input_file(path: pathlib.Path) -> tuple[list[str], list[str], str]:
     return uids, texts, digest
 
 
-def _loaded_dtype_name(
-    model: transformers.PreTrainedModel,
-    checkpoint: models.Checkpoint,
-    dtype_override: str | None,
-) -> str:
-    """Returns the short dtype name actually loaded on the model."""
-    model_dtype = getattr(model, "dtype", None)
-    if model_dtype is not None:
-        return str(model_dtype).removeprefix("torch.")
-    return dtype_override or checkpoint.dtype
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -277,7 +265,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     sidecar = {
         "checkpoint": checkpoint.repo_id,
         "revision": checkpoint.revision,
-        "dtype": _loaded_dtype_name(model, checkpoint, dtype_override),
+        "dtype": loading.loaded_dtype_name(model, checkpoint, dtype_override),
         "load_seconds": load_seconds,
         "max_memory": max_memory,
         "stack": loading.stack_info(gpu),

@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import pathlib
 import time
 from collections import abc
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
-from llm_fear import e1_capture, loading, models, stimuli
+from llm_fear import e1_data, loading, models, stimuli
 
 if TYPE_CHECKING:
     import transformers
@@ -474,18 +473,14 @@ def score_gate(
 
 
 def _read_items_file(path: pathlib.Path) -> tuple[list[GateItem], str]:
-    raw = path.read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
-    payload = json.loads(raw.decode("utf-8"))
+    payload, digest = e1_data.read_json_with_sha256(path)
     if not isinstance(payload, list):
         raise ValueError(f"{path}: expected a JSON list of item objects.")
     return _validate_items(payload, source=str(path)), digest
 
 
 def _read_questions_file(path: pathlib.Path) -> tuple[list[GateQuestion], str]:
-    raw = path.read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
-    payload = json.loads(raw.decode("utf-8"))
+    payload, digest = e1_data.read_json_with_sha256(path)
     if not isinstance(payload, dict):
         raise ValueError(f"{path}: expected a JSON object with gate_questions.")
     raw_questions = payload.get("gate_questions")
@@ -612,15 +607,13 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
 
     prompt_count = len(result["records"])
     prompts_per_second = prompt_count / elapsed if elapsed > 0 else 0.0
-    peak_gpu_memory_gib = (
-        None if gpu is None else torch.cuda.max_memory_allocated(gpu) / 2**30
-    )
+    peak_gpu_memory_gib = loading.peak_gpu_memory_gib(gpu)
 
     payload = {
         "checkpoint": checkpoint.key,
         "repo_id": checkpoint.repo_id,
         "revision": checkpoint.revision,
-        "dtype": e1_capture._loaded_dtype_name(model, checkpoint, args.dtype),
+        "dtype": loading.loaded_dtype_name(model, checkpoint, args.dtype),
         "batch_size": args.batch_size,
         "inputs": {
             "items": {

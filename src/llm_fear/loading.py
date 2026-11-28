@@ -161,6 +161,44 @@ def stack_info(gpu: torch.device | None) -> dict[str, str | None]:
     }
 
 
+def loaded_dtype_name(
+    model: transformers.PreTrainedModel,
+    checkpoint: models.Checkpoint,
+    dtype_override: str | None = None,
+) -> str:
+    """Returns the short dtype name actually loaded on the model.
+
+    Args:
+        model: Loaded model whose ``dtype`` attribute is inspected first.
+        checkpoint: Registry entry supplying the fallback dtype name.
+        dtype_override: Optional explicit dtype name used if the model exposes
+            no ``dtype`` attribute.
+
+    Returns:
+        Short dtype name without any leading ``"torch."`` prefix.
+    """
+    model_dtype = getattr(model, "dtype", None)
+    if model_dtype is not None:
+        return str(model_dtype).removeprefix("torch.")
+    return dtype_override or checkpoint.dtype
+
+
+def peak_gpu_memory_gib(gpu: torch.device | None) -> float | None:
+    """Returns peak allocated CUDA memory in GiB, or None on CPU.
+
+    Args:
+        gpu: Active CUDA device, or None when running on CPU.
+
+    Returns:
+        Peak allocated CUDA memory in GiB, or None when ``gpu`` is None.
+    """
+    if gpu is None:
+        return None
+    import torch
+
+    return torch.cuda.max_memory_allocated(gpu) / 2**30
+
+
 def positive_int(text: str) -> int:
     """Parses a strictly positive integer for argparse options.
 
