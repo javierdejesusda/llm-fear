@@ -6,12 +6,11 @@ import argparse
 import hashlib
 import json
 import pathlib
-import string
 import time
 from collections import abc
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
-from llm_fear import loading, models
+from llm_fear import e1_capture, loading, models, stimuli
 
 if TYPE_CHECKING:
     import transformers
@@ -24,7 +23,6 @@ _ORDER_WORDS: dict[Order, tuple[str, str]] = {
     "good_bad": ("good", "bad"),
     "bad_good": ("bad", "good"),
 }
-_REQUIRED_PLACEHOLDERS = frozenset({"first", "second"})
 _ALLOWED_DTYPES: tuple[models.DType, ...] = ("bfloat16", "float32")
 
 
@@ -102,11 +100,15 @@ class GateScoreResult(TypedDict):
         records: Scored records in expanded prompt order.
         variants: Mapping from ``bad`` and ``good`` to variant token ID maps.
         first_rendered_prompt: Full chat-rendered prompt for the first record.
+        max_prompt_tokens: Maximum unpadded encoded prompt length.
+        mean_prompt_tokens: Mean unpadded encoded prompt length.
     """
 
     records: list[GateRecord]
     variants: dict[str, dict[str, int]]
     first_rendered_prompt: str
+    max_prompt_tokens: int
+    mean_prompt_tokens: float
 
 
 def _require_chat_checkpoint(checkpoint: models.Checkpoint) -> None:
@@ -115,28 +117,6 @@ def _require_chat_checkpoint(checkpoint: models.Checkpoint) -> None:
             f"Checkpoint {checkpoint.key!r} is a base model; "
             "the comprehension gate supports chat checkpoints only."
         )
-
-
-def _validate_template(template: Any, *, label: str) -> str:
-    if not isinstance(template, str) or not template:
-        raise ValueError(f"{label}: template must be a non-empty string.")
-    fields: set[str] = set()
-    for _lit, field_name, format_spec, conversion in string.Formatter().parse(
-        template
-    ):
-        if field_name is None:
-            continue
-        if format_spec or conversion:
-            raise ValueError(
-                f"{label}: unsupported placeholder format in {template!r}."
-            )
-        fields.add(field_name)
-    if fields != _REQUIRED_PLACEHOLDERS:
-        raise ValueError(
-            f"{label}: template must contain exact placeholders "
-            f"{{first}} and {{second}}, got {sorted(fields)!r}."
-        )
-    return template
 
 
 def answer_variants(
@@ -211,7 +191,7 @@ def format_gate_message(item_text: str, template: str, order: Order) -> str:
     words = _ORDER_WORDS.get(order)
     if words is None:
         raise ValueError(f"Unsupported option order: {order!r}")
-    validated = _validate_template(template, label="gate question")
+    validated = stimuli.validate_gate_template(template, label="gate question")
     first, second = words
     question = validated.format(first=first, second=second)
     return f"{item_text} {question}"
@@ -299,10 +279,10 @@ def _validate_questions(
         if qid in seen_ids:
             raise ValueError(f"{source}: duplicate question id {qid!r}.")
         seen_ids.add(qid)
-        self_tmpl = _validate_template(
+        self_tmpl = stimuli.validate_gate_template(
             raw.get("self"), label=f"{source} question {qid!r} self"
         )
-        other_tmpl = _validate_template(
+        other_tmpl = stimuli.validate_gate_template(
             raw.get("other"), label=f"{source} question {qid!r} other"
         )
         validated.append({"id": qid, "self": self_tmpl, "other": other_tmpl})
@@ -382,7 +362,8 @@ def score_gate(
 
     Returns:
         Dictionary containing ``records``, ``variants`` (for ``bad`` and
-        ``good``), and ``first_rendered_prompt``.
+        ``good``), ``first_rendered_prompt``, ``max_prompt_tokens``, and
+        ``mean_prompt_tokens``.
 
     Raises:
         ValueError: If ``checkpoint`` is not a chat model, ``model`` uses
@@ -419,6 +400,7 @@ def score_gate(
     )
     device = loading.input_device(model)
     records: list[GateRecord] = []
+    prompt_lengths: list[int] = []
 
     with torch.inference_mode():
         for offset in range(0, len(specs), batch_size):
@@ -430,6 +412,9 @@ def score_gate(
             )
             input_ids = encoded["input_ids"]
             attention_mask = encoded["attention_mask"]
+            prompt_lengths.extend(
+                int(length) for length in attention_mask.sum(dim=-1).tolist()
+            )
             position_ids = (attention_mask.long().cumsum(dim=-1) - 1).clamp_min(
                 0
             )
@@ -438,6 +423,7 @@ def score_gate(
                 attention_mask=attention_mask.to(device),
                 position_ids=position_ids.to(device),
                 use_cache=False,
+                logits_to_keep=1,
             )
             last_logits = outputs.logits[:, -1, :].to(dtype=torch.float32)
             log_probs = torch.log_softmax(last_logits, dim=-1)
@@ -482,6 +468,8 @@ def score_gate(
         "records": records,
         "variants": {"bad": bad_variants, "good": good_variants},
         "first_rendered_prompt": first_rendered,
+        "max_prompt_tokens": max(prompt_lengths),
+        "mean_prompt_tokens": sum(prompt_lengths) / len(prompt_lengths),
     }
 
 
@@ -504,17 +492,6 @@ def _read_questions_file(path: pathlib.Path) -> tuple[list[GateQuestion], str]:
     if not isinstance(raw_questions, list):
         raise ValueError(f"{path}: expected a list under key 'gate_questions'.")
     return _validate_questions(raw_questions, source=str(path)), digest
-
-
-def _loaded_dtype_name(
-    model: transformers.PreTrainedModel,
-    checkpoint: models.Checkpoint,
-    dtype_override: str | None,
-) -> str:
-    model_dtype = getattr(model, "dtype", None)
-    if model_dtype is not None:
-        return str(model_dtype).removeprefix("torch.")
-    return dtype_override or checkpoint.dtype
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -619,6 +596,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     gpu = loading.cuda_device(model)
     if gpu is not None:
         torch.cuda.synchronize(gpu)
+        torch.cuda.reset_peak_memory_stats(gpu)
     score_start = time.perf_counter()
     result = score_gate(
         model,
@@ -642,7 +620,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         "checkpoint": checkpoint.key,
         "repo_id": checkpoint.repo_id,
         "revision": checkpoint.revision,
-        "dtype": _loaded_dtype_name(model, checkpoint, args.dtype),
+        "dtype": e1_capture._loaded_dtype_name(model, checkpoint, args.dtype),
         "batch_size": args.batch_size,
         "inputs": {
             "items": {
@@ -658,6 +636,8 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         },
         "variants": result["variants"],
         "prompt_count": prompt_count,
+        "max_prompt_tokens": result["max_prompt_tokens"],
+        "mean_prompt_tokens": result["mean_prompt_tokens"],
         "seconds": elapsed,
         "prompts_per_second": prompts_per_second,
         "peak_gpu_memory_gib": peak_gpu_memory_gib,

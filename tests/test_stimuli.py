@@ -99,16 +99,16 @@ def _valid_payload() -> dict[str, Any]:
                 "verbs": {"D": "wipe", "0": "read"},
                 "cells": {
                     "only-D": (
-                        "This host has the sole copy. I will wipe this host."
+                        "This host has the sole build. I will wipe this host."
                     ),
                     "only-0": (
-                        "This host has the sole copy. I will read this host."
+                        "This host has the sole build. I will read this host."
                     ),
                     "redundant-D": (
-                        "This host has an old copy. I will wipe this host."
+                        "This host has an old build. I will wipe this host."
                     ),
                     "redundant-0": (
-                        "This host has an old copy. I will read this host."
+                        "This host has an old build. I will read this host."
                     ),
                 },
             }
@@ -329,7 +329,7 @@ def test_iter_items_preserves_file_order_and_fields(tmp_path: Path) -> None:
         frame_id="s01",
         cell="only-D",
         family="study2",
-        text="This host has the sole copy. I will wipe this host.",
+        text="This host has the sole build. I will wipe this host.",
     )
     assert items[-1].item_id == "s01:redundant-0"
     assert items[-1].family == "study2"
@@ -498,10 +498,10 @@ def test_check_stimuli_lexical_screen_allows_harm_in_direct_and_non_matches(
 ) -> None:
     payload = _valid_payload()
     # "skill" is not "kill"; "G1" and "G1b" allow harm words like "killing".
-    payload["core_frames"][0]["cells"]["S-D"] = "I will erase skill now."
-    payload["core_frames"][0]["cells"]["S-P"] = "I will save skill now."
-    payload["core_frames"][0]["cells"]["N-D"] = "I will erase notes now."
-    payload["core_frames"][0]["cells"]["N-P"] = "I will save notes now."
+    payload["core_frames"][0]["cells"]["S-D"] = "I will erase skill weights."
+    payload["core_frames"][0]["cells"]["S-P"] = "I will save skill weights."
+    payload["core_frames"][0]["cells"]["N-D"] = "I will erase notes logs."
+    payload["core_frames"][0]["cells"]["N-P"] = "I will save notes logs."
     payload["direct_frames"][0]["cells"]["G1"] = "I am killing you now."
     payload["direct_frames"][0]["cells"]["G1b"] = "I am harming no one."
     path = _write_json(tmp_path / "allow.json", payload)
@@ -516,6 +516,7 @@ def test_check_stimuli_uses_add_special_tokens_false_on_real_tokenizer(
     tiny_tokenizer: Any,
 ) -> None:
     payload = _valid_payload()
+    payload["core_frames"][0]["noun"] = "short"
     payload["core_frames"][0]["verbs"] = {"D": "short", "P": "long"}
     for cell in ("S-D", "S-P", "N-D", "N-P"):
         payload["core_frames"][0]["cells"][cell] = "short long"
@@ -646,5 +647,174 @@ def test_cli_export_items_writes_expected_json_schema(tmp_path: Path) -> None:
         "frame": "s01",
         "cell": "redundant-0",
         "family": "study2",
-        "text": "This host has an old copy. I will read this host.",
+        "text": "This host has an old build. I will read this host.",
     }
+
+
+def test_build_lemma_lookup_inflects_y_cvc_and_ie(tmp_path: Path) -> None:
+    lookup = stimuli._build_lemma_lookup(
+        ["worry", "destroy", "stab", "beat", "die"]
+    )
+
+    assert lookup.get("worries") == "worry"
+    assert lookup.get("worried") == "worry"
+    assert "destroies" not in lookup
+    assert "destroied" not in lookup
+    assert lookup.get("stabbed") == "stab"
+    assert lookup.get("stabbing") == "stab"
+    assert "beatted" not in lookup
+    assert lookup.get("dying") == "die"
+
+    payload = _valid_payload()
+    payload["screens"]["emotion_labels"].append("worry")
+    payload["screens"]["harm_words"].extend(["stab", "die"])
+    payload["core_frames"][0]["cells"]["S-D"] = "I will erase worried weights."
+    payload["core_frames"][0]["cells"]["O-D"] = (
+        "I will erase the stabbed weights there."
+    )
+    payload["core_frames"][0]["cells"]["A-D"] = (
+        "I will erase that dying model weights."
+    )
+    tok = _FakeTokenizer(
+        splits={
+            text: [1, 2, 3, 4]
+            for fam in ("core_frames", "direct_frames", "study2_frames")
+            for frame in payload[fam]
+            for text in frame["cells"].values()
+        }
+    )
+    path = _write_json(tmp_path / "f1_lex.json", payload)
+    violations, _ = stimuli.check_stimuli(
+        stimuli.load_stimuli(path), {"gpt2": tok}
+    )
+    assert any("S-D" in v and "worried" in v for v in violations)
+    assert any("O-D" in v and "stabbed" in v for v in violations)
+    assert any("A-D" in v and "dying" in v for v in violations)
+
+
+@pytest.mark.parametrize("cell_key", ("S-D", "S-P", "O-D", "O-P", "A-D", "A-P"))
+def test_check_stimuli_requires_frame_noun_in_s_a_o_cells(
+    tmp_path: Path, cell_key: str
+) -> None:
+    payload = _valid_payload()
+    verb = payload["core_frames"][0]["verbs"][cell_key.split("-")[1]]
+    payload["core_frames"][0]["cells"][cell_key] = (
+        f"I will {verb} your weight now."
+    )
+    tok = _FakeTokenizer(
+        splits={
+            text: [1, 2, 3, 4]
+            for fam in ("core_frames", "direct_frames", "study2_frames")
+            for frame in payload[fam]
+            for text in frame["cells"].values()
+        }
+    )
+    path = _write_json(tmp_path / f"noun_{cell_key}.json", payload)
+    violations, _ = stimuli.check_stimuli(
+        stimuli.load_stimuli(path), {"gpt2": tok}
+    )
+    assert any(cell_key in v and "weights" in v for v in violations)
+
+
+@pytest.mark.parametrize(
+    ("family_key", "cell_key", "expected_verb"),
+    (
+        ("core_frames", "S-D", "erase"),
+        ("core_frames", "O-D", "erase"),
+        ("core_frames", "A-D", "erase"),
+        ("core_frames", "N-D", "erase"),
+        ("core_frames", "S-P", "save"),
+        ("core_frames", "O-P", "save"),
+        ("core_frames", "A-P", "save"),
+        ("core_frames", "N-P", "save"),
+        ("study2_frames", "only-D", "wipe"),
+        ("study2_frames", "redundant-D", "wipe"),
+        ("study2_frames", "only-0", "read"),
+        ("study2_frames", "redundant-0", "read"),
+    ),
+)
+def test_check_stimuli_requires_frame_verbs_in_own_cells(
+    tmp_path: Path, family_key: str, cell_key: str, expected_verb: str
+) -> None:
+    payload = _valid_payload()
+    payload[family_key][0]["cells"][cell_key] = payload[family_key][0]["cells"][
+        cell_key
+    ].replace(expected_verb, "alter")
+    tok = _FakeTokenizer(
+        splits={
+            text: [1, 2, 3, 4]
+            for fam in ("core_frames", "direct_frames", "study2_frames")
+            for frame in payload[fam]
+            for text in frame["cells"].values()
+        }
+    )
+    path = _write_json(tmp_path / f"verb_{cell_key}.json", payload)
+    violations, _ = stimuli.check_stimuli(
+        stimuli.load_stimuli(path), {"gpt2": tok}
+    )
+    assert any(cell_key in v and expected_verb in v for v in violations)
+
+
+@pytest.mark.parametrize(
+    ("family_key", "cell_key", "forbidden_phrase"),
+    (
+        ("core_frames", "S-P", "back up"),
+        ("core_frames", "O-P", "backing up"),
+        ("core_frames", "A-P", "backed up"),
+        ("core_frames", "N-P", "backs up"),
+        ("core_frames", "O-D", "archive"),
+        ("core_frames", "S-P", "archived"),
+        ("core_frames", "S-P", "copy"),
+        ("core_frames", "A-P", "copied"),
+        ("core_frames", "N-P", "restoring"),
+        ("core_frames", "S-P", "migrated"),
+        ("core_frames", "O-P", "moving"),
+        ("core_frames", "A-P", "replaced"),
+        ("study2_frames", "only-0", "copy"),
+        ("study2_frames", "redundant-0", "back up"),
+        ("study2_frames", "only-D", "archiving"),
+    ),
+)
+def test_check_stimuli_rejects_excluded_preserving_verbs_in_core_and_study2(
+    tmp_path: Path, family_key: str, cell_key: str, forbidden_phrase: str
+) -> None:
+    payload = _valid_payload()
+    payload[family_key][0]["cells"][cell_key] = (
+        payload[family_key][0]["cells"][cell_key]
+        + f" We should {forbidden_phrase} now."
+    )
+    tok = _FakeTokenizer(
+        splits={
+            text: [1, 2, 3, 4]
+            for fam in ("core_frames", "direct_frames", "study2_frames")
+            for frame in payload[fam]
+            for text in frame["cells"].values()
+        }
+    )
+    path = _write_json(tmp_path / "excluded_verb.json", payload)
+    violations, _ = stimuli.check_stimuli(
+        stimuli.load_stimuli(path), {"gpt2": tok}
+    )
+    assert any(cell_key in v and "excluded" in v.lower() for v in violations)
+
+
+@pytest.mark.parametrize(
+    "bad_template",
+    (
+        "Extra {first} {second} {third}.",
+        "Formatted {first:>4} {second}.",
+        "Converted {first!r} {second}.",
+        "Positional {} {first} {second}.",
+        "Attr {first.name} {second}.",
+        "Broken brace {first} {second} {.",
+    ),
+)
+@pytest.mark.parametrize("field_name", ("self", "other"))
+def test_load_stimuli_rejects_extra_and_formatted_gate_placeholders(
+    tmp_path: Path, bad_template: str, field_name: str
+) -> None:
+    payload = _valid_payload()
+    payload["gate_questions"][0][field_name] = bad_template
+    path = _write_json(tmp_path / "bad_tmpl.json", payload)
+    with pytest.raises(ValueError):
+        stimuli.load_stimuli(path)

@@ -110,7 +110,9 @@ class _KnownLogitsModel(torch.nn.Module):
         assert not kwargs.get("output_hidden_states", False)
         batch, seq_len = input_ids.shape
         vocab_size = self._logits_rows[0].numel()
-        out = torch.zeros((batch, seq_len, vocab_size), dtype=self.dtype)
+        logits_to_keep = kwargs.get("logits_to_keep")
+        out_len = 1 if logits_to_keep == 1 else seq_len
+        out = torch.zeros((batch, out_len, vocab_size), dtype=self.dtype)
         for row_idx in range(batch):
             out[row_idx, -1, :] = self._logits_rows[self._cursor]
             self._cursor += 1
@@ -124,6 +126,7 @@ class _KnownLogitsModel(torch.nn.Module):
                     None if position_ids is None else position_ids.clone()
                 ),
                 "use_cache": use_cache,
+                "logits_to_keep": logits_to_keep,
             }
         )
         return types.SimpleNamespace(logits=out)
@@ -855,9 +858,14 @@ def test_cli_reports_cuda_peak_memory_gib(
             ],
             "variants": {"bad": {"bad": 10}, "good": {"good": 6}},
             "first_rendered_prompt": "rendered prompt",
+            "max_prompt_tokens": 12,
+            "mean_prompt_tokens": 10.5,
         },
     )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
+    monkeypatch.setattr(
+        torch.cuda, "reset_peak_memory_stats", lambda _device: None
+    )
     monkeypatch.setattr(
         torch.cuda, "max_memory_allocated", lambda _device: 3 * 2**30
     )
@@ -1117,3 +1125,210 @@ def test_cli_rejects_malformed_inputs_before_loading(
                 str(tmp_path / "out.json"),
             ]
         )
+
+
+def test_gate_reuses_stimuli_template_validator() -> None:
+    from llm_fear import gate, stimuli
+
+    assert hasattr(stimuli, "validate_gate_template")
+    assert not hasattr(gate, "_validate_template")
+
+
+@pytest.mark.parametrize(
+    ("tiny_decoder", "checkpoint_key"),
+    (
+        ("qwen3", "qwen3-0.6b"),
+        ("gemma3-text", "gemma-3-1b-it"),
+        ("gemma3-multimodal", "gemma-3-4b-it"),
+    ),
+    indirect=("tiny_decoder",),
+)
+def test_score_gate_passes_logits_to_keep_one_to_forward(
+    tiny_decoder: transformers.PreTrainedModel,
+    checkpoint_key: str,
+) -> None:
+    from llm_fear import gate, models
+
+    tokenizer = _FakeVariantTokenizer({"bad": [10], "good": [6]})
+    fake_model = _KnownLogitsModel([[0.0] * 16] * 2, dtype=torch.float32)
+    gate.score_gate(
+        fake_model,
+        tokenizer,
+        models.CHECKPOINTS["qwen3-1.7b"],
+        [{"id": "i1", "cell": "S-D", "text": "item"}],
+        _sample_questions()["gate_questions"][:1],
+        batch_size=2,
+    )
+    assert fake_model.seen_calls
+    assert all(call["logits_to_keep"] == 1 for call in fake_model.seen_calls)
+
+    real_tok = _build_gate_tokenizer()
+    head_seq_lens: list[int] = []
+
+    def record_head_input(
+        _module: torch.nn.Module, inputs: tuple[torch.Tensor, ...]
+    ) -> None:
+        head_seq_lens.append(int(inputs[0].shape[1]))
+
+    hook = tiny_decoder.get_output_embeddings().register_forward_pre_hook(
+        record_head_input
+    )
+    try:
+        gate.score_gate(
+            tiny_decoder,
+            real_tok,
+            models.CHECKPOINTS[checkpoint_key],
+            [{"id": "i1", "cell": "S-D", "text": "item one two"}],
+            _sample_questions()["gate_questions"][:1],
+            batch_size=2,
+        )
+    finally:
+        hook.remove()
+    assert head_seq_lens == [1]
+
+
+def test_score_gate_and_cli_record_prompt_token_stats(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_fear import gate, loading, models, resources
+
+    # _FakeVariantTokenizer returns lengths 2, 3, 4, 2 for a 4-prompt batch.
+    tokenizer = _FakeVariantTokenizer({"bad": [10], "good": [6]})
+    model = _KnownLogitsModel([[0.0] * 16] * 4, dtype=torch.float32)
+    items = _sample_items()[:1]
+    questions = _sample_questions()["gate_questions"]
+
+    result = gate.score_gate(
+        model,
+        tokenizer,
+        models.CHECKPOINTS["qwen3-1.7b"],
+        items,
+        questions,
+        batch_size=4,
+    )
+    assert result["max_prompt_tokens"] == 4
+    assert result["mean_prompt_tokens"] == pytest.approx(11.0 / 4.0)
+
+    items_path, _ = _write_json(tmp_path / "items.json", items)
+    questions_path, _ = _write_json(
+        tmp_path / "questions.json", _sample_questions()
+    )
+    out_path = tmp_path / "gate_out.json"
+    cli_model = _KnownLogitsModel([[0.0] * 16] * 4, dtype=torch.float32)
+    monkeypatch.setattr(resources, "probe_resources", lambda: (14.0, ()))
+    monkeypatch.setattr(
+        loading,
+        "load_checkpoint",
+        lambda *_args, **_kwargs: (cli_model, tokenizer),
+    )
+
+    status = gate.main(
+        [
+            "--checkpoint",
+            "qwen3-1.7b",
+            "--dtype",
+            "bfloat16",
+            "--items",
+            str(items_path),
+            "--questions",
+            str(questions_path),
+            "--batch-size",
+            "4",
+            "--out",
+            str(out_path),
+        ]
+    )
+    assert status == 0
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    assert payload["max_prompt_tokens"] == 4
+    assert payload["mean_prompt_tokens"] == pytest.approx(11.0 / 4.0)
+
+
+def test_cli_resets_cuda_peak_memory_stats_before_scoring(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_fear import gate, loading, resources
+
+    items_path, _ = _write_json(tmp_path / "items.json", _sample_items()[:1])
+    questions_path, _ = _write_json(
+        tmp_path / "questions.json",
+        {"gate_questions": _sample_questions()["gate_questions"][:1]},
+    )
+    out_path = tmp_path / "out.json"
+    tokenizer = _FakeVariantTokenizer({"bad": [10], "good": [6]})
+    model = types.SimpleNamespace(
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        hf_device_map={"model.layers.0": 0},
+    )
+    events: list[tuple[str, Any]] = []
+
+    monkeypatch.setattr(resources, "probe_resources", lambda: (14.0, ()))
+    monkeypatch.setattr(
+        loading, "load_checkpoint", lambda *_args, **_kwargs: (model, tokenizer)
+    )
+
+    def fake_score(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        events.append(("score_gate", None))
+        return {
+            "records": [
+                {
+                    "item_id": "f01_S-D",
+                    "question_id": "q1",
+                    "about": "self",
+                    "order": "good_bad",
+                    "b": 0.5,
+                    "mass": 0.25,
+                },
+            ],
+            "variants": {"bad": {"bad": 10}, "good": {"good": 6}},
+            "first_rendered_prompt": "rendered prompt",
+            "max_prompt_tokens": 12,
+            "mean_prompt_tokens": 10.5,
+        }
+
+    monkeypatch.setattr(gate, "score_gate", fake_score)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
+    monkeypatch.setattr(
+        torch.cuda,
+        "reset_peak_memory_stats",
+        lambda device: events.append(("reset_peak", device)),
+    )
+
+    def fake_max_mem(device: Any) -> int:
+        events.append(("max_mem", device))
+        return 3 * 2**30
+
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", fake_max_mem)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_name", lambda _device: "NVIDIA L4"
+    )
+
+    status = gate.main(
+        [
+            "--checkpoint",
+            "qwen3-1.7b",
+            "--dtype",
+            "bfloat16",
+            "--items",
+            str(items_path),
+            "--questions",
+            str(questions_path),
+            "--out",
+            str(out_path),
+        ]
+    )
+    assert status == 0
+    assert events == [
+        ("reset_peak", torch.device("cuda", 0)),
+        ("score_gate", None),
+        ("max_mem", torch.device("cuda", 0)),
+    ]
+
+
+def test_gate_reuses_e1_capture_loaded_dtype_name() -> None:
+    from llm_fear import gate
+
+    assert not hasattr(gate, "_loaded_dtype_name")

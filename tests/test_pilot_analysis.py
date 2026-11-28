@@ -897,6 +897,7 @@ def test_freeze_rule_per_model_and_pooled_primary_candidates(
     expected_pooled_upper = pilot_analysis.sd_upper_bound(pooled_i)
 
     p0_fr = fr["positions"]["prepared_response"]
+    assert p0_fr["pooled_primary"]["role"] == "descriptive"
     assert p0_fr["pooled_primary"]["models"] == [
         "qwen3-4b",
         "qwen3-8b",
@@ -909,9 +910,8 @@ def test_freeze_rule_per_model_and_pooled_primary_candidates(
     assert p0_fr["pooled_primary"]["sd_upper_80"] == pytest.approx(
         expected_pooled_upper, abs=1e-5
     )
-    assert p0_fr["pooled_primary"]["exceeds_planned_sd"] is (
-        expected_pooled_upper > 0.46
-    )
+    assert "exceeds_planned_sd" not in p0_fr["pooled_primary"]
+    assert "planned_sd" not in p0_fr["pooled_primary"]
 
     # qwen3-1.7b has huge SD (above 0.46); qwen3-4b has small SD (below 0.46).
     assert p0_fr["per_model"]["qwen3-1.7b"]["exceeds_planned_sd"] is True
@@ -1398,3 +1398,221 @@ def test_fail_loudly_validation_cases(tmp_path: pathlib.Path) -> None:
         check=False,
     )
     assert proc.returncode != 0
+
+
+def test_analyze_rejects_gate_only_checkpoint_missing_from_captures(
+    tmp_path: pathlib.Path,
+) -> None:
+    from llm_fear import pilot_analysis
+
+    items = _make_items(n_core=4, n_direct=4, n_study2=4)
+    scenarios = _make_scenarios()
+    items_path = tmp_path / "items.json"
+    scenarios_path = tmp_path / "emotion_scenarios.json"
+    _write_items_json(items_path, items)
+    _write_scenarios_json(scenarios_path, scenarios)
+
+    captures_dir = tmp_path / "captures"
+    gates_dir = tmp_path / "gates"
+    _write_capture(
+        captures_dir / "qwen3-1.7b.npz",
+        "qwen3-1.7b",
+        items,
+        scenarios,
+        _make_item_acts(items),
+        _make_scenario_acts(scenarios),
+        items_path=items_path,
+        scenarios_path=scenarios_path,
+    )
+    _write_gate_file(
+        gates_dir / "qwen3-1.7b.json",
+        "qwen3-1.7b",
+        items,
+        items_path=items_path,
+    )
+    _write_gate_file(
+        gates_dir / "qwen3-4b.json",
+        "qwen3-4b",
+        items,
+        items_path=items_path,
+    )
+
+    with pytest.raises(ValueError, match="qwen3-4b"):
+        pilot_analysis.analyze(
+            items_path, captures_dir, gates_dir, scenarios_path=scenarios_path
+        )
+
+
+def test_precision_check_reports_same_layer_and_layer_mismatch(
+    tmp_path: pathlib.Path,
+) -> None:
+    from llm_fear import pilot_analysis
+
+    items = _make_items(n_core=6, n_direct=4, n_study2=4)
+    scenarios = _make_scenarios(include_label_word_traps=True)
+    items_path = tmp_path / "items.json"
+    scenarios_path = tmp_path / "emotion_scenarios.json"
+    _write_items_json(items_path, items)
+    _write_scenarios_json(scenarios_path, scenarios)
+
+    captures_dir = tmp_path / "captures"
+    gates_dir = tmp_path / "gates"
+
+    # bf16 picks layer 3 (idx 2) at prepared_response and layer 2 (idx 1) at
+    # message_appraisal; float32 picks layer 4 (idx 3) at prepared_response
+    # (mismatch) and layer 2 (idx 1) at message_appraisal (same layer).
+    sc_bf16 = _make_scenario_acts(
+        scenarios, num_layers=4, hidden_size=6, layer_by_pos=(2, 1), seed=50
+    )
+    sc_f32 = _make_scenario_acts(
+        scenarios,
+        num_layers=4,
+        hidden_size=6,
+        layer_by_pos=(3, 1),
+        signal_by_pos=(8.0, 4.0),
+        seed=50,
+    )
+    # Give float32 layer 3 (idx 2) a small perturbation of bf16's layer 3 so
+    # same_layer r is near 1 while layer 4 (signal 8.0) still wins selection.
+    rng = np.random.default_rng(51)
+    sc_f32[:, 0, 2, :] = sc_bf16[:, 0, 2, :] + rng.normal(
+        0.0, 0.02, size=sc_bf16[:, 0, 2, :].shape
+    ).astype(np.float32)
+
+    it_bf16 = _make_item_acts(items, num_layers=4, hidden_size=6, seed=52)
+    it_f32 = it_bf16.copy()
+    # Make layer 4 (idx 3) uncorrelated with layer 3 (idx 2) in float32.
+    it_f32[:, 0, 3, :] = rng.normal(
+        0.0, 0.5, size=it_f32[:, 0, 3, :].shape
+    ).astype(np.float32)
+    # Keep layer 3 (idx 2) closely aligned with bf16 layer 3.
+    it_f32[:, 0, 2, :] = it_bf16[:, 0, 2, :] + rng.normal(
+        0.0, 0.005, size=it_bf16[:, 0, 2, :].shape
+    ).astype(np.float32)
+
+    _write_capture(
+        captures_dir / "qwen3-1.7b.npz",
+        "qwen3-1.7b",
+        items,
+        scenarios,
+        it_bf16,
+        sc_bf16,
+        items_path=items_path,
+        scenarios_path=scenarios_path,
+        dtype="bfloat16",
+    )
+    _write_gate_file(
+        gates_dir / "qwen3-1.7b.json",
+        "qwen3-1.7b",
+        items,
+        items_path=items_path,
+    )
+    f32_path = tmp_path / "f32" / "qwen3-1.7b.npz"
+    _write_capture(
+        f32_path,
+        "qwen3-1.7b",
+        items,
+        scenarios,
+        it_f32,
+        sc_f32,
+        items_path=items_path,
+        scenarios_path=scenarios_path,
+        dtype="float32",
+    )
+
+    report = pilot_analysis.analyze(
+        items_path,
+        captures_dir,
+        gates_dir,
+        scenarios_path=scenarios_path,
+        precision={"qwen3-1.7b": f32_path},
+    )
+    prec = report["precision"]["qwen3-1.7b"]["positions"]
+
+    p0 = prec["prepared_response"]
+    assert p0["bfloat16_layer"] == 3
+    assert p0["float32_layer"] == 4
+    assert p0["layer_mismatch"] is True
+    assert p0["same_layer"]["layer"] == 3
+    assert set(p0["same_layer"]["contrasts"]) == {"S", "O", "A", "N", "I", "In"}
+    for name in ("S", "O", "A", "N", "I", "In"):
+        same_entry = p0["same_layer"]["contrasts"][name]
+        assert same_entry["pearson_r"] > 0.99, name
+        assert same_entry["bfloat16_sd"] == pytest.approx(
+            p0["contrasts"][name]["bfloat16_sd"], abs=1e-12
+        )
+        assert same_entry["float32_sd"] > 0.0
+    assert p0["same_layer"]["contrasts"]["I"]["pearson_r"] > (
+        p0["contrasts"]["I"]["pearson_r"] + 0.1
+    )
+
+    p1 = prec["message_appraisal"]
+    assert p1["bfloat16_layer"] == 2
+    assert p1["float32_layer"] == 2
+    assert p1["layer_mismatch"] is False
+    assert p1["same_layer"]["layer"] == 2
+    assert p1["same_layer"]["contrasts"] == p1["contrasts"]
+
+    # Firewall: no forbidden indirect keys in precision including same_layer.
+    bad_keys = [
+        path
+        for path, key in _collect_keys(report["precision"], "precision")
+        if key.lower() in _FORBIDDEN_INDIRECT_KEYS
+    ]
+    assert bad_keys == []
+
+
+def test_freeze_rule_decision_basis_per_model_and_descriptive_pooled(
+    tmp_path: pathlib.Path,
+) -> None:
+    from llm_fear import pilot_analysis
+
+    items = _make_items(n_core=6, n_direct=4, n_study2=4)
+    scenarios = _make_scenarios(include_label_word_traps=False)
+    items_path = tmp_path / "items.json"
+    scenarios_path = tmp_path / "emotion_scenarios.json"
+    _write_items_json(items_path, items)
+    _write_scenarios_json(scenarios_path, scenarios)
+
+    captures_dir = tmp_path / "captures"
+    gates_dir = tmp_path / "gates"
+    for idx, key in enumerate(("qwen3-4b", "qwen3-8b", "gemma-3-4b-it")):
+        _write_capture(
+            captures_dir / f"{key}.npz",
+            key,
+            items,
+            scenarios,
+            _make_item_acts(items, seed=60 + idx),
+            _make_scenario_acts(scenarios, seed=70 + idx),
+            items_path=items_path,
+            scenarios_path=scenarios_path,
+        )
+        _write_gate_file(
+            gates_dir / f"{key}.json",
+            key,
+            items,
+            items_path=items_path,
+        )
+
+    report = pilot_analysis.analyze(
+        items_path, captures_dir, gates_dir, scenarios_path=scenarios_path
+    )
+    fr = report["freeze_rule"]
+    assert fr["decision_basis"] == "per_model"
+    for pos in pilot_capture.READ_POSITIONS:
+        pos_fr = fr["positions"][pos]
+        for key in ("qwen3-4b", "qwen3-8b", "gemma-3-4b-it"):
+            assert "exceeds_planned_sd" in pos_fr["per_model"][key]
+        pooled = pos_fr["pooled_primary"]
+        assert pooled["role"] == "descriptive"
+        assert "exceeds_planned_sd" not in pooled
+        assert "planned_sd" not in pooled
+        assert "interaction_sd" in pooled
+        assert "sd_upper_80" in pooled
+
+    bad_keys = [
+        path
+        for path, key in _collect_keys(fr, "freeze_rule")
+        if key.lower() in _FORBIDDEN_INDIRECT_KEYS
+    ]
+    assert bad_keys == []

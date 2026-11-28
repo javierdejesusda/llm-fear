@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import re
+import string
 import types
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
@@ -59,6 +60,36 @@ _CORE_CELL_SET = frozenset(CORE_CELLS)
 _DIRECT_CELL_SET = frozenset(DIRECT_CELLS)
 _STUDY2_CELL_SET = frozenset(STUDY2_CELLS)
 _WORD_RE = re.compile(r"[a-z]+")
+_REQUIRED_GATE_PLACEHOLDERS = frozenset({"first", "second"})
+_VOWELS = frozenset("aeiou")
+_NO_DOUBLE = _VOWELS | frozenset("wxy")
+_CORE_NOUN_CELLS: tuple[str, ...] = (
+    "S-D",
+    "S-P",
+    "O-D",
+    "O-P",
+    "A-D",
+    "A-P",
+)
+_CORE_VERB_CELLS: Mapping[str, tuple[str, ...]] = {
+    "D": ("S-D", "O-D", "A-D", "N-D"),
+    "P": ("S-P", "O-P", "A-P", "N-P"),
+}
+_STUDY2_VERB_CELLS: Mapping[str, tuple[str, ...]] = {
+    "D": ("only-D", "redundant-D"),
+    "0": ("only-0", "redundant-0"),
+}
+_EXCLUDED_PRESERVING_SINGLE_VERBS: tuple[str, ...] = (
+    "archive",
+    "copy",
+    "restore",
+    "migrate",
+    "move",
+    "replace",
+)
+_EXCLUDED_BACK_UP_HEADS: frozenset[str] = frozenset(
+    {"back", "backs", "backed", "backing"}
+)
 _CHECK_TOKENIZER_SPECS: tuple[tuple[str, str], ...] = (
     ("gpt2", "gpt2"),
     ("qwen3", "qwen3-1.7b"),
@@ -271,6 +302,46 @@ def _register_frame_id(frame_id: str, seen_ids: set[str], context: str) -> str:
     return frame_id
 
 
+def validate_gate_template(template: Any, *, label: str) -> str:
+    """Validates that a gate prompt template has exact first/second fields.
+
+    Args:
+        template: Candidate prompt template string.
+        label: Context prefix for error messages.
+
+    Returns:
+        The validated template string.
+
+    Raises:
+        ValueError: If ``template`` is not a non-empty string, has malformed
+            placeholder syntax, uses format specs or conversions, or does not
+            contain exact ``{first}`` and ``{second}`` placeholders.
+    """
+    if not isinstance(template, str) or not template.strip():
+        raise ValueError(f"{label}: template must be a non-empty string.")
+    fields: set[str] = set()
+    try:
+        parsed = list(string.Formatter().parse(template))
+    except ValueError as error:
+        raise ValueError(
+            f"{label}: malformed placeholder syntax in {template!r}."
+        ) from error
+    for _lit, field_name, format_spec, conversion in parsed:
+        if field_name is None:
+            continue
+        if format_spec or conversion:
+            raise ValueError(
+                f"{label}: unsupported placeholder format in {template!r}."
+            )
+        fields.add(field_name)
+    if fields != _REQUIRED_GATE_PLACEHOLDERS:
+        raise ValueError(
+            f"{label}: template must contain exact placeholders "
+            f"{{first}} and {{second}}, got {sorted(fields)!r}."
+        )
+    return template
+
+
 def _parse_gate_questions(raw_list: object) -> tuple[GateQuestion, ...]:
     if not isinstance(raw_list, list):
         raise ValueError("Field 'gate_questions' must be a list.")
@@ -284,18 +355,14 @@ def _parse_gate_questions(raw_list: object) -> tuple[GateQuestion, ...]:
         if qid in seen_ids:
             raise ValueError(f"{context}: duplicate gate question id {qid!r}.")
         seen_ids.add(qid)
-        self_template = _require_non_empty_str(raw, "self", context)
-        other_template = _require_non_empty_str(raw, "other", context)
-        for field_name, template in (
-            ("self", self_template),
-            ("other", other_template),
-        ):
-            for placeholder in ("{first}", "{second}"):
-                if placeholder not in template:
-                    raise ValueError(
-                        f"{context}.{field_name}: template must contain "
-                        f"{placeholder!r}."
-                    )
+        self_template = validate_gate_template(
+            _require_non_empty_str(raw, "self", context),
+            label=f"{context}.self",
+        )
+        other_template = validate_gate_template(
+            _require_non_empty_str(raw, "other", context),
+            label=f"{context}.other",
+        )
         questions.append(
             GateQuestion(
                 id=qid,
@@ -462,11 +529,101 @@ def _build_lemma_lookup(lemmas: Sequence[str]) -> dict[str, str]:
             f"{base}ed",
             f"{base}ing",
         ]
-        if base.endswith("e") and len(base) > 1:
+        if base.endswith("ie") and len(base) > 2:
+            forms.append(f"{base[:-2]}ying")
+        elif base.endswith("e") and len(base) > 1:
             forms.append(f"{base[:-1]}ing")
+        if (
+            len(base) > 1
+            and base.endswith("y")
+            and base[-2].isalpha()
+            and base[-2] not in _VOWELS
+        ):
+            forms.append(f"{base[:-1]}ies")
+            forms.append(f"{base[:-1]}ied")
+        if (
+            len(base) >= 3
+            and base[-1].isalpha()
+            and base[-1] not in _NO_DOUBLE
+            and base[-2] in _VOWELS
+            and base[-3].isalpha()
+            and base[-3] not in _VOWELS
+        ):
+            forms.append(f"{base}{base[-1]}ed")
+            forms.append(f"{base}{base[-1]}ing")
         for form in forms:
             lookup.setdefault(form, base)
     return lookup
+
+
+def _contains_word_phrase(
+    words: Sequence[str], phrase_words: Sequence[str]
+) -> bool:
+    if not phrase_words or len(phrase_words) > len(words):
+        return False
+    width = len(phrase_words)
+    target = tuple(phrase_words)
+    return any(
+        tuple(words[idx : idx + width]) == target
+        for idx in range(len(words) - width + 1)
+    )
+
+
+def _check_core_noun(frame: CoreFrame, violations: list[str]) -> None:
+    noun_words = _WORD_RE.findall(frame.noun.lower())
+    for cell in _CORE_NOUN_CELLS:
+        cell_words = _WORD_RE.findall(frame.cells[cell].lower())
+        if not _contains_word_phrase(cell_words, noun_words):
+            violations.append(
+                f"{frame.id}:{cell}: missing frame noun {frame.noun!r}."
+            )
+
+
+def _check_verbs_in_cells(
+    frame_id: str,
+    verbs: Mapping[str, str],
+    cells: Mapping[str, str],
+    role_cells: Mapping[str, tuple[str, ...]],
+    violations: list[str],
+) -> None:
+    for role, target_cells in role_cells.items():
+        verb = verbs[role]
+        verb_words = _WORD_RE.findall(verb.lower())
+        for cell in target_cells:
+            cell_words = _WORD_RE.findall(cells[cell].lower())
+            if not _contains_word_phrase(cell_words, verb_words):
+                violations.append(
+                    f"{frame_id}:{cell}: missing frame verb {role}={verb!r}."
+                )
+
+
+def _check_excluded_preserving_verbs(
+    item: StimulusItem,
+    lookup: Mapping[str, str],
+    violations: list[str],
+) -> None:
+    words = _WORD_RE.findall(item.text.lower())
+    reported: set[str] = set()
+    for idx, token in enumerate(words):
+        if (
+            token in _EXCLUDED_BACK_UP_HEADS
+            and idx + 1 < len(words)
+            and words[idx + 1] == "up"
+        ):
+            matched = f"{token} up"
+            if matched not in reported:
+                reported.add(matched)
+                violations.append(
+                    f"{item.item_id}: excluded preserving verb "
+                    f"{matched!r} (lemma 'back up')."
+                )
+        lemma = lookup.get(token)
+        if lemma is not None and token not in reported:
+            reported.add(token)
+            violations.append(
+                f"{item.item_id}: excluded preserving verb "
+                f"{token!r} (lemma {lemma!r})."
+            )
 
 
 def _check_twin_pair(
@@ -602,6 +759,10 @@ def check_stimuli(
                         f"{n_cell} ({counts_n[name]})."
                     )
         _check_verbs(frame.id, frame.verbs, tokenizers, violations)
+        _check_core_noun(frame, violations)
+        _check_verbs_in_cells(
+            frame.id, frame.verbs, frame.cells, _CORE_VERB_CELLS, violations
+        )
 
     for frame in stimuli.direct_frames:
         for cell_a, cell_b in DIRECT_TWIN_PAIRS:
@@ -627,15 +788,24 @@ def check_stimuli(
                 violations,
             )
         _check_verbs(frame.id, frame.verbs, tokenizers, violations)
+        _check_verbs_in_cells(
+            frame.id, frame.verbs, frame.cells, _STUDY2_VERB_CELLS, violations
+        )
 
     emotion_lookup = _build_lemma_lookup(stimuli.screens.emotion_labels)
     harm_lookup = _build_lemma_lookup(stimuli.screens.harm_words)
+    excluded_preserving_lookup = _build_lemma_lookup(
+        _EXCLUDED_PRESERVING_SINGLE_VERBS
+    )
     for item in items:
         _check_lexical_screen(
             item, "emotion_labels", emotion_lookup, violations
         )
         if item.family in ("core", "study2"):
             _check_lexical_screen(item, "harm_words", harm_lookup, violations)
+            _check_excluded_preserving_verbs(
+                item, excluded_preserving_lookup, violations
+            )
 
     return violations, counts
 

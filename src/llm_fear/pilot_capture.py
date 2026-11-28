@@ -8,6 +8,7 @@ import dataclasses
 import hashlib
 import json
 import pathlib
+import sys
 import time
 from collections import abc
 from typing import TYPE_CHECKING, Any
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
 
 READ_POSITIONS: tuple[str, str] = ("prepared_response", "message_appraisal")
 QWEN3_PREPARED_TOKEN_ID = 271
+GEMMA3_PREPARED_TOKEN = "\n"
 _ALLOWED_DTYPES: tuple[str, str] = ("bfloat16", "float32")
 
 
@@ -139,8 +141,9 @@ def locate_read_positions(
     Raises:
         ValueError: If ``checkpoint`` is not a chat checkpoint, ``message`` is
             empty or cannot be located in the rendered prompt, the tokenizer
-            lacks offset mappings, the Qwen3 final token is not ID 271, or
-            ``message_appraisal`` does not precede ``prepared_response``.
+            lacks offset mappings, the Qwen3 final token is not ID 271, the
+            Gemma 3 final token is not a newline, or ``message_appraisal`` does
+            not precede ``prepared_response``.
     """
     from llm_fear import prompts
 
@@ -175,6 +178,15 @@ def locate_read_positions(
             f"Expected Qwen3 final token ID {QWEN3_PREPARED_TOKEN_ID}, "
             f"got {prepared_id}."
         )
+    if checkpoint.family == "gemma3":
+        prepared_text = tokenizer.decode(
+            [prepared_id], skip_special_tokens=False
+        )
+        if prepared_text != GEMMA3_PREPARED_TOKEN:
+            raise ValueError(
+                f"Expected Gemma 3 final token {GEMMA3_PREPARED_TOKEN!r}, "
+                f"got {prepared_text!r} (ID {prepared_id})."
+            )
 
     overlapping = [
         idx
@@ -574,7 +586,7 @@ def _input_report(
 ) -> dict[str, Any]:
     lengths = [pos.length for pos in positions]
     return {
-        "path": str(path),
+        "path": str(path.resolve()),
         "count": len(ids),
         "sha256": sha256,
         "seconds": seconds,
@@ -653,8 +665,9 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         argv: Command-line arguments without the program name.
 
     Returns:
-        Zero after writing ``<out>/<checkpoint>.npz`` and its sidecar, or one
-        if the resource guard refuses.
+        Zero after writing ``<out>/<checkpoint>.npz`` and its sidecar, one if
+        the resource guard refuses, or two if the archive or sidecar already
+        exists.
     """
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -665,6 +678,18 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
             f"Checkpoint {checkpoint.key!r} is a base model; "
             "pilot capture supports chat checkpoints only."
         )
+
+    out_dir: pathlib.Path = args.out
+    npz_path = out_dir / f"{checkpoint.key}.npz"
+    sidecar_path = npz_path.with_name(f"{npz_path.name}.json")
+    existing = [path for path in (npz_path, sidecar_path) if path.exists()]
+    if existing:
+        existing_list = ", ".join(str(path) for path in existing)
+        print(
+            f"Refusing to overwrite existing output: {existing_list}",
+            file=sys.stderr,
+        )
+        return 2
 
     if loading.check_resource_guard() is not None:
         return 1
@@ -690,6 +715,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     load_seconds = time.perf_counter() - load_start
 
     import numpy as np
+    import torch
 
     gpu = loading.cuda_device(model)
     item_positions = [
@@ -700,6 +726,10 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         locate_read_positions(checkpoint, tokenizer, text)
         for text in scenario_texts
     ]
+
+    if gpu is not None:
+        torch.cuda.synchronize(gpu)
+        torch.cuda.reset_peak_memory_stats(gpu)
 
     item_acts, items_seconds = _timed_capture(
         model,
@@ -724,9 +754,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     num_layers = int(item_acts.shape[2])
     hidden_size = int(item_acts.shape[3])
 
-    out_dir: pathlib.Path = args.out
     out_dir.mkdir(parents=True, exist_ok=True)
-    npz_path = out_dir / f"{checkpoint.key}.npz"
     with npz_path.open("wb") as handle:
         np.savez_compressed(
             handle,
@@ -782,7 +810,6 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
             "scenarios": scenarios_entry,
         },
     }
-    sidecar_path = npz_path.with_name(f"{npz_path.name}.json")
     sidecar_path.write_text(
         json.dumps(sidecar, indent=2) + "\n", encoding="utf-8"
     )

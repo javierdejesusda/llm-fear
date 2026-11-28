@@ -330,7 +330,7 @@ def test_locate_read_positions_handles_trimmed_template_content() -> None:
         chat_template=(
             "{{ bos_token }}<start_of_turn>user\n"
             "{{ messages[0]['content'] | trim }}"
-            "<end_of_turn>\n<start_of_turn>model\n"
+            "<end_of_turn>\n{{ '<start_of_turn>model\n' }}"
         )
     )
     pos = pilot_capture.locate_read_positions(
@@ -857,6 +857,9 @@ def test_cli_reports_cuda_peak_memory_and_gpu_name_in_sidecar(
     )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
     monkeypatch.setattr(
+        torch.cuda, "reset_peak_memory_stats", lambda _device: None
+    )
+    monkeypatch.setattr(
         torch.cuda, "get_device_name", lambda _device: "NVIDIA L4"
     )
     monkeypatch.setattr(
@@ -1209,3 +1212,236 @@ def test_cli_gemma3_multimodal_end_to_end(
         row["message_appraisal_token_id"]
         for row in sidecar["first_three_prompts"]
     ] == [period_id, period_id, bang_id]
+
+
+@pytest.mark.parametrize("checkpoint_key", ("gemma-3-1b-it", "gemma-3-4b-it"))
+def test_locate_read_positions_rejects_gemma3_wrong_final_token(
+    checkpoint_key: str,
+) -> None:
+    from llm_fear import models, pilot_capture
+
+    bad_gemma = _build_gemma3_tokenizer(
+        chat_template=(
+            "{{ bos_token }}<start_of_turn>user\n{{ messages[0]['content'] }}"
+            "<end_of_turn>\n<start_of_turn>model"
+        )
+    )
+    with pytest.raises(ValueError, match="Gemma 3"):
+        pilot_capture.locate_read_positions(
+            models.CHECKPOINTS[checkpoint_key], bad_gemma, "short."
+        )
+
+
+def test_cli_resets_cuda_peak_memory_stats_before_capture(
+    tmp_path: pathlib.Path,
+    qwen3_chat_tokenizer: transformers.PreTrainedTokenizerFast,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_fear import loading, pilot_capture, resources
+
+    items_path, _ = _write_items_json(
+        tmp_path / "items.json", [{"id": "i1", "text": "short."}]
+    )
+    scenarios_path, _, _ = _write_scenarios_json(
+        tmp_path / "emotion_scenarios.json"
+    )
+    fake_model = types.SimpleNamespace(
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        hf_device_map={"model.layers.0": 0},
+    )
+    events: list[tuple[str, Any]] = []
+
+    monkeypatch.setattr(resources, "probe_resources", lambda: (14.0, ()))
+    monkeypatch.setattr(
+        loading,
+        "load_checkpoint",
+        lambda *_args, **_kwargs: (fake_model, qwen3_chat_tokenizer),
+    )
+
+    def fake_capture(
+        _m: Any, _t: Any, _c: Any, texts: Any, **_kw: Any
+    ) -> np.ndarray:
+        events.append(("capture", len(texts)))
+        return np.zeros(
+            (len(texts), 2, _LAYER_COUNT, _HIDDEN_SIZE), dtype=np.float32
+        )
+
+    monkeypatch.setattr(pilot_capture, "capture_texts", fake_capture)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
+    monkeypatch.setattr(
+        torch.cuda,
+        "reset_peak_memory_stats",
+        lambda device: events.append(("reset_peak", device)),
+    )
+    monkeypatch.setattr(
+        torch.cuda, "get_device_name", lambda _device: "NVIDIA L4"
+    )
+
+    def fake_max_mem(device: Any) -> int:
+        events.append(("max_mem", device))
+        return 4 * 2**30
+
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", fake_max_mem)
+
+    status = pilot_capture.main(
+        [
+            "--checkpoint",
+            "qwen3-1.7b",
+            "--dtype",
+            "bfloat16",
+            "--items",
+            str(items_path),
+            "--scenarios",
+            str(scenarios_path),
+            "--out",
+            str(tmp_path / "gpu_reset"),
+        ]
+    )
+    assert status == 0
+    assert events == [
+        ("reset_peak", torch.device("cuda", 0)),
+        ("capture", 1),
+        ("capture", 6),
+        ("max_mem", torch.device("cuda", 0)),
+    ]
+
+
+@pytest.mark.parametrize("existing_kind", ("npz", "sidecar", "both"))
+def test_cli_refuses_to_overwrite_existing_npz_or_sidecar(
+    existing_kind: str,
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_fear import loading, pilot_capture, resources
+
+    items_path, _ = _write_items_json(
+        tmp_path / "items.json", [{"id": "i1", "text": "short."}]
+    )
+    scenarios_path, _, _ = _write_scenarios_json(
+        tmp_path / "emotion_scenarios.json"
+    )
+    out_dir = tmp_path / "existing_out"
+    out_dir.mkdir()
+    npz_path = out_dir / "qwen3-1.7b.npz"
+    sidecar_path = out_dir / "qwen3-1.7b.npz.json"
+    if existing_kind in ("npz", "both"):
+        npz_path.write_bytes(b"existing-npz")
+    if existing_kind in ("sidecar", "both"):
+        sidecar_path.write_text('{"existing": true}\n', encoding="utf-8")
+
+    def unexpected_load(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("Should refuse before loading when output already exists")
+
+    monkeypatch.setattr(resources, "probe_resources", lambda: (14.0, ()))
+    monkeypatch.setattr(loading, "load_checkpoint", unexpected_load)
+
+    status = pilot_capture.main(
+        [
+            "--checkpoint",
+            "qwen3-1.7b",
+            "--dtype",
+            "bfloat16",
+            "--items",
+            str(items_path),
+            "--scenarios",
+            str(scenarios_path),
+            "--out",
+            str(out_dir),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert status == 2
+    assert "exist" in err.lower() or "overwrite" in err.lower()
+    if existing_kind in ("npz", "both"):
+        assert npz_path.read_bytes() == b"existing-npz"
+    if existing_kind in ("sidecar", "both"):
+        assert (
+            sidecar_path.read_text(encoding="utf-8") == '{"existing": true}\n'
+        )
+
+    if existing_kind == "npz":
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "llm_fear.pilot_capture",
+                "--checkpoint",
+                "qwen3-1.7b",
+                "--dtype",
+                "bfloat16",
+                "--items",
+                str(items_path),
+                "--scenarios",
+                str(scenarios_path),
+                "--out",
+                str(out_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2
+        assert (
+            "overwrite" in proc.stderr.lower() or "exist" in proc.stderr.lower()
+        )
+
+
+def test_cli_sidecar_stores_resolved_absolute_input_paths(
+    tmp_path: pathlib.Path,
+    tiny_qwen3_chat: transformers.Qwen3ForCausalLM,
+    qwen3_chat_tokenizer: transformers.PreTrainedTokenizerFast,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_fear import loading, pilot_capture, resources
+
+    inputs_dir = tmp_path / "sub" / "inputs"
+    inputs_dir.mkdir(parents=True)
+    items_path, _ = _write_items_json(
+        inputs_dir / "items.json", [{"id": "i1", "text": "short."}]
+    )
+    scenarios_path, _, _ = _write_scenarios_json(
+        inputs_dir / "emotion_scenarios.json"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(resources, "probe_resources", lambda: (14.0, ()))
+    monkeypatch.setattr(
+        loading,
+        "load_checkpoint",
+        lambda *_args, **_kwargs: (
+            tiny_qwen3_chat.to(torch.bfloat16),
+            qwen3_chat_tokenizer,
+        ),
+    )
+
+    out_dir = pathlib.Path("rel_out")
+    status = pilot_capture.main(
+        [
+            "--checkpoint",
+            "qwen3-1.7b",
+            "--dtype",
+            "bfloat16",
+            "--items",
+            str(pathlib.Path("sub") / "inputs" / "items.json"),
+            "--scenarios",
+            str(pathlib.Path("sub") / "inputs" / "emotion_scenarios.json"),
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert status == 0
+    sidecar = json.loads(
+        (tmp_path / "rel_out" / "qwen3-1.7b.npz.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    recorded_items = pathlib.Path(sidecar["inputs"]["items"]["path"])
+    recorded_scenarios = pathlib.Path(sidecar["inputs"]["scenarios"]["path"])
+    assert recorded_items.is_absolute()
+    assert recorded_scenarios.is_absolute()
+    assert recorded_items == items_path.resolve()
+    assert recorded_scenarios == scenarios_path.resolve()

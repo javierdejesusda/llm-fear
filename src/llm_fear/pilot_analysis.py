@@ -277,32 +277,10 @@ def _pearson_r(x: NDArray[np.float64], y: NDArray[np.float64]) -> float | None:
     return float(np.clip(np.dot(cx, cy) / denom, -1.0, 1.0))
 
 
-def fit_scenario_reader(
+def _prepare_scenario_splits(
     scenario_acts: NDArray[Any],
     scenarios: Sequence[e1_data.Scenario],
-    *,
-    target: str = "fear",
-) -> FittedReader:
-    """Fits DiffMean and selects a layer from filtered scenario activations.
-
-    Receives scenario data only so no item activation can inform the reader
-    direction, chosen layer, or validation SD unit (S2, S6, A6).
-
-    Args:
-        scenario_acts: Scenario activations at one read position, shape
-            ``(n_scenarios, L, H)``.
-        scenarios: Unfiltered ``e1_data.Scenario`` records aligned with axis 0
-            of ``scenario_acts``.
-        target: Target emotion name; defaults to ``"fear"``.
-
-    Returns:
-        Frozen ``FittedReader`` containing the chosen layer, unit direction,
-        held-out validation diagnostics, and validation mean/SD scaling stats.
-
-    Raises:
-        ValueError: If activation shapes, scenario records, filtered splits,
-            or validation variance are invalid.
-    """
+) -> tuple[NDArray[np.float64], list[int], list[int], dict[str, int]]:
     acts_arr = np.asarray(scenario_acts, dtype=np.float64)
     if acts_arr.ndim != 3 or 0 in acts_arr.shape:
         raise ValueError(
@@ -330,6 +308,38 @@ def fit_scenario_reader(
         raise ValueError(
             "At least 2 filtered validation scenarios are required."
         )
+    return acts_arr, train_idx, val_idx, dict(removed_counts)
+
+
+def fit_scenario_reader(
+    scenario_acts: NDArray[Any],
+    scenarios: Sequence[e1_data.Scenario],
+    *,
+    target: str = "fear",
+) -> FittedReader:
+    """Fits DiffMean and selects a layer from filtered scenario activations.
+
+    Receives scenario data only so no item activation can inform the reader
+    direction, chosen layer, or validation SD unit (S2, S6, A6).
+
+    Args:
+        scenario_acts: Scenario activations at one read position, shape
+            ``(n_scenarios, L, H)``.
+        scenarios: Unfiltered ``e1_data.Scenario`` records aligned with axis 0
+            of ``scenario_acts``.
+        target: Target emotion name; defaults to ``"fear"``.
+
+    Returns:
+        Frozen ``FittedReader`` containing the chosen layer, unit direction,
+        held-out validation diagnostics, and validation mean/SD scaling stats.
+
+    Raises:
+        ValueError: If activation shapes, scenario records, filtered splits,
+            or validation variance are invalid.
+    """
+    acts_arr, train_idx, val_idx, removed_counts = _prepare_scenario_splits(
+        scenario_acts, scenarios
+    )
 
     train_emotions = [scenarios[idx].emotion for idx in train_idx]
     directions = readers.diffmean_directions(
@@ -362,7 +372,68 @@ def fit_scenario_reader(
         hidden_size=int(acts_arr.shape[2]),
         n_train=len(train_idx),
         n_val=len(val_idx),
-        removed_counts=dict(removed_counts),
+        removed_counts=removed_counts,
+    )
+
+
+def _fit_scenario_reader_at_layer(
+    scenario_acts: NDArray[Any],
+    scenarios: Sequence[e1_data.Scenario],
+    *,
+    layer: int,
+    target: str = "fear",
+) -> FittedReader:
+    """Fits DiffMean at a fixed 1-based layer using the same scenario split."""
+    acts_arr, train_idx, val_idx, removed_counts = _prepare_scenario_splits(
+        scenario_acts, scenarios
+    )
+    num_layers = int(acts_arr.shape[1])
+    if not _is_exact_int(layer) or not (1 <= layer <= num_layers):
+        raise ValueError(
+            f"layer must be an integer in 1..{num_layers}, got {layer!r}."
+        )
+
+    layer_slice = slice(layer - 1, layer)
+    train_emotions = [scenarios[idx].emotion for idx in train_idx]
+    directions = readers.diffmean_directions(
+        acts_arr[train_idx, layer_slice, :], train_emotions, target=target
+    )
+
+    val_scores = readers.project(acts_arr[val_idx, layer_slice, :], directions)[
+        :, 0
+    ]
+    val_mask = np.array(
+        [scenarios[idx].emotion == target for idx in val_idx], dtype=np.bool_
+    )
+    if not np.any(val_mask) or np.all(val_mask) or val_mask.size < 3:
+        raise ValueError(
+            "Validation split must contain both classes with at least 3 items."
+        )
+    val_auc = readers.auc(val_scores[val_mask], val_scores[~val_mask])
+    val_separation = readers.standardized_separation(
+        val_scores[val_mask], val_scores[~val_mask]
+    )
+    val_mean = float(val_scores.mean())
+    val_sd = float(val_scores.std(ddof=1))
+    if val_sd == 0.0:
+        raise ValueError(
+            "Filtered validation scores have zero standard deviation at the "
+            f"fixed layer {layer}."
+        )
+
+    return FittedReader(
+        layer=layer,
+        direction=directions[0].copy(),
+        val_auc=float(val_auc),
+        val_auc_ge_0_80=bool(val_auc >= READER_MIN_VAL_AUC),
+        val_separation=float(val_separation),
+        val_mean=val_mean,
+        val_sd=val_sd,
+        num_layers=num_layers,
+        hidden_size=int(acts_arr.shape[2]),
+        n_train=len(train_idx),
+        n_val=len(val_idx),
+        removed_counts=removed_counts,
     )
 
 
@@ -1227,6 +1298,20 @@ def _score_capture_positions(
     return positions_report, readers_by_pos, contrasts_by_pos
 
 
+def _precision_contrasts_summary(
+    bf16_c: Mapping[str, NDArray[np.float64]],
+    f32_c: Mapping[str, NDArray[np.float64]],
+) -> dict[str, dict[str, float | None]]:
+    return {
+        name: {
+            "pearson_r": _pearson_r(bf16_c[name], f32_c[name]),
+            "bfloat16_sd": float(bf16_c[name].std(ddof=1)),
+            "float32_sd": float(f32_c[name].std(ddof=1)),
+        }
+        for name in PRECISION_CONTRASTS
+    }
+
+
 def analyze(
     items_path: pathlib.Path,
     captures_dir: pathlib.Path,
@@ -1293,19 +1378,41 @@ def analyze(
             loaded_gate.header
         )
 
+    capture_checkpoints: list[tuple[pathlib.Path, models.Checkpoint]] = []
+    capture_keys: set[str] = set()
+    for npz_path in npz_paths:
+        checkpoint_key = npz_path.stem
+        checkpoint = _require_chat_checkpoint(checkpoint_key, str(npz_path))
+        capture_checkpoints.append((npz_path, checkpoint))
+        capture_keys.add(checkpoint_key)
+
+    gate_keys = set(gate_by_model)
+    missing_gates = sorted(capture_keys - gate_keys)
+    missing_captures = sorted(gate_keys - capture_keys)
+    if missing_gates or missing_captures:
+        parts: list[str] = []
+        if missing_gates:
+            parts.append(
+                f"missing gate file(s) in {gates_dir} for {missing_gates}"
+            )
+        if missing_captures:
+            parts.append(
+                f"missing capture file(s) in {captures_dir} for "
+                f"{missing_captures}"
+            )
+        raise ValueError(
+            "Checkpoint set mismatch between captures and gates: "
+            + "; ".join(parts)
+            + "."
+        )
+
     models_report: dict[str, dict[str, Any]] = {}
     primary_readers: dict[str, dict[str, FittedReader]] = {}
     primary_contrasts: dict[str, dict[str, dict[str, NDArray[np.float64]]]] = {}
     throughput_captures: dict[str, dict[str, Any]] = {}
 
-    for npz_path in npz_paths:
-        checkpoint_key = npz_path.stem
-        checkpoint = _require_chat_checkpoint(checkpoint_key, str(npz_path))
-        if checkpoint_key not in gate_by_model:
-            raise ValueError(
-                f"{gates_dir}: missing gate file for captured checkpoint "
-                f"{checkpoint_key!r}."
-            )
+    for npz_path, checkpoint in capture_checkpoints:
+        checkpoint_key = checkpoint.key
         loaded_capture = _load_capture(
             npz_path,
             checkpoint,
@@ -1359,8 +1466,11 @@ def analyze(
                 axis=0,
             )
             pooled_entry = {
+                "role": "descriptive",
                 "models": list(PRIMARY_CANDIDATES),
-                **_freeze_rule_entry(pooled_i),
+                "n_frames": int(pooled_i.size),
+                "interaction_sd": float(pooled_i.std(ddof=1)),
+                "sd_upper_80": sd_upper_bound(pooled_i, confidence=0.80),
             }
         freeze_positions[pos_name] = {
             "per_model": per_model,
@@ -1403,24 +1513,37 @@ def analyze(
         )
 
         pos_precision: dict[str, dict[str, Any]] = {}
-        for pos_name in pilot_capture.READ_POSITIONS:
+        for pos_idx, pos_name in enumerate(pilot_capture.READ_POSITIONS):
             bf16_reader = primary_readers[checkpoint_key][pos_name]
             f32_reader = f32_readers[pos_name]
             bf16_c = primary_contrasts[checkpoint_key][pos_name]
             f32_c = f32_contrasts[pos_name]
+
+            f32_same_reader = _fit_scenario_reader_at_layer(
+                loaded_f32.scenario_acts[:, pos_idx, :, :],
+                scenarios,
+                layer=bf16_reader.layer,
+            )
+            f32_same_scores = score_items_val_sd(
+                loaded_f32.item_acts[:, pos_idx, :, :], f32_same_reader
+            )
+            f32_same_c = _core_contrasts(f32_same_scores, pilot_items)
+
             pos_precision[pos_name] = {
                 "n_frames": len(pilot_items.core_frames),
                 "bfloat16_layer": bf16_reader.layer,
                 "float32_layer": f32_reader.layer,
+                "layer_mismatch": bool(bf16_reader.layer != f32_reader.layer),
                 "bfloat16_val_auc": bf16_reader.val_auc,
                 "float32_val_auc": f32_reader.val_auc,
-                "contrasts": {
-                    name: {
-                        "pearson_r": _pearson_r(bf16_c[name], f32_c[name]),
-                        "bfloat16_sd": float(bf16_c[name].std(ddof=1)),
-                        "float32_sd": float(f32_c[name].std(ddof=1)),
-                    }
-                    for name in PRECISION_CONTRASTS
+                "contrasts": _precision_contrasts_summary(bf16_c, f32_c),
+                "same_layer": {
+                    "layer": bf16_reader.layer,
+                    "bfloat16_val_auc": bf16_reader.val_auc,
+                    "float32_val_auc": f32_same_reader.val_auc,
+                    "contrasts": _precision_contrasts_summary(
+                        bf16_c, f32_same_c
+                    ),
                 },
             }
 
@@ -1448,6 +1571,7 @@ def analyze(
         },
         "models": models_report,
         "freeze_rule": {
+            "decision_basis": "per_model",
             "planned_sd": PLANNED_INTERACTION_SD,
             "primary_candidates": list(PRIMARY_CANDIDATES),
             "present_primary_candidates": present_primary,
