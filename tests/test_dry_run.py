@@ -262,6 +262,45 @@ def test_cli_writes_timing_report_for_default_batch_sizes(
 
 
 @pytest.mark.parametrize(
+    ("sizes", "prompts"),
+    ((("8",), 64), (("40",), 128), (("8", "32", "64", "128"), 256)),
+)
+def test_cli_times_each_batch_size_over_at_least_two_full_batches(
+    sizes: tuple[str, ...],
+    prompts: int,
+    tmp_path: pathlib.Path,
+    tiny_gpt2: transformers.GPT2LMHeadModel,
+    tiny_tokenizer: transformers.PreTrainedTokenizerFast,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_fear import dry_run
+
+    monkeypatch.setattr(
+        dry_run, "_load_checkpoint", lambda *_args: (tiny_gpt2, tiny_tokenizer)
+    )
+    result = _run_cli(tmp_path, monkeypatch, "--batch-sizes", *sizes)
+    assert result["batches"].keys() == {f"bs{size}" for size in sizes}
+    for batch in result["batches"].values():
+        assert batch["capture_shape"] == [prompts, 3, 32]
+
+
+@pytest.mark.parametrize("size", ("0", "-8", "eight"))
+def test_cli_rejects_a_non_positive_batch_size_before_loading(
+    size: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from llm_fear import dry_run, resources
+
+    def unexpected_load(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Loaded a model despite an invalid batch size")
+
+    monkeypatch.setattr(dry_run, "_load_checkpoint", unexpected_load)
+    monkeypatch.setattr(resources, "probe_resources", lambda: (14.0, ()))
+    with pytest.raises(SystemExit) as raised:
+        dry_run.main(["--model", "gpt2", "--batch-sizes", "8", size])
+    assert raised.value.code == 2
+
+
+@pytest.mark.parametrize(
     ("flags", "expected"),
     (
         ((), {0: "7GiB", "cpu": "12GiB"}),
@@ -301,7 +340,9 @@ def test_cli_passes_offload_caps_to_loader_and_report(
     monkeypatch.setattr(
         transformers.AutoModelForCausalLM, "from_pretrained", fake_model
     )
-    monkeypatch.setattr(dry_run, "time_batches", lambda *_args: _ONE_BATCH)
+    monkeypatch.setattr(
+        dry_run, "time_batches", lambda *_args, **_kwargs: _ONE_BATCH
+    )
     result = _run_cli(tmp_path, monkeypatch, *flags)
     assert received == [expected]
     assert result["max_memory"] == {
@@ -326,7 +367,9 @@ def test_cli_reports_the_cuda_device_that_runs_the_forwards(
     monkeypatch.setattr(
         dry_run, "_load_checkpoint", lambda *_args: (model, None)
     )
-    monkeypatch.setattr(dry_run, "time_batches", lambda *_args: _ONE_BATCH)
+    monkeypatch.setattr(
+        dry_run, "time_batches", lambda *_args, **_kwargs: _ONE_BATCH
+    )
     monkeypatch.setattr(torch.cuda, "get_device_name", device_name)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _device: 0)
     result = _run_cli(tmp_path, monkeypatch)
@@ -356,7 +399,9 @@ def test_cli_reads_os_peak_rss_once_after_timing(
         assert who == 0
         return types.SimpleNamespace(ru_maxrss=read_peak())
 
-    def time_batches(*_args: object) -> dict[str, dry_run.BatchTiming]:
+    def time_batches(
+        *_args: object, **_kwargs: object
+    ) -> dict[str, dry_run.BatchTiming]:
         events.append("timed")
         return _ONE_BATCH
 

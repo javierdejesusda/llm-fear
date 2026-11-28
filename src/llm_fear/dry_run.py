@@ -6,6 +6,7 @@ import argparse
 import collections
 import itertools
 import json
+import math
 import pathlib
 import sys
 import time
@@ -170,7 +171,7 @@ def time_batches(
             device=input_device,
         )
 
-    # One untimed forward keeps one-time CUDA and offload setup out of bs8.
+    # One untimed forward keeps one-time CUDA and offload setup out of timing.
     capture_batch(messages[: batch_sizes[0]])
     timings: dict[str, BatchTiming] = {}
     for size in batch_sizes:
@@ -200,6 +201,16 @@ def _peak_rss_bytes() -> int:
     return peak if sys.platform == "darwin" else peak * 1024
 
 
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a positive integer")
+    return value
+
+
 def main(argv: abc.Sequence[str] | None = None) -> int:
     """Runs the guarded timing benchmark and writes its JSON report.
 
@@ -225,6 +236,14 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         "--cpu-memory",
         default="12GiB",
         help="CPU cap for offloaded weights (default: laptop value).",
+    )
+    parser.add_argument(
+        "--batch-sizes",
+        type=_positive_int,
+        nargs="+",
+        default=[8, 32],
+        help="Batch sizes to time; the prompts repeat until each size runs "
+        "at least two full batches (default: 8 32).",
     )
     args = parser.parse_args(argv)
     try:
@@ -253,7 +272,14 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     placements = getattr(model, "hf_device_map", {"": model.device})
     gpu = _cuda_device(model)
     load_vram = _peak_vram_gib(gpu)
-    batches = time_batches(model, tokenizer, checkpoint, _MESSAGES)
+    repeats = math.ceil(2 * max(args.batch_sizes) / len(_MESSAGES))
+    batches = time_batches(
+        model,
+        tokenizer,
+        checkpoint,
+        _MESSAGES * repeats,
+        batch_sizes=args.batch_sizes,
+    )
     report = {
         "checkpoint": checkpoint.repo_id,
         "revision": checkpoint.revision,
