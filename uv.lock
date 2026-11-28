@@ -297,6 +297,7 @@ dependencies = [
     { name = "numpy" },
     { name = "psutil" },
     { name = "scikit-learn" },
+    { name = "scipy" },
     { name = "torch" },
     { name = "transformers" },
 ]
@@ -314,6 +315,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "psutil" },
     { name = "scikit-learn", specifier = "==1.9.1" },
+    { name = "scipy", specifier = "==1.18.1" },
     { name = "torch", specifier = "==2.15.0", index = "https://download.pytorch.org/whl/cu132" },
     { name = "transformers", specifier = "==5.23.0" },
 ]
