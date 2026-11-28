@@ -20,6 +20,10 @@ class ResourceProbeError(RuntimeError):
     """Available RAM or GPU memory use cannot be determined."""
 
 
+class _UnmeasuredGpuMemoryError(ValueError):
+    """nvidia-smi explicitly reports that memory use is unavailable."""
+
+
 def guard_failure(
     free_ram_gb: float, other_gpu_mb: abc.Sequence[int]
 ) -> str | None:
@@ -108,8 +112,7 @@ def _gpu_usage_mib(current_pid: int) -> tuple[int, ...]:
     """Reads GPU memory held by every other process.
 
     The nvidia-smi XML query includes graphics processes, unlike
-    --query-compute-apps. On Windows, an N/A reading falls back to the
-    Windows GPU counters.
+    --query-compute-apps.
 
     Args:
         current_pid: Process to leave out of the result.
@@ -119,6 +122,7 @@ def _gpu_usage_mib(current_pid: int) -> tuple[int, ...]:
 
     Raises:
         ValueError: If no GPU or process data can be read reliably.
+        _UnmeasuredGpuMemoryError: If a process reports N/A for memory use.
     """
     gpus = ElementTree.fromstring(_query(["nvidia-smi", "-q", "-x"])).findall(
         "gpu"
@@ -137,8 +141,10 @@ def _gpu_usage_mib(current_pid: int) -> tuple[int, ...]:
             memory = process.findtext("used_memory", "").strip()
             amount = re.fullmatch(r"(\d+) MiB", memory)
             if amount is None:
-                if sys.platform == "win32" and memory in ("N/A", "[N/A]"):
-                    return _windows_gpu_usage_mib(current_pid)
+                if memory in ("N/A", "[N/A]"):
+                    raise _UnmeasuredGpuMemoryError(
+                        f"Unavailable GPU memory measurement: {memory!r}"
+                    )
                 raise ValueError(
                     f"Unavailable GPU memory measurement: {memory!r}"
                 )
@@ -162,7 +168,13 @@ def probe_resources() -> tuple[float, tuple[int, ...]]:
             f"Cannot determine free RAM: {error}"
         ) from error
     try:
-        gpu_usage = _gpu_usage_mib(os.getpid())
+        current_pid = os.getpid()
+        try:
+            gpu_usage = _gpu_usage_mib(current_pid)
+        except _UnmeasuredGpuMemoryError:
+            if sys.platform != "win32":
+                raise
+            gpu_usage = _windows_gpu_usage_mib(current_pid)
     except (
         OSError,
         subprocess.SubprocessError,

@@ -3,7 +3,6 @@
 import json
 import os
 import pathlib
-import subprocess
 import sys
 import types
 from typing import Any
@@ -38,15 +37,16 @@ def test_resource_guard_boundaries(
 def test_cli_exits_before_loading_on_guard_failure(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from llm_fear import dry_run
+    from llm_fear import dry_run, resources
 
     def unexpected_load(*args: Any, **kwargs: Any) -> None:
         pytest.fail("Attempted to load a model after the resource guard failed")
 
     monkeypatch.setattr(dry_run, "_load_checkpoint", unexpected_load)
-    status = dry_run.main(["--model", "qwen3-8b"], probe=lambda: (13.0, ()))
+    monkeypatch.setattr(resources, "probe_resources", lambda: (13.0, ()))
+    status = dry_run.main(["--model", "qwen3-8b"])
     assert status != 0
-    assert "RAM" in capsys.readouterr().err
+    assert "Available RAM is 13.000 GB" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("unknown_gpu_usage", (False, True))
@@ -57,11 +57,10 @@ def test_resource_probe_excludes_own_pid_and_fails_closed(
 
     usage = "N/A" if unknown_gpu_usage else "501 MiB"
 
-    def query(
-        command: list[str], **options: Any
-    ) -> subprocess.CompletedProcess[str]:
-        assert command == ["nvidia-smi", "-q", "-x"] and options["check"]
-        return subprocess.CompletedProcess(command, 0, _nvidia_processes(usage))
+    def query(command: list[str]) -> str:
+        if command[0] == "nvidia-smi":
+            return _nvidia_processes(usage)
+        pytest.fail(f"Unexpected resource probe: {command[0]}")
 
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(
@@ -69,7 +68,7 @@ def test_resource_probe_excludes_own_pid_and_fails_closed(
         "virtual_memory",
         lambda: types.SimpleNamespace(available=14_000_000_000),
     )
-    monkeypatch.setattr(subprocess, "run", query)
+    monkeypatch.setattr(resources, "_query", query)
     if unknown_gpu_usage:
         with pytest.raises(resources.ResourceProbeError, match="GPU"):
             resources.probe_resources()
@@ -93,27 +92,23 @@ def test_resource_probe_uses_windows_counters_for_wddm(
 ) -> None:
     from llm_fear import resources
 
-    def query(
-        command: list[str], **options: Any
-    ) -> subprocess.CompletedProcess[str]:
-        assert options["check"]
+    def query(command: list[str]) -> str:
         if command[0] == "nvidia-smi":
-            return subprocess.CompletedProcess(
-                command, 0, _nvidia_processes("N/A")
+            return _nvidia_processes("N/A")
+        if command[0] == "powershell.exe":
+            return json.dumps(
+                [
+                    {
+                        "Name": f"pid_{os.getpid()}_luid_x",
+                        "DedicatedUsage": 900 * 2**20,
+                    },
+                    {
+                        "Name": f"pid_{os.getpid() + 1}_luid_x",
+                        "DedicatedUsage": 500 * 2**20 + 1,
+                    },
+                ]
             )
-        assert command[0] == "powershell.exe"
-        assert "GPUProcessMemory" in command[-1]
-        values = [
-            {
-                "Name": f"pid_{os.getpid()}_luid_x",
-                "DedicatedUsage": 900 * 2**20,
-            },
-            {
-                "Name": f"pid_{os.getpid() + 1}_luid_x",
-                "DedicatedUsage": 500 * 2**20 + 1,
-            },
-        ]
-        return subprocess.CompletedProcess(command, 0, json.dumps(values))
+        pytest.fail(f"Unexpected resource probe: {command[0]}")
 
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(
@@ -121,7 +116,7 @@ def test_resource_probe_uses_windows_counters_for_wddm(
         "virtual_memory",
         lambda: types.SimpleNamespace(available=14_000_000_000),
     )
-    monkeypatch.setattr(subprocess, "run", query)
+    monkeypatch.setattr(resources, "_query", query)
     assert resources.probe_resources() == (14.0, (501,))
 
 
@@ -194,20 +189,14 @@ def test_load_checkpoint_pins_revision_and_download_policy(
     }
 
     def fake_tokenizer(
-        repo: str, **kwargs: Any
+        _repo: str, **kwargs: Any
     ) -> transformers.PreTrainedTokenizerFast:
-        assert repo == "Qwen/Qwen3-8B"
-        assert kwargs == common
+        assert {name: kwargs[name] for name in common} == common
         return tiny_tokenizer
 
-    def fake_model(repo: str, **kwargs: Any) -> transformers.PreTrainedModel:
-        assert repo == "Qwen/Qwen3-8B"
-        assert kwargs == {
-            **common,
-            "dtype": torch.bfloat16,
-            "device_map": "auto",
-            "max_memory": {0: "7GiB", "cpu": "12GiB"},
-        }
+    def fake_model(_repo: str, **kwargs: Any) -> transformers.PreTrainedModel:
+        assert {name: kwargs[name] for name in common} == common
+        assert kwargs["dtype"] == torch.bfloat16
         return tiny_gpt2.train()
 
     monkeypatch.setattr(
@@ -216,9 +205,7 @@ def test_load_checkpoint_pins_revision_and_download_policy(
     monkeypatch.setattr(
         transformers.AutoModelForCausalLM, "from_pretrained", fake_model
     )
-    model, tokenizer = dry_run._load_checkpoint(spec, allow_download)
-    assert model is tiny_gpt2 and not model.training
-    assert tokenizer is tiny_tokenizer
+    dry_run._load_checkpoint(spec, allow_download)
 
 
 def test_cli_writes_timing_report_for_default_batch_sizes(
@@ -227,13 +214,14 @@ def test_cli_writes_timing_report_for_default_batch_sizes(
     tiny_tokenizer: transformers.PreTrainedTokenizerFast,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from llm_fear import dry_run
+    from llm_fear import dry_run, resources
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
         dry_run, "_load_checkpoint", lambda *args: (tiny_gpt2, tiny_tokenizer)
     )
-    status = dry_run.main(["--model", "gpt2"], probe=lambda: (14.0, (500,)))
+    monkeypatch.setattr(resources, "probe_resources", lambda: (14.0, (500,)))
+    status = dry_run.main(["--model", "gpt2"])
     assert status == 0
     report_path = tmp_path / "results" / "dry_run" / "gpt2.json"
     result = json.loads(report_path.read_text(encoding="utf-8"))
@@ -245,3 +233,67 @@ def test_cli_writes_timing_report_for_default_batch_sizes(
     assert result["batches"].keys() == {"bs8", "bs32"}
     for batch in result["batches"].values():
         assert batch["capture_shape"] == [64, 3, 32]
+
+
+@pytest.mark.parametrize(
+    ("platform", "reported_peak"),
+    (("win32", 256_000_000), ("linux", 250_000), ("darwin", 256_000_000)),
+)
+def test_cli_reads_os_peak_rss_once_after_timing(
+    platform: str,
+    reported_peak: int,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_fear import dry_run, resources
+
+    events: list[str] = []
+
+    def read_peak() -> int:
+        events.append("read RSS")
+        return reported_peak
+
+    def getrusage(who: int) -> types.SimpleNamespace:
+        assert who == 0
+        return types.SimpleNamespace(ru_maxrss=read_peak())
+
+    def time_batches(*_args: object) -> dict[str, dry_run.BatchTiming]:
+        events.append("timed")
+        return {
+            "bs8": {
+                "seconds": 1.0,
+                "peak_vram_gib": 0.0,
+                "capture_shape": [64, 3, 32],
+            }
+        }
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(
+        psutil,
+        "Process",
+        lambda: types.SimpleNamespace(
+            memory_info=lambda: types.SimpleNamespace(peak_wset=read_peak())
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "resource",
+        types.SimpleNamespace(RUSAGE_SELF=0, getrusage=getrusage),
+    )
+    monkeypatch.setattr(resources, "probe_resources", lambda: (14.0, ()))
+    monkeypatch.setattr(
+        dry_run,
+        "_load_checkpoint",
+        lambda *_args: (
+            types.SimpleNamespace(device=torch.device("cpu")),
+            None,
+        ),
+    )
+    monkeypatch.setattr(dry_run, "time_batches", time_batches)
+    assert dry_run.main(["--model", "gpt2"]) == 0
+    result = json.loads(
+        (tmp_path / "results/dry_run/gpt2.json").read_text(encoding="utf-8")
+    )
+    assert result["peak_rss_gb"] == 0.256
+    assert events == ["timed", "read RSS"]

@@ -30,12 +30,11 @@ def render_prompt(
     """
     if checkpoint.kind == "base":
         return _BASE_FRAME.format(message=message)
-    options = {"enable_thinking": False} if checkpoint.family == "qwen3" else {}
     return tokenizer.apply_chat_template(
         [{"role": "user", "content": message}],
         tokenize=False,
         add_generation_prompt=True,
-        **options,
+        enable_thinking=False,
     )
 
 
@@ -56,29 +55,28 @@ def encode_batch(
 
     Raises:
         ValueError: If the batch is empty or required token IDs are missing,
-            or a Gemma prompt does not have exactly one leading BOS.
+            or a prompt does not have its required single leading BOS.
     """
     if not messages:
         raise ValueError("At least one message is required.")
     texts = [render_prompt(checkpoint, tokenizer, text) for text in messages]
     rows = tokenizer(texts, add_special_tokens=False)["input_ids"]
-    bos_id = tokenizer.bos_token_id
-    if checkpoint.kind == "base":
-        if checkpoint.family == "qwen3":
-            # E1 uses the model's BOS; base tokenizers may not expose it.
-            bos_id = tokenizer.convert_tokens_to_ids("<|endoftext|>")
-        if bos_id is None:
+    leading_token = checkpoint.leading_token
+    if leading_token is not None:
+        bos_id = tokenizer.convert_tokens_to_ids(leading_token)
+        if bos_id is None or tokenizer.convert_ids_to_tokens(bos_id) != (
+            leading_token
+        ):
             raise ValueError(f"{checkpoint.key} has no BOS token ID.")
-        rows = [[bos_id, *row] for row in rows]
-
-    if checkpoint.family == "gemma3" and (
-        bos_id is None
-        or any(
+        if checkpoint.kind == "base":
+            rows = [[bos_id, *row] for row in rows]
+        if any(
             not row or row[0] != bos_id or row.count(bos_id) != 1
             for row in rows
-        )
-    ):
-        raise ValueError("Gemma requires exactly one leading BOS per row.")
+        ):
+            raise ValueError(
+                f"{checkpoint.key} requires exactly one leading BOS per row."
+            )
     pad_id = tokenizer.pad_token_id
     if pad_id is None:
         pad_id = tokenizer.eos_token_id

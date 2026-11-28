@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import argparse
 import collections
-import contextlib
 import itertools
 import json
 import pathlib
 import sys
-import threading
 import time
 from collections import abc
 from typing import TYPE_CHECKING, TypedDict
@@ -158,81 +156,51 @@ def time_batches(
     input_device = model.get_input_embeddings().weight.device
     if input_device.type == "meta":
         input_device = gpu or torch.device("cpu")
+
+    def capture_batch(batch: abc.Sequence[str]) -> torch.Tensor:
+        encoded = prompts.encode_batch(checkpoint, tokenizer, batch)
+        return capture.capture_last_token(
+            model,
+            encoded["input_ids"],
+            encoded["attention_mask"],
+            device=input_device,
+        )
+
     # One untimed forward keeps one-time CUDA and offload setup out of bs8.
-    warmup = prompts.encode_batch(
-        checkpoint, tokenizer, messages[: batch_sizes[0]]
-    ).to(input_device)
-    capture.capture_last_token(
-        model, warmup["input_ids"], warmup["attention_mask"]
-    )
+    capture_batch(messages[: batch_sizes[0]])
     timings: dict[str, BatchTiming] = {}
     for size in batch_sizes:
         if gpu is not None:
             torch.cuda.synchronize(gpu)
             torch.cuda.reset_peak_memory_stats(gpu)
         start = time.perf_counter()
-        completed = 0
         for offset in range(0, len(messages), size):
-            encoded = prompts.encode_batch(
-                checkpoint, tokenizer, messages[offset : offset + size]
-            ).to(input_device)
-            states = capture.capture_last_token(
-                model, encoded["input_ids"], encoded["attention_mask"]
-            )
-            completed += states.shape[0]
+            states = capture_batch(messages[offset : offset + size])
         if gpu is not None:
             torch.cuda.synchronize(gpu)
         timings[f"bs{size}"] = {
             "seconds": time.perf_counter() - start,
             "peak_vram_gib": _peak_vram_gib(gpu),
-            "capture_shape": [completed, *states.shape[1:]],
+            "capture_shape": [len(messages), *states.shape[1:]],
         }
     return timings
 
 
-@contextlib.contextmanager
-def _monitor_rss() -> abc.Iterator[abc.Callable[[], int]]:
-    """Samples this process's resident memory in a background thread.
+def _peak_rss_bytes() -> int:
+    if sys.platform == "win32":
+        return psutil.Process().memory_info().peak_wset
 
-    Yields:
-        A callable that returns the peak RSS in bytes seen so far.
-    """
-    process = psutil.Process()
-    stop = threading.Event()
-    peak = 0
+    import resource
 
-    def sample() -> None:
-        nonlocal peak
-        info = process.memory_info()
-        peak = max(peak, info.rss, getattr(info, "peak_wset", 0))
-
-    def sample_until_stopped() -> None:
-        while not stop.wait(0.05):
-            sample()
-
-    sample()
-    worker = threading.Thread(target=sample_until_stopped, daemon=True)
-    worker.start()
-    try:
-        yield lambda: peak
-    finally:
-        stop.set()
-        worker.join()
-        sample()
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if sys.platform == "darwin" else peak * 1024
 
 
-def main(
-    argv: abc.Sequence[str] | None = None,
-    *,
-    probe: abc.Callable[
-        [], tuple[float, tuple[int, ...]]
-    ] = resources.probe_resources,
-) -> int:
+def main(argv: abc.Sequence[str] | None = None) -> int:
     """Runs the guarded timing benchmark and writes its JSON report.
 
     Args:
         argv: Command-line arguments without the program name.
-        probe: Resource observer, injectable for CPU-only tests.
 
     Returns:
         Zero after writing a report, or one if the resource guard refuses.
@@ -246,7 +214,7 @@ def main(
     )
     args = parser.parse_args(argv)
     try:
-        reason = resources.guard_failure(*probe())
+        reason = resources.guard_failure(*resources.probe_resources())
     except resources.ResourceProbeError as error:
         reason = str(error)
     if reason is not None:
@@ -254,13 +222,12 @@ def main(
         return 1
 
     checkpoint = models.CHECKPOINTS[args.model]
-    with _monitor_rss() as peak_rss:
-        start = time.perf_counter()
-        model, tokenizer = _load_checkpoint(checkpoint, args.allow_download)
-        load_seconds = time.perf_counter() - start
-        placements = getattr(model, "hf_device_map", {"": model.device})
-        load_vram = _peak_vram_gib(_cuda_device(model))
-        batches = time_batches(model, tokenizer, checkpoint, _MESSAGES)
+    start = time.perf_counter()
+    model, tokenizer = _load_checkpoint(checkpoint, args.allow_download)
+    load_seconds = time.perf_counter() - start
+    placements = getattr(model, "hf_device_map", {"": model.device})
+    load_vram = _peak_vram_gib(_cuda_device(model))
+    batches = time_batches(model, tokenizer, checkpoint, _MESSAGES)
     report = {
         "checkpoint": checkpoint.repo_id,
         "revision": checkpoint.revision,
@@ -271,7 +238,7 @@ def main(
         "peak_vram_gib": max(
             load_vram, *(batch["peak_vram_gib"] for batch in batches.values())
         ),
-        "peak_rss_gb": peak_rss() / 1e9,
+        "peak_rss_gb": _peak_rss_bytes() / 1e9,
         "batches": batches,
     }
     output = pathlib.Path("results", "dry_run", f"{checkpoint.key}.json")

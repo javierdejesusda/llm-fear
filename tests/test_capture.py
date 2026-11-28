@@ -5,47 +5,6 @@ import torch
 import transformers
 
 
-@pytest.fixture(params=("gpt2", "qwen3", "gemma3-text", "gemma3-multimodal"))
-def tiny_decoder(
-    request: pytest.FixtureRequest, tiny_gpt2: transformers.GPT2LMHeadModel
-) -> transformers.PreTrainedModel:
-    if request.param == "gpt2":
-        return tiny_gpt2
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(29)
-        text_args = {
-            "vocab_size": 64,
-            "hidden_size": 32,
-            "intermediate_size": 64,
-            "num_hidden_layers": 3,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "head_dim": 8,
-            "max_position_embeddings": 32,
-        }
-        if request.param == "qwen3":
-            return transformers.Qwen3ForCausalLM(
-                transformers.Qwen3Config(**text_args)
-            ).eval()
-        text = transformers.Gemma3TextConfig(**text_args)
-        if request.param == "gemma3-text":
-            return transformers.Gemma3ForCausalLM(text).eval()
-        vision = transformers.SiglipVisionConfig(
-            hidden_size=16,
-            intermediate_size=32,
-            num_hidden_layers=1,
-            num_attention_heads=4,
-            image_size=8,
-            patch_size=4,
-        )
-        config = transformers.Gemma3Config(
-            text_config=text, vision_config=vision, mm_tokens_per_image=4
-        )
-        model = transformers.AutoModelForCausalLM.from_config(config)
-        assert isinstance(model, transformers.Gemma3ForConditionalGeneration)
-        return model.eval()
-
-
 @torch.inference_mode()
 def test_each_pre_norm_hook_matches_hidden_states(
     tiny_decoder: transformers.PreTrainedModel,
@@ -92,7 +51,44 @@ def test_rejects_right_padding(tiny_gpt2: transformers.GPT2LMHeadModel) -> None:
     ids = torch.tensor([[4, 0], [7, 8]])
     mask = torch.tensor([[1, 0], [1, 1]])
     with pytest.raises(ValueError, match="left-padded"):
-        capture.capture_last_token(tiny_gpt2, ids, mask)
+        capture.capture_last_token(tiny_gpt2, ids, mask, device="meta")
+
+
+def test_capture_bypasses_lm_head(
+    tiny_decoder: transformers.PreTrainedModel,
+) -> None:
+    from llm_fear import capture
+
+    def unexpected_head(
+        _module: torch.nn.Module, _inputs: tuple[object, ...]
+    ) -> None:
+        pytest.fail("Capture ran the language modeling head")
+
+    hook = tiny_decoder.get_output_embeddings().register_forward_pre_hook(
+        unexpected_head
+    )
+    try:
+        ids = torch.tensor([[4, 5], [7, 8]])
+        actual = capture.capture_last_token(
+            tiny_decoder, ids, torch.ones_like(ids)
+        )
+    finally:
+        hook.remove()
+    assert actual.shape == (2, 3, 32)
+
+
+@pytest.mark.parametrize("tiny_decoder", ["gemma3-multimodal"], indirect=True)
+def test_multimodal_gemma_capture_keeps_image_placeholder_mapping(
+    tiny_decoder: transformers.PreTrainedModel,
+) -> None:
+    from llm_fear import capture
+
+    ids = torch.tensor([[4, tiny_decoder.config.image_token_id, 6]])
+    mask = torch.ones_like(ids)
+    actual = capture.capture_last_token(tiny_decoder, ids, mask)
+    ids[0, 1] = 0
+    expected = capture.capture_last_token(tiny_decoder, ids, mask)
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize("as_tuple", (False, True))
@@ -104,5 +100,6 @@ def test_hook_extracts_final_state_without_dropping_batch_rows(
     layer_output = torch.arange(24).reshape(3, 4, 2).to(torch.bfloat16)
     output = (layer_output, None) if as_tuple else layer_output
     actual = capture._last_token(output)
-    expected = torch.tensor([[6.0, 7.0], [14.0, 15.0], [22.0, 23.0]])
+    layer_output.zero_()
+    expected = torch.tensor([[6, 7], [14, 15], [22, 23]], dtype=torch.bfloat16)
     torch.testing.assert_close(actual, expected)
