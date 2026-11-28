@@ -61,9 +61,11 @@ class BatchTiming(TypedDict):
 
 
 def _load_checkpoint(
-    checkpoint: models.Checkpoint, allow_download: bool
+    checkpoint: models.Checkpoint,
+    allow_download: bool,
+    max_memory: dict[int | str, str],
 ) -> tuple[transformers.PreTrainedModel, transformers.PreTrainedTokenizerBase]:
-    """Loads a checkpoint at its pinned revision with CPU offload.
+    """Loads a checkpoint at its pinned revision, offloading past the caps.
 
     This is the only path that can fetch files, and it does so only when
     `allow_download` is true.
@@ -71,6 +73,7 @@ def _load_checkpoint(
     Args:
         checkpoint: Registry entry with the repo id and pinned revision.
         allow_download: Whether missing files may be downloaded.
+        max_memory: Accelerate memory caps for GPU 0 and the CPU.
 
     Returns:
         The model in eval mode and its tokenizer.
@@ -89,7 +92,8 @@ def _load_checkpoint(
         checkpoint.repo_id,
         dtype=getattr(torch, checkpoint.dtype),
         device_map="auto",
-        max_memory={0: "7GiB", "cpu": "12GiB"},
+        # Accelerate rewrites the caps in place; the report keeps the input.
+        max_memory=dict(max_memory),
         **options,
     )
     return model.eval(), tokenizer
@@ -212,6 +216,16 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         action="store_true",
         help="Allow fetching files at the pinned revision (default: cache).",
     )
+    parser.add_argument(
+        "--gpu-memory",
+        default="7GiB",
+        help="GPU 0 cap before CPU offload (default: laptop value).",
+    )
+    parser.add_argument(
+        "--cpu-memory",
+        default="12GiB",
+        help="CPU cap for offloaded weights (default: laptop value).",
+    )
     args = parser.parse_args(argv)
     try:
         reason = resources.guard_failure(*resources.probe_resources())
@@ -222,16 +236,35 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         return 1
 
     checkpoint = models.CHECKPOINTS[args.model]
+    max_memory: dict[int | str, str] = {
+        0: args.gpu_memory,
+        "cpu": args.cpu_memory,
+    }
     start = time.perf_counter()
-    model, tokenizer = _load_checkpoint(checkpoint, args.allow_download)
+    model, tokenizer = _load_checkpoint(
+        checkpoint, args.allow_download, max_memory
+    )
     load_seconds = time.perf_counter() - start
+
+    # First imported inside the timed load, as before; these only bind names.
+    import torch
+    import transformers
+
     placements = getattr(model, "hf_device_map", {"": model.device})
-    load_vram = _peak_vram_gib(_cuda_device(model))
+    gpu = _cuda_device(model)
+    load_vram = _peak_vram_gib(gpu)
     batches = time_batches(model, tokenizer, checkpoint, _MESSAGES)
     report = {
         "checkpoint": checkpoint.repo_id,
         "revision": checkpoint.revision,
         "load_seconds": load_seconds,
+        "max_memory": max_memory,
+        "stack": {
+            "gpu": None if gpu is None else torch.cuda.get_device_name(gpu),
+            "torch": torch.__version__,
+            "cuda": torch.version.cuda,
+            "transformers": transformers.__version__,
+        },
         "device_map_counts": dict(
             collections.Counter(map(str, placements.values()))
         ),

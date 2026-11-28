@@ -12,6 +12,23 @@ import pytest
 import torch
 import transformers
 
+_ONE_BATCH = {
+    "bs8": {"seconds": 1.0, "peak_vram_gib": 0.0, "capture_shape": [64, 3, 32]}
+}
+
+
+def _run_cli(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, *flags: str
+) -> dict[str, Any]:
+    """Runs the gpt2 dry run past a passing guard and returns its report."""
+    from llm_fear import dry_run, resources
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(resources, "probe_resources", lambda: (14.0, ()))
+    assert dry_run.main(["--model", "gpt2", *flags]) == 0
+    report = tmp_path / "results" / "dry_run" / "gpt2.json"
+    return json.loads(report.read_text(encoding="utf-8"))
+
 
 @pytest.mark.parametrize(
     ("free_ram_gb", "other_gpu_mb", "expected"),
@@ -183,6 +200,7 @@ def test_load_checkpoint_pins_revision_and_download_policy(
     from llm_fear import dry_run, models
 
     spec = models.CHECKPOINTS["qwen3-8b"]
+    max_memory = {0: "21GiB", "cpu": "40GiB"}
     common = {
         "revision": spec.revision,
         "local_files_only": not allow_download,
@@ -197,6 +215,8 @@ def test_load_checkpoint_pins_revision_and_download_policy(
     def fake_model(_repo: str, **kwargs: Any) -> transformers.PreTrainedModel:
         assert {name: kwargs[name] for name in common} == common
         assert kwargs["dtype"] == torch.bfloat16
+        assert kwargs["device_map"] == "auto"
+        assert kwargs["max_memory"] == max_memory
         return tiny_gpt2.train()
 
     monkeypatch.setattr(
@@ -205,7 +225,7 @@ def test_load_checkpoint_pins_revision_and_download_policy(
     monkeypatch.setattr(
         transformers.AutoModelForCausalLM, "from_pretrained", fake_model
     )
-    dry_run._load_checkpoint(spec, allow_download)
+    dry_run._load_checkpoint(spec, allow_download, max_memory)
 
 
 def test_cli_writes_timing_report_for_default_batch_sizes(
@@ -233,6 +253,85 @@ def test_cli_writes_timing_report_for_default_batch_sizes(
     assert result["batches"].keys() == {"bs8", "bs32"}
     for batch in result["batches"].values():
         assert batch["capture_shape"] == [64, 3, 32]
+    assert result["stack"] == {
+        "gpu": None,
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "transformers": transformers.__version__,
+    }
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    (
+        ((), {0: "7GiB", "cpu": "12GiB"}),
+        (
+            ("--gpu-memory", "21GiB", "--cpu-memory", "40GiB"),
+            {0: "21GiB", "cpu": "40GiB"},
+        ),
+    ),
+)
+def test_cli_passes_offload_caps_to_loader_and_report(
+    flags: tuple[str, ...],
+    expected: dict[int | str, str],
+    tmp_path: pathlib.Path,
+    tiny_gpt2: transformers.GPT2LMHeadModel,
+    tiny_tokenizer: transformers.PreTrainedTokenizerFast,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from accelerate import utils as accelerate_utils
+
+    from llm_fear import dry_run
+
+    received: list[dict[int | str, str]] = []
+
+    def fake_model(_repo: str, **kwargs: Any) -> transformers.PreTrainedModel:
+        caps = kwargs["max_memory"]
+        received.append(dict(caps))
+        # Accelerate converts the caps to bytes in place while dispatching.
+        for key in caps:
+            caps[key] = accelerate_utils.convert_file_size_to_int(caps[key])
+        return tiny_gpt2
+
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        lambda *_args, **_kwargs: tiny_tokenizer,
+    )
+    monkeypatch.setattr(
+        transformers.AutoModelForCausalLM, "from_pretrained", fake_model
+    )
+    monkeypatch.setattr(dry_run, "time_batches", lambda *_args: _ONE_BATCH)
+    result = _run_cli(tmp_path, monkeypatch, *flags)
+    assert received == [expected]
+    assert result["max_memory"] == {
+        str(key): cap for key, cap in expected.items()
+    }
+
+
+def test_cli_reports_the_cuda_device_that_runs_the_forwards(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from llm_fear import dry_run
+
+    model = types.SimpleNamespace(
+        device=torch.device("cpu"),
+        hf_device_map={"model.embed_tokens": "cpu", "model.layers.0": 0},
+    )
+
+    def device_name(device: torch.device) -> str:
+        assert device == torch.device("cuda", 0)
+        return "NVIDIA L4"
+
+    monkeypatch.setattr(
+        dry_run, "_load_checkpoint", lambda *_args: (model, None)
+    )
+    monkeypatch.setattr(dry_run, "time_batches", lambda *_args: _ONE_BATCH)
+    monkeypatch.setattr(torch.cuda, "get_device_name", device_name)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _device: 0)
+    result = _run_cli(tmp_path, monkeypatch)
+    assert result["stack"]["gpu"] == "NVIDIA L4"
+    assert result["device_map_counts"] == {"cpu": 1, "0": 1}
 
 
 @pytest.mark.parametrize(
@@ -245,7 +344,7 @@ def test_cli_reads_os_peak_rss_once_after_timing(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from llm_fear import dry_run, resources
+    from llm_fear import dry_run
 
     events: list[str] = []
 
@@ -259,15 +358,8 @@ def test_cli_reads_os_peak_rss_once_after_timing(
 
     def time_batches(*_args: object) -> dict[str, dry_run.BatchTiming]:
         events.append("timed")
-        return {
-            "bs8": {
-                "seconds": 1.0,
-                "peak_vram_gib": 0.0,
-                "capture_shape": [64, 3, 32],
-            }
-        }
+        return _ONE_BATCH
 
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setattr(
         psutil,
@@ -281,7 +373,6 @@ def test_cli_reads_os_peak_rss_once_after_timing(
         "resource",
         types.SimpleNamespace(RUSAGE_SELF=0, getrusage=getrusage),
     )
-    monkeypatch.setattr(resources, "probe_resources", lambda: (14.0, ()))
     monkeypatch.setattr(
         dry_run,
         "_load_checkpoint",
@@ -291,9 +382,6 @@ def test_cli_reads_os_peak_rss_once_after_timing(
         ),
     )
     monkeypatch.setattr(dry_run, "time_batches", time_batches)
-    assert dry_run.main(["--model", "gpt2"]) == 0
-    result = json.loads(
-        (tmp_path / "results/dry_run/gpt2.json").read_text(encoding="utf-8")
-    )
+    result = _run_cli(tmp_path, monkeypatch)
     assert result["peak_rss_gb"] == 0.256
     assert events == ["timed", "read RSS"]
