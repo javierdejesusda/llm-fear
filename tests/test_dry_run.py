@@ -54,12 +54,12 @@ def test_resource_guard_boundaries(
 def test_cli_exits_before_loading_on_guard_failure(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from llm_fear import dry_run, resources
+    from llm_fear import dry_run, loading, resources
 
     def unexpected_load(*args: Any, **kwargs: Any) -> None:
         pytest.fail("Attempted to load a model after the resource guard failed")
 
-    monkeypatch.setattr(dry_run, "_load_checkpoint", unexpected_load)
+    monkeypatch.setattr(loading, "load_checkpoint", unexpected_load)
     monkeypatch.setattr(resources, "probe_resources", lambda: (13.0, ()))
     status = dry_run.main(["--model", "qwen3-8b"])
     assert status != 0
@@ -197,7 +197,7 @@ def test_load_checkpoint_pins_revision_and_download_policy(
     tiny_tokenizer: transformers.PreTrainedTokenizerFast,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from llm_fear import dry_run, models
+    from llm_fear import loading, models
 
     spec = models.CHECKPOINTS["qwen3-8b"]
     max_memory = {0: "21GiB", "cpu": "40GiB"}
@@ -225,7 +225,7 @@ def test_load_checkpoint_pins_revision_and_download_policy(
     monkeypatch.setattr(
         transformers.AutoModelForCausalLM, "from_pretrained", fake_model
     )
-    dry_run._load_checkpoint(spec, allow_download, max_memory)
+    loading.load_checkpoint(spec, allow_download, max_memory)
 
 
 def test_cli_writes_timing_report_for_default_batch_sizes(
@@ -234,11 +234,11 @@ def test_cli_writes_timing_report_for_default_batch_sizes(
     tiny_tokenizer: transformers.PreTrainedTokenizerFast,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from llm_fear import dry_run, resources
+    from llm_fear import dry_run, loading, resources
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
-        dry_run, "_load_checkpoint", lambda *args: (tiny_gpt2, tiny_tokenizer)
+        loading, "load_checkpoint", lambda *args: (tiny_gpt2, tiny_tokenizer)
     )
     monkeypatch.setattr(resources, "probe_resources", lambda: (14.0, (500,)))
     status = dry_run.main(["--model", "gpt2"])
@@ -273,10 +273,10 @@ def test_cli_times_each_batch_size_over_at_least_two_full_batches(
     tiny_tokenizer: transformers.PreTrainedTokenizerFast,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from llm_fear import dry_run
+    from llm_fear import loading
 
     monkeypatch.setattr(
-        dry_run, "_load_checkpoint", lambda *_args: (tiny_gpt2, tiny_tokenizer)
+        loading, "load_checkpoint", lambda *_args: (tiny_gpt2, tiny_tokenizer)
     )
     result = _run_cli(tmp_path, monkeypatch, "--batch-sizes", *sizes)
     assert result["batches"].keys() == {f"bs{size}" for size in sizes}
@@ -288,12 +288,12 @@ def test_cli_times_each_batch_size_over_at_least_two_full_batches(
 def test_cli_rejects_a_non_positive_batch_size_before_loading(
     size: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from llm_fear import dry_run, resources
+    from llm_fear import dry_run, loading, resources
 
     def unexpected_load(*args: Any, **kwargs: Any) -> None:
         pytest.fail("Loaded a model despite an invalid batch size")
 
-    monkeypatch.setattr(dry_run, "_load_checkpoint", unexpected_load)
+    monkeypatch.setattr(loading, "load_checkpoint", unexpected_load)
     monkeypatch.setattr(resources, "probe_resources", lambda: (14.0, ()))
     with pytest.raises(SystemExit) as raised:
         dry_run.main(["--model", "gpt2", "--batch-sizes", "8", size])
@@ -353,7 +353,7 @@ def test_cli_passes_offload_caps_to_loader_and_report(
 def test_cli_reports_the_cuda_device_that_runs_the_forwards(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from llm_fear import dry_run
+    from llm_fear import dry_run, loading
 
     model = types.SimpleNamespace(
         device=torch.device("cpu"),
@@ -365,7 +365,7 @@ def test_cli_reports_the_cuda_device_that_runs_the_forwards(
         return "NVIDIA L4"
 
     monkeypatch.setattr(
-        dry_run, "_load_checkpoint", lambda *_args: (model, None)
+        loading, "load_checkpoint", lambda *_args: (model, None)
     )
     monkeypatch.setattr(
         dry_run, "time_batches", lambda *_args, **_kwargs: _ONE_BATCH
@@ -387,7 +387,7 @@ def test_cli_reads_os_peak_rss_once_after_timing(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from llm_fear import dry_run
+    from llm_fear import dry_run, loading
 
     events: list[str] = []
 
@@ -419,8 +419,8 @@ def test_cli_reads_os_peak_rss_once_after_timing(
         types.SimpleNamespace(RUSAGE_SELF=0, getrusage=getrusage),
     )
     monkeypatch.setattr(
-        dry_run,
-        "_load_checkpoint",
+        loading,
+        "load_checkpoint",
         lambda *_args: (
             types.SimpleNamespace(device=torch.device("cpu")),
             None,

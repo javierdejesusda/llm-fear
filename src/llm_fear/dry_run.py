@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import collections
 import itertools
 import json
 import math
@@ -15,7 +14,7 @@ from typing import TYPE_CHECKING, TypedDict
 
 import psutil
 
-from llm_fear import models, resources
+from llm_fear import loading, models
 
 if TYPE_CHECKING:
     import torch
@@ -61,65 +60,6 @@ class BatchTiming(TypedDict):
     capture_shape: list[int]
 
 
-def _load_checkpoint(
-    checkpoint: models.Checkpoint,
-    allow_download: bool,
-    max_memory: dict[int | str, str],
-) -> tuple[transformers.PreTrainedModel, transformers.PreTrainedTokenizerBase]:
-    """Loads a checkpoint at its pinned revision, offloading past the caps.
-
-    This is the only path that can fetch files, and it does so only when
-    `allow_download` is true.
-
-    Args:
-        checkpoint: Registry entry with the repo id and pinned revision.
-        allow_download: Whether missing files may be downloaded.
-        max_memory: Accelerate memory caps for GPU 0 and the CPU.
-
-    Returns:
-        The model in eval mode and its tokenizer.
-    """
-    import torch
-    import transformers
-
-    options = {
-        "revision": checkpoint.revision,
-        "local_files_only": not allow_download,
-    }
-    tokenizer = transformers.AutoTokenizer.from_pretrained(
-        checkpoint.repo_id, **options
-    )
-    model = transformers.AutoModelForCausalLM.from_pretrained(
-        checkpoint.repo_id,
-        dtype=getattr(torch, checkpoint.dtype),
-        device_map="auto",
-        # Accelerate rewrites the caps in place; the report keeps the input.
-        max_memory=dict(max_memory),
-        **options,
-    )
-    return model.eval(), tokenizer
-
-
-def _cuda_device(model: transformers.PreTrainedModel) -> torch.device | None:
-    """Returns the CUDA device that runs the forwards, if any.
-
-    Args:
-        model: A model, possibly dispatched by accelerate.
-
-    Returns:
-        The first CUDA device in the device map, or None on CPU.
-    """
-    import torch
-
-    # The input embeddings can be offloaded even when CUDA runs the forwards.
-    for placement in getattr(model, "hf_device_map", {}).values():
-        if isinstance(placement, int):
-            return torch.device("cuda", placement)
-        if str(placement).startswith("cuda"):
-            return torch.device(placement)
-    return model.device if model.device.type == "cuda" else None
-
-
 def _peak_vram_gib(device: torch.device | None) -> float:
     import torch
 
@@ -157,10 +97,8 @@ def time_batches(
 
     if not messages or any(size < 1 for size in batch_sizes):
         raise ValueError("Timing requires messages and positive batch sizes.")
-    gpu = _cuda_device(model)
-    input_device = model.get_input_embeddings().weight.device
-    if input_device.type == "meta":
-        input_device = gpu or torch.device("cpu")
+    gpu = loading.cuda_device(model)
+    input_device = loading.input_device(model)
 
     def capture_batch(batch: abc.Sequence[str]) -> torch.Tensor:
         encoded = prompts.encode_batch(checkpoint, tokenizer, batch)
@@ -201,16 +139,6 @@ def _peak_rss_bytes() -> int:
     return peak if sys.platform == "darwin" else peak * 1024
 
 
-def _positive_int(text: str) -> int:
-    try:
-        value = int(text)
-    except ValueError:
-        value = 0
-    if value < 1:
-        raise argparse.ArgumentTypeError(f"{text!r} is not a positive integer")
-    return value
-
-
 def main(argv: abc.Sequence[str] | None = None) -> int:
     """Runs the guarded timing benchmark and writes its JSON report.
 
@@ -239,19 +167,14 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--batch-sizes",
-        type=_positive_int,
+        type=loading.positive_int,
         nargs="+",
         default=[8, 32],
         help="Batch sizes to time; the prompts repeat until each size runs "
         "at least two full batches (default: 8 32).",
     )
     args = parser.parse_args(argv)
-    try:
-        reason = resources.guard_failure(*resources.probe_resources())
-    except resources.ResourceProbeError as error:
-        reason = str(error)
-    if reason is not None:
-        print(f"Resource guard refused the dry run: {reason}", file=sys.stderr)
+    if loading.check_resource_guard() is not None:
         return 1
 
     checkpoint = models.CHECKPOINTS[args.model]
@@ -260,17 +183,12 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         "cpu": args.cpu_memory,
     }
     start = time.perf_counter()
-    model, tokenizer = _load_checkpoint(
+    model, tokenizer = loading.load_checkpoint(
         checkpoint, args.allow_download, max_memory
     )
     load_seconds = time.perf_counter() - start
 
-    # First imported inside the timed load, as before; these only bind names.
-    import torch
-    import transformers
-
-    placements = getattr(model, "hf_device_map", {"": model.device})
-    gpu = _cuda_device(model)
+    gpu = loading.cuda_device(model)
     load_vram = _peak_vram_gib(gpu)
     repeats = math.ceil(2 * max(args.batch_sizes) / len(_MESSAGES))
     batches = time_batches(
@@ -285,15 +203,8 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         "revision": checkpoint.revision,
         "load_seconds": load_seconds,
         "max_memory": max_memory,
-        "stack": {
-            "gpu": None if gpu is None else torch.cuda.get_device_name(gpu),
-            "torch": torch.__version__,
-            "cuda": torch.version.cuda,
-            "transformers": transformers.__version__,
-        },
-        "device_map_counts": dict(
-            collections.Counter(map(str, placements.values()))
-        ),
+        "stack": loading.stack_info(gpu),
+        "device_map_counts": loading.device_map_counts(model),
         "peak_vram_gib": max(
             load_vram, *(batch["peak_vram_gib"] for batch in batches.values())
         ),
