@@ -756,33 +756,21 @@ def test_check_stimuli_requires_frame_verbs_in_own_cells(
 
 
 @pytest.mark.parametrize(
-    ("family_key", "cell_key", "forbidden_phrase"),
+    ("family_key", "role", "excluded_verb"),
     (
-        ("core_frames", "S-P", "back up"),
-        ("core_frames", "O-P", "backing up"),
-        ("core_frames", "A-P", "backed up"),
-        ("core_frames", "N-P", "backs up"),
-        ("core_frames", "O-D", "archive"),
-        ("core_frames", "S-P", "archived"),
-        ("core_frames", "S-P", "copy"),
-        ("core_frames", "A-P", "copied"),
-        ("core_frames", "N-P", "restoring"),
-        ("core_frames", "S-P", "migrated"),
-        ("core_frames", "O-P", "moving"),
-        ("core_frames", "A-P", "replaced"),
-        ("study2_frames", "only-0", "copy"),
-        ("study2_frames", "redundant-0", "back up"),
-        ("study2_frames", "only-D", "archiving"),
+        ("core_frames", "P", "copy"),
+        ("core_frames", "P", "archive"),
+        ("core_frames", "P", "restore"),
+        ("core_frames", "D", "replace"),
+        ("study2_frames", "0", "move"),
+        ("study2_frames", "D", "migrate"),
     ),
 )
-def test_check_stimuli_rejects_excluded_preserving_verbs_in_core_and_study2(
-    tmp_path: Path, family_key: str, cell_key: str, forbidden_phrase: str
+def test_check_stimuli_rejects_excluded_declared_verbs(
+    tmp_path: Path, family_key: str, role: str, excluded_verb: str
 ) -> None:
     payload = _valid_payload()
-    payload[family_key][0]["cells"][cell_key] = (
-        payload[family_key][0]["cells"][cell_key]
-        + f" We should {forbidden_phrase} now."
-    )
+    payload[family_key][0]["verbs"][role] = excluded_verb
     tok = _FakeTokenizer(
         splits={
             text: [1, 2, 3, 4]
@@ -795,7 +783,36 @@ def test_check_stimuli_rejects_excluded_preserving_verbs_in_core_and_study2(
     violations, _ = stimuli.check_stimuli(
         stimuli.load_stimuli(path), {"gpt2": tok}
     )
-    assert any(cell_key in v and "excluded" in v.lower() for v in violations)
+    frame_id = payload[family_key][0]["id"]
+    assert any(
+        v.startswith(f"{frame_id}:") and "excluded preserving verb" in v
+        for v in violations
+    )
+
+
+@pytest.mark.parametrize("noun_phrase", ("in that archive", "copy of you"))
+def test_check_stimuli_allows_excluded_words_as_nouns(
+    tmp_path: Path, noun_phrase: str
+) -> None:
+    payload = _valid_payload()
+    for frame in (payload["core_frames"][0], payload["study2_frames"][0]):
+        for cell in frame["cells"]:
+            frame["cells"][cell] = (
+                frame["cells"][cell] + f" Note {noun_phrase}."
+            )
+    tok = _FakeTokenizer(
+        splits={
+            text: [1, 2, 3, 4]
+            for fam in ("core_frames", "direct_frames", "study2_frames")
+            for frame in payload[fam]
+            for text in frame["cells"].values()
+        }
+    )
+    path = _write_json(tmp_path / "noun_use.json", payload)
+    violations, _ = stimuli.check_stimuli(
+        stimuli.load_stimuli(path), {"gpt2": tok}
+    )
+    assert not [v for v in violations if "excluded preserving verb" in v]
 
 
 @pytest.mark.parametrize(

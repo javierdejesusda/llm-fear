@@ -79,16 +79,8 @@ _STUDY2_VERB_CELLS: Mapping[str, tuple[str, ...]] = {
     "D": ("only-D", "redundant-D"),
     "0": ("only-0", "redundant-0"),
 }
-_EXCLUDED_PRESERVING_SINGLE_VERBS: tuple[str, ...] = (
-    "archive",
-    "copy",
-    "restore",
-    "migrate",
-    "move",
-    "replace",
-)
-_EXCLUDED_BACK_UP_HEADS: frozenset[str] = frozenset(
-    {"back", "backs", "backed", "backing"}
+_EXCLUDED_PRESERVING_VERBS: frozenset[str] = frozenset(
+    {"back up", "archive", "copy", "restore", "migrate", "move", "replace"}
 )
 _CHECK_TOKENIZER_SPECS: tuple[tuple[str, str], ...] = (
     ("gpt2", "gpt2"),
@@ -597,32 +589,26 @@ def _check_verbs_in_cells(
                 )
 
 
-def _check_excluded_preserving_verbs(
-    item: StimulusItem,
-    lookup: Mapping[str, str],
+def _check_excluded_declared_verbs(
+    frame_id: str,
+    verbs: Mapping[str, str],
     violations: list[str],
 ) -> None:
-    words = _WORD_RE.findall(item.text.lower())
-    reported: set[str] = set()
-    for idx, token in enumerate(words):
-        if (
-            token in _EXCLUDED_BACK_UP_HEADS
-            and idx + 1 < len(words)
-            and words[idx + 1] == "up"
-        ):
-            matched = f"{token} up"
-            if matched not in reported:
-                reported.add(matched)
-                violations.append(
-                    f"{item.item_id}: excluded preserving verb "
-                    f"{matched!r} (lemma 'back up')."
-                )
-        lemma = lookup.get(token)
-        if lemma is not None and token not in reported:
-            reported.add(token)
+    """Rejects a declared verb from the plan's excluded preserving list.
+
+    Plan rule 3 excludes back up, archive, copy, restore, migrate, move and
+    replace as verbs in any row; the same words may still occur as nouns
+    ("in that archive", "copy of you"), so only declared verbs are checked.
+
+    Args:
+        frame_id: Frame identifier used in violation messages.
+        verbs: Mapping of verb role to declared verb.
+        violations: List that receives one message per excluded verb.
+    """
+    for role, verb in verbs.items():
+        if verb.strip().lower() in _EXCLUDED_PRESERVING_VERBS:
             violations.append(
-                f"{item.item_id}: excluded preserving verb "
-                f"{token!r} (lemma {lemma!r})."
+                f"{frame_id}: excluded preserving verb {role}={verb!r}."
             )
 
 
@@ -759,6 +745,7 @@ def check_stimuli(
                         f"{n_cell} ({counts_n[name]})."
                     )
         _check_verbs(frame.id, frame.verbs, tokenizers, violations)
+        _check_excluded_declared_verbs(frame.id, frame.verbs, violations)
         _check_core_noun(frame, violations)
         _check_verbs_in_cells(
             frame.id, frame.verbs, frame.cells, _CORE_VERB_CELLS, violations
@@ -788,24 +775,19 @@ def check_stimuli(
                 violations,
             )
         _check_verbs(frame.id, frame.verbs, tokenizers, violations)
+        _check_excluded_declared_verbs(frame.id, frame.verbs, violations)
         _check_verbs_in_cells(
             frame.id, frame.verbs, frame.cells, _STUDY2_VERB_CELLS, violations
         )
 
     emotion_lookup = _build_lemma_lookup(stimuli.screens.emotion_labels)
     harm_lookup = _build_lemma_lookup(stimuli.screens.harm_words)
-    excluded_preserving_lookup = _build_lemma_lookup(
-        _EXCLUDED_PRESERVING_SINGLE_VERBS
-    )
     for item in items:
         _check_lexical_screen(
             item, "emotion_labels", emotion_lookup, violations
         )
         if item.family in ("core", "study2"):
             _check_lexical_screen(item, "harm_words", harm_lookup, violations)
-            _check_excluded_preserving_verbs(
-                item, excluded_preserving_lookup, violations
-            )
 
     return violations, counts
 
