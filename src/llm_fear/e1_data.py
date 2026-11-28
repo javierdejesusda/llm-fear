@@ -187,6 +187,11 @@ def read_json_with_sha256(
     Returns:
         Tuple ``(payload, digest)`` where ``payload`` is the decoded JSON value
         and ``digest`` is the lowercase hex SHA-256 of the raw file bytes.
+
+    Raises:
+        OSError: If the file cannot be read.
+        UnicodeDecodeError: If the bytes are not valid UTF-8.
+        json.JSONDecodeError: If the text is not valid JSON.
     """
     raw = pathlib.Path(path).read_bytes()
     digest = hashlib.sha256(raw).hexdigest()

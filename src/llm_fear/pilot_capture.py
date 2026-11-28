@@ -305,7 +305,7 @@ def capture_positions(
         if not (mask_cpu[row_cpu, pos_cpu] == 1).all():
             raise ValueError("All read positions must point to active tokens.")
 
-        paths = capture._DECODER_MODULES.get(model.config.model_type)
+        paths = capture.DECODER_MODULES.get(model.config.model_type)
         if paths is None:
             raise ValueError(f"Unsupported decoder: {model.config.model_type}")
         backbone_path, layer_path = paths

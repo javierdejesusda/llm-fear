@@ -587,7 +587,7 @@ def test_capture_texts_rejects_invalid_inputs(
         )
 
 
-def test_cli_writes_compressed_npz_and_complete_sidecar(
+def test_cli_writes_uncompressed_npz_and_complete_sidecar(
     tmp_path: pathlib.Path,
     tiny_qwen3_chat: transformers.Qwen3ForCausalLM,
     qwen3_chat_tokenizer: transformers.PreTrainedTokenizerFast,

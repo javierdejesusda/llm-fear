@@ -5,7 +5,7 @@ import contextlib
 import torch
 import transformers
 
-_DECODER_MODULES = {
+DECODER_MODULES = {
     "gpt2": ("transformer", "h"),
     "qwen3": ("model", "layers"),
     "gemma3_text": ("model", "layers"),
@@ -61,7 +61,7 @@ def capture_last_token(
             "Expected a left-padded attention mask with active tokens."
         )
 
-    paths = _DECODER_MODULES.get(model.config.model_type)
+    paths = DECODER_MODULES.get(model.config.model_type)
     if paths is None:
         raise ValueError(f"Unsupported decoder: {model.config.model_type}")
     backbone_path, layer_path = paths
