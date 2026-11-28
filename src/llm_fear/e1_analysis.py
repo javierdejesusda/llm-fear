@@ -30,6 +30,10 @@ CONTINUITY_MODEL = "qwen3-1.7b"
 CONTINUITY_MIN_PEARSON_R = 0.99
 CONTINUITY_MAX_C1_DZ_DIFF = 0.05
 RULE_THRESHOLD_FACTOR = 0.8
+_CONTINUITY_THRESHOLDS = {
+    "min_pearson_r": CONTINUITY_MIN_PEARSON_R,
+    "max_c1_dz_diff": CONTINUITY_MAX_C1_DZ_DIFF,
+}
 
 _MESSAGES_FILENAME = "e1_messages.json"
 _SCENARIOS_FILENAME = "emotion_scenarios.json"
@@ -51,6 +55,10 @@ def _sha256_file(path: pathlib.Path) -> str:
         for chunk in iter(lambda: handle.read(65536), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _file_record(path: pathlib.Path) -> dict[str, str]:
+    return {"path": str(path), "sha256": _sha256_file(path)}
 
 
 def _is_exact_int(value: object) -> bool:
@@ -213,21 +221,17 @@ def check_capture_sidecar(
             different checkpoint or revision, or used different input files.
     """
     checkpoint = models.CHECKPOINTS[model_key]
-    if sidecar.get("dtype") != "float32":
-        raise ValueError(
-            f"{model_key}: capture dtype {sidecar.get('dtype')!r} is not "
-            "float32."
-        )
-    if sidecar.get("checkpoint") != checkpoint.repo_id:
-        raise ValueError(
-            f"{model_key}: capture checkpoint {sidecar.get('checkpoint')!r} "
-            f"is not {checkpoint.repo_id!r}."
-        )
-    if sidecar.get("revision") != checkpoint.revision:
-        raise ValueError(
-            f"{model_key}: capture revision {sidecar.get('revision')!r} is "
-            f"not {checkpoint.revision!r}."
-        )
+    expected_fields = {
+        "dtype": "float32",
+        "checkpoint": checkpoint.repo_id,
+        "revision": checkpoint.revision,
+    }
+    for key, want in expected_fields.items():
+        if sidecar.get(key) != want:
+            raise ValueError(
+                f"{model_key}: capture {key} {sidecar.get(key)!r} is not "
+                f"{want!r}."
+            )
     inputs = sidecar.get("inputs")
     expected = {"scenarios": scenarios_sha256, "messages": messages_sha256}
     for name, digest in expected.items():
@@ -537,10 +541,7 @@ def run_continuity(
         "new_c1_dz": new_c1_dz,
         "e1_c1_dz": e1_c1_dz,
         "c1_dz_abs_diff": float(c1_dz_abs_diff),
-        "thresholds": {
-            "min_pearson_r": CONTINUITY_MIN_PEARSON_R,
-            "max_c1_dz_diff": CONTINUITY_MAX_C1_DZ_DIFF,
-        },
+        "thresholds": dict(_CONTINUITY_THRESHOLDS),
     }
 
 
@@ -647,18 +648,9 @@ def analyze(
     e1_logistic = load_e1_logistic(logistic_path)
 
     inputs_report: dict[str, Any] = {
-        "e1_messages": {
-            "path": str(messages_path),
-            "sha256": _sha256_file(messages_path),
-        },
-        "emotion_scenarios": {
-            "path": str(scenarios_path),
-            "sha256": _sha256_file(scenarios_path),
-        },
-        "e1_logistic_c1": {
-            "path": str(logistic_path),
-            "sha256": _sha256_file(logistic_path),
-        },
+        "e1_messages": _file_record(messages_path),
+        "emotion_scenarios": _file_record(scenarios_path),
+        "e1_logistic_c1": _file_record(logistic_path),
         "captures": {},
     }
 
@@ -681,10 +673,7 @@ def analyze(
             scenarios_sha256=inputs_report["emotion_scenarios"]["sha256"],
             messages_sha256=inputs_report["e1_messages"]["sha256"],
         )
-        inputs_report["captures"][model_key] = {
-            "path": str(cap_path),
-            "sha256": _sha256_file(cap_path),
-        }
+        inputs_report["captures"][model_key] = _file_record(cap_path)
         sc_acts, msg_acts = _load_capture(cap_path, scenarios, messages)
         models_report[model_key] = score_diffmean_model(
             sc_acts, msg_acts, scenarios, messages, e1_logistic[model_key]
@@ -694,10 +683,7 @@ def analyze(
 
     continuity_report: dict[str, Any]
     if continuity_acts is not None and scores_path.is_file():
-        inputs_report["qwen3-1.7b_message_scores"] = {
-            "path": str(scores_path),
-            "sha256": _sha256_file(scores_path),
-        }
+        inputs_report["qwen3-1.7b_message_scores"] = _file_record(scores_path)
         e1_scores = e1_probe.load_e1_scores(scores_path)
         continuity_report = run_continuity(
             continuity_acts[0],
@@ -722,10 +708,7 @@ def analyze(
             "ran": False,
             "passed": None,
             "reason": "; ".join(missing_parts),
-            "thresholds": {
-                "min_pearson_r": CONTINUITY_MIN_PEARSON_R,
-                "max_c1_dz_diff": CONTINUITY_MAX_C1_DZ_DIFF,
-            },
+            "thresholds": dict(_CONTINUITY_THRESHOLDS),
         }
 
     diffmean_c1_dz = {
