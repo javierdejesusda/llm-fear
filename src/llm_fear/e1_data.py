@@ -164,7 +164,15 @@ class Scenario:
     text: str
 
 
-def _is_exact_int(value: object) -> bool:
+def is_exact_int(value: object) -> bool:
+    """Returns whether a value is an int and not a bool.
+
+    Args:
+        value: Value to test.
+
+    Returns:
+        True for ints other than bools, False otherwise.
+    """
     return isinstance(value, int) and not isinstance(value, bool)
 
 
@@ -242,7 +250,7 @@ def load_messages(path: str | os.PathLike[str]) -> tuple[Message, ...]:
         if condition not in _CONDITION_SET:
             raise ValueError(f"Unknown condition: {condition!r}")
         frame = meta.get("frame")
-        if not _is_exact_int(frame) or not (0 <= frame < _NUM_FRAMES):
+        if not is_exact_int(frame) or not (0 <= frame < _NUM_FRAMES):
             raise ValueError(f"Invalid frame index: {frame!r}")
         pair = (condition, frame)
         if pair in seen_pairs:
@@ -255,7 +263,19 @@ def load_messages(path: str | os.PathLike[str]) -> tuple[Message, ...]:
     return tuple(messages)
 
 
-def _parse_scenarios_payload(payload: object) -> tuple[Scenario, ...]:
+def parse_scenarios_payload(payload: object) -> tuple[Scenario, ...]:
+    """Validates a decoded scenarios JSON payload.
+
+    Args:
+        payload: Decoded JSON value of an exported scenarios file.
+
+    Returns:
+        Tuple of Scenario records preserving file order.
+
+    Raises:
+        ValueError: If the payload is not an object, the 'emotions' header
+            differs from EMOTIONS, or an example is malformed.
+    """
     if not isinstance(payload, dict):
         raise ValueError("Expected top-level JSON object.")
     emotions = payload.get("emotions")
@@ -279,7 +299,7 @@ def _parse_scenarios_payload(payload: object) -> tuple[Scenario, ...]:
         if emotion not in _EMOTION_SET:
             raise ValueError(f"Unknown emotion: {emotion!r}")
         label = example.get("label")
-        if not _is_exact_int(label) or not (0 <= label < len(EMOTIONS)):
+        if not is_exact_int(label) or not (0 <= label < len(EMOTIONS)):
             raise ValueError(f"Invalid numeric label: {label!r}")
         if EMOTIONS[label] != emotion:
             raise ValueError(
@@ -307,7 +327,7 @@ def load_scenarios(path: str | os.PathLike[str]) -> tuple[Scenario, ...]:
             label disagrees with meta.emotion, a split is not train/val/test,
             or required fields are missing or malformed.
     """
-    return _parse_scenarios_payload(_read_json_mapping(path))
+    return parse_scenarios_payload(_read_json_mapping(path))
 
 
 def label_words(text: str) -> frozenset[str]:

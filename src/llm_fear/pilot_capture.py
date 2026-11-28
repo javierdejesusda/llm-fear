@@ -513,7 +513,7 @@ def _read_scenarios_file(
         ValueError: If the scenarios file is malformed or contains no examples.
     """
     payload, digest = e1_data.read_json_with_sha256(path)
-    scenarios = e1_data._parse_scenarios_payload(payload)
+    scenarios = e1_data.parse_scenarios_payload(payload)
     if not scenarios:
         raise ValueError(f"{path}: scenarios file contains no examples.")
     return scenarios, digest

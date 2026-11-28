@@ -170,16 +170,16 @@ def sign_flip_pvalue(
         ValueError: If ``values`` is empty, non-1D, or non-finite, or if
             ``n_flips`` or ``seed`` is invalid.
     """
-    arr = readers._as_finite_1d(values, "values")
+    arr = readers.as_finite_1d(values, "values")
     if arr.size == 0:
         raise ValueError(
             f"values must be a non-empty 1D array, got shape {arr.shape}."
         )
-    if not e1_analysis._is_exact_int(n_flips) or n_flips < 1:
+    if not e1_data.is_exact_int(n_flips) or n_flips < 1:
         raise ValueError(
             f"n_flips must be a positive integer, got {n_flips!r}."
         )
-    if not e1_analysis._is_exact_int(seed):
+    if not e1_data.is_exact_int(seed):
         raise ValueError(f"seed must be an integer, got {seed!r}.")
 
     observed = float(arr.mean())
@@ -215,12 +215,12 @@ def sd_upper_bound(
         ValueError: If ``values`` has fewer than 2 finite elements or
             ``confidence`` is outside ``(0, 1)``.
     """
-    arr = readers._as_finite_1d(values, "values")
+    arr = readers.as_finite_1d(values, "values")
     if arr.size < 2:
         raise ValueError(
             f"sd_upper_bound requires at least 2 values, got {arr.size}."
         )
-    if not e1_analysis._is_finite_number(confidence) or not (
+    if not e1_analysis.is_finite_number(confidence) or not (
         0.0 < confidence < 1.0
     ):
         raise ValueError(
@@ -357,7 +357,7 @@ def _fit_scenario_reader_at_layer(
         scenario_acts, scenarios
     )
     num_layers = int(acts_arr.shape[1])
-    if not e1_analysis._is_exact_int(layer) or not (1 <= layer <= num_layers):
+    if not e1_data.is_exact_int(layer) or not (1 <= layer <= num_layers):
         raise ValueError(
             f"layer must be an integer in 1..{num_layers}, got {layer!r}."
         )
@@ -832,9 +832,9 @@ def _load_gate_file(
             raise ValueError(
                 f"{path}: record {idx} has invalid order {order!r}."
             )
-        if not e1_analysis._is_finite_number(
+        if not e1_analysis.is_finite_number(
             b_val
-        ) or not e1_analysis._is_finite_number(mass_val):
+        ) or not e1_analysis.is_finite_number(mass_val):
             raise ValueError(
                 f"{path}: record {idx} requires finite numeric 'b' and 'mass'."
             )
@@ -855,7 +855,7 @@ def _load_gate_file(
         q_input.get("count") if isinstance(q_input, Mapping) else None
     )
     if (
-        e1_analysis._is_exact_int(declared_q_count)
+        e1_data.is_exact_int(declared_q_count)
         and len(question_ids) != declared_q_count
     ):
         raise ValueError(
@@ -1348,7 +1348,7 @@ def analyze(
     resolved_scenarios_path = _resolve_scenarios_path(
         captures_dir, npz_paths, scenarios_path
     )
-    scenarios_sha256 = e1_analysis._sha256_file(resolved_scenarios_path)
+    scenarios_sha256 = e1_analysis.sha256_file(resolved_scenarios_path)
     scenarios = e1_data.load_scenarios(resolved_scenarios_path)
     if not scenarios:
         raise ValueError(
@@ -1496,7 +1496,7 @@ def analyze(
             n_flips=n_flips,
             seed=seed,
         )
-        precision_inputs[checkpoint_key] = e1_analysis._file_record(f32_path)
+        precision_inputs[checkpoint_key] = e1_analysis.file_record(f32_path)
         throughput_precision[checkpoint_key] = _extract_capture_throughput(
             loaded_f32.sidecar
         )

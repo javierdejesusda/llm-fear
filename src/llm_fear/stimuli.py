@@ -382,7 +382,7 @@ def load_stimuli(path: str | os.PathLike[str]) -> Stimuli:
     if "version" not in payload:
         raise ValueError("Missing required key 'version'.")
     version = payload["version"]
-    if not e1_data._is_exact_int(version) or version != SCHEMA_VERSION:
+    if not e1_data.is_exact_int(version) or version != SCHEMA_VERSION:
         raise ValueError(
             f"Unsupported stimuli version {version!r}; "
             f"expected {SCHEMA_VERSION}."

@@ -34,7 +34,19 @@ class LayerChoice:
     separations: tuple[float, ...]
 
 
-def _as_finite_1d(values: ArrayLike, name: str) -> np.ndarray:
+def as_finite_1d(values: ArrayLike, name: str) -> np.ndarray:
+    """Converts values to a finite 1D float64 array.
+
+    Args:
+        values: Array-like input.
+        name: Name used in error messages.
+
+    Returns:
+        The values as a 1D float64 array.
+
+    Raises:
+        ValueError: If the array is not 1D or holds a non-finite value.
+    """
     arr = np.asarray(values, dtype=np.float64)
     if arr.ndim != 1:
         raise ValueError(f"{name} must be 1D, got shape {arr.shape}.")
@@ -152,8 +164,8 @@ def auc(positive: ArrayLike, negative: ArrayLike) -> float:
     Raises:
         ValueError: If either array is empty, non-1D, or non-finite.
     """
-    pos = _as_finite_1d(positive, "positive")
-    neg = _as_finite_1d(negative, "negative")
+    pos = as_finite_1d(positive, "positive")
+    neg = as_finite_1d(negative, "negative")
     if pos.size == 0 or neg.size == 0:
         raise ValueError("positive and negative must both be non-empty.")
 
@@ -192,8 +204,8 @@ def standardized_separation(positive: ArrayLike, negative: ArrayLike) -> float:
         ValueError: If either group is empty, total size is below 3, or inputs
             are non-1D or non-finite.
     """
-    pos = _as_finite_1d(positive, "positive")
-    neg = _as_finite_1d(negative, "negative")
+    pos = as_finite_1d(positive, "positive")
+    neg = as_finite_1d(negative, "negative")
     dof = pos.size + neg.size - 2
     if pos.size == 0 or neg.size == 0 or dof < 1:
         raise ValueError(
@@ -299,8 +311,8 @@ def paired_dz(a: ArrayLike, b: ArrayLike) -> float:
         ValueError: If inputs are non-1D, non-finite, differ in length, or have
             fewer than 2 pairs.
     """
-    a_arr = _as_finite_1d(a, "a")
-    b_arr = _as_finite_1d(b, "b")
+    a_arr = as_finite_1d(a, "a")
+    b_arr = as_finite_1d(b, "b")
     if a_arr.shape != b_arr.shape:
         raise ValueError(
             f"a and b must have the same length, got {a_arr.size} and "
@@ -336,7 +348,7 @@ def c1_dz(
             conditions or frames, or do not cover all 8 conditions x 24 frames
             once.
     """
-    scores_arr = _as_finite_1d(scores, "scores")
+    scores_arr = as_finite_1d(scores, "scores")
     if (
         scores_arr.size != _EXPECTED_MESSAGES
         or len(conditions) != _EXPECTED_MESSAGES

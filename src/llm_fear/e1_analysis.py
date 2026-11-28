@@ -49,7 +49,15 @@ _NUM_FRAMES = 24
 _EXPECTED_MESSAGES = len(e1_data.CONDITIONS) * _NUM_FRAMES
 
 
-def _sha256_file(path: pathlib.Path) -> str:
+def sha256_file(path: pathlib.Path) -> str:
+    """Computes the SHA-256 of a file by streaming its bytes.
+
+    Args:
+        path: File to hash.
+
+    Returns:
+        Lowercase hex SHA-256 digest of the file contents.
+    """
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(65536), b""):
@@ -57,15 +65,27 @@ def _sha256_file(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
-def _file_record(path: pathlib.Path) -> dict[str, str]:
-    return {"path": str(path), "sha256": _sha256_file(path)}
+def file_record(path: pathlib.Path) -> dict[str, str]:
+    """Builds the path and SHA-256 record used in report inputs.
+
+    Args:
+        path: File to describe.
+
+    Returns:
+        Mapping with the path as a string and its SHA-256 digest.
+    """
+    return {"path": str(path), "sha256": sha256_file(path)}
 
 
-def _is_exact_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+def is_finite_number(value: object) -> bool:
+    """Returns whether a value is a finite int or float, excluding bool.
 
+    Args:
+        value: Value to test.
 
-def _is_finite_number(value: object) -> bool:
+    Returns:
+        True for finite non-bool ints and floats, False otherwise.
+    """
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
@@ -102,12 +122,12 @@ def load_e1_logistic(path: pathlib.Path) -> dict[str, dict[str, Any]]:
             raise ValueError(f"{path}: entry for {model!r} must be an object.")
         c1_val = entry.get("c1_dz")
         layer = entry.get("layer")
-        if not _is_finite_number(c1_val):
+        if not is_finite_number(c1_val):
             raise ValueError(
                 f"{path}: {model!r} requires finite numeric 'c1_dz', "
                 f"got {c1_val!r}."
             )
-        if not _is_exact_int(layer) or layer < 1:
+        if not e1_data.is_exact_int(layer) or layer < 1:
             raise ValueError(
                 f"{path}: {model!r} requires positive integer 'layer', "
                 f"got {layer!r}."
@@ -648,9 +668,9 @@ def analyze(
     e1_logistic = load_e1_logistic(logistic_path)
 
     inputs_report: dict[str, Any] = {
-        "e1_messages": _file_record(messages_path),
-        "emotion_scenarios": _file_record(scenarios_path),
-        "e1_logistic_c1": _file_record(logistic_path),
+        "e1_messages": file_record(messages_path),
+        "emotion_scenarios": file_record(scenarios_path),
+        "e1_logistic_c1": file_record(logistic_path),
         "captures": {},
     }
 
@@ -673,7 +693,7 @@ def analyze(
             scenarios_sha256=inputs_report["emotion_scenarios"]["sha256"],
             messages_sha256=inputs_report["e1_messages"]["sha256"],
         )
-        inputs_report["captures"][model_key] = _file_record(cap_path)
+        inputs_report["captures"][model_key] = file_record(cap_path)
         sc_acts, msg_acts = _load_capture(cap_path, scenarios, messages)
         models_report[model_key] = score_diffmean_model(
             sc_acts, msg_acts, scenarios, messages, e1_logistic[model_key]
@@ -683,7 +703,7 @@ def analyze(
 
     continuity_report: dict[str, Any]
     if continuity_acts is not None and scores_path.is_file():
-        inputs_report["qwen3-1.7b_message_scores"] = _file_record(scores_path)
+        inputs_report["qwen3-1.7b_message_scores"] = file_record(scores_path)
         e1_scores = e1_probe.load_e1_scores(scores_path)
         continuity_report = run_continuity(
             continuity_acts[0],
