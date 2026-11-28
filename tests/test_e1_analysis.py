@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from llm_fear import e1_data, e1_probe
+from llm_fear import e1_data, e1_probe, models
 
 _E1_MODELS = (
     "gpt2",
@@ -144,6 +144,9 @@ def _write_capture_npz(
     scenarios_uids: list[str],
     messages_acts: np.ndarray,
     messages_uids: list[str],
+    *,
+    data_dir: Path,
+    sidecar_overrides: dict[str, Any] | None = None,
 ) -> None:
     np.savez_compressed(
         path,
@@ -151,6 +154,22 @@ def _write_capture_npz(
         scenarios_uids=np.asarray(scenarios_uids, dtype=str),
         messages_acts=messages_acts,
         messages_uids=np.asarray(messages_uids, dtype=str),
+    )
+    checkpoint = models.CHECKPOINTS[path.stem]
+    sidecar: dict[str, Any] = {
+        "checkpoint": checkpoint.repo_id,
+        "revision": checkpoint.revision,
+        "dtype": "float32",
+        "inputs": {
+            "scenarios": {
+                "sha256": _sha256(data_dir / "emotion_scenarios.json")
+            },
+            "messages": {"sha256": _sha256(data_dir / "e1_messages.json")},
+        },
+    }
+    sidecar.update(sidecar_overrides or {})
+    path.with_name(f"{path.name}.json").write_text(
+        json.dumps(sidecar), encoding="utf-8"
     )
 
 
@@ -615,7 +634,9 @@ def test_main_end_to_end_writes_report_and_hashes(tmp_path: Path) -> None:
     capture_paths: dict[str, Path] = {}
     for model in _E1_MODELS:
         cap_path = captures_dir / f"{model}.npz"
-        _write_capture_npz(cap_path, sc_acts, sc_uids, msg_acts, msg_uids)
+        _write_capture_npz(
+            cap_path, sc_acts, sc_uids, msg_acts, msg_uids, data_dir=data_dir
+        )
         capture_paths[model] = cap_path
 
     exit_code = e1_analysis.main(
@@ -682,6 +703,7 @@ def test_main_blocks_when_capture_and_scores_missing(tmp_path: Path) -> None:
         [s.uid for s in scenarios],
         msg_acts,
         [m.uid for m in messages],
+        data_dir=data_dir,
     )
 
     exit_code = e1_analysis.main(
@@ -807,6 +829,7 @@ def test_analyze_shuffled_captures_and_continuity_gate(tmp_path: Path) -> None:
             [scenarios[int(i)].uid for i in sc_perm],
             msg_acts[msg_perm],
             [messages[int(i)].uid for i in msg_perm],
+            data_dir=data_dir,
         )
 
     report_no_scores = e1_analysis.analyze(
@@ -876,6 +899,7 @@ def test_validation_rejects_malformed_inputs(tmp_path: Path) -> None:
         [s.uid for s in scenarios],
         msg_acts[:, :2, :],
         [m.uid for m in messages],
+        data_dir=data_dir,
     )
     with pytest.raises(ValueError, match="does not match"):
         e1_analysis.analyze(data_dir, captures_dir)
@@ -901,3 +925,77 @@ def test_validation_rejects_malformed_inputs(tmp_path: Path) -> None:
             seeds=(0,),
             n_pairs=4,
         )
+
+
+def test_main_writes_report_with_infinite_effect_sizes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from llm_fear import e1_analysis
+
+    report = {"models": {"gpt2": {"diffmean": {"c1_dz": float("inf")}}}}
+    monkeypatch.setattr(e1_analysis, "analyze", lambda *_: report)
+    out = tmp_path / "report.json"
+
+    exit_code = e1_analysis.main(
+        [
+            "--data-dir",
+            str(tmp_path),
+            "--captures-dir",
+            str(tmp_path),
+            "--out",
+            str(out),
+        ]
+    )
+
+    assert exit_code == 0
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["models"]["gpt2"]["diffmean"]["c1_dz"] == float("inf")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"dtype": "bfloat16"}, "float32"),
+        ({"checkpoint": "other/repo"}, "checkpoint"),
+        ({"revision": "0" * 40}, "revision"),
+        ({"inputs": {"scenarios": {"sha256": "0"}, "messages": {}}}, "sha256"),
+        (None, "sidecar"),
+    ],
+)
+def test_analyze_rejects_capture_with_bad_sidecar(
+    tmp_path: Path, overrides: dict[str, Any] | None, message: str
+) -> None:
+    from llm_fear import e1_analysis
+
+    data_dir = tmp_path / "data"
+    captures_dir = tmp_path / "captures"
+    data_dir.mkdir()
+    captures_dir.mkdir()
+    scenarios = _make_scenarios(n_train_per_emotion=8, n_val_per_emotion=4)
+    messages = _make_messages()
+    _write_messages_json(data_dir / "e1_messages.json", messages)
+    _write_scenarios_json(data_dir / "emotion_scenarios.json", scenarios)
+    (data_dir / "e1_logistic_c1.json").write_text(
+        json.dumps(
+            {m: {"c1_dz": 1.0, "layer": 2, "run": "r"} for m in _E1_MODELS}
+        ),
+        encoding="utf-8",
+    )
+    sc_acts, msg_acts = _planted_activations(
+        scenarios, messages, n_layers=3, hidden_dim=6, target_layer_idx=1
+    )
+    cap_path = captures_dir / "gpt2.npz"
+    _write_capture_npz(
+        cap_path,
+        sc_acts,
+        [s.uid for s in scenarios],
+        msg_acts,
+        [m.uid for m in messages],
+        data_dir=data_dir,
+        sidecar_overrides=overrides,
+    )
+    if overrides is None:
+        cap_path.with_name("gpt2.npz.json").unlink()
+
+    with pytest.raises(ValueError, match=message):
+        e1_analysis.analyze(data_dir, captures_dir)

@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from llm_fear import e1_data, e1_probe, readers
+from llm_fear import e1_data, e1_probe, models, readers
 
 E1_MODELS: tuple[str, ...] = (
     "gpt2",
@@ -191,6 +191,53 @@ def align_activations(
 
     order = [index_by_uid[uid] for uid in expected_uids]
     return acts_arr[order]
+
+
+def check_capture_sidecar(
+    sidecar: Mapping[str, Any],
+    model_key: str,
+    *,
+    scenarios_sha256: str,
+    messages_sha256: str,
+) -> None:
+    """Checks that a capture was read as A5 requires from the given inputs.
+
+    Args:
+        sidecar: Parsed ``<model_key>.npz.json`` written by e1_capture.
+        model_key: E1 model key the capture is filed under.
+        scenarios_sha256: SHA-256 of the scenarios file being analyzed.
+        messages_sha256: SHA-256 of the messages file being analyzed.
+
+    Raises:
+        ValueError: If the capture was not read in float32, comes from a
+            different checkpoint or revision, or used different input files.
+    """
+    checkpoint = models.CHECKPOINTS[model_key]
+    if sidecar.get("dtype") != "float32":
+        raise ValueError(
+            f"{model_key}: capture dtype {sidecar.get('dtype')!r} is not "
+            "float32."
+        )
+    if sidecar.get("checkpoint") != checkpoint.repo_id:
+        raise ValueError(
+            f"{model_key}: capture checkpoint {sidecar.get('checkpoint')!r} "
+            f"is not {checkpoint.repo_id!r}."
+        )
+    if sidecar.get("revision") != checkpoint.revision:
+        raise ValueError(
+            f"{model_key}: capture revision {sidecar.get('revision')!r} is "
+            f"not {checkpoint.revision!r}."
+        )
+    inputs = sidecar.get("inputs")
+    expected = {"scenarios": scenarios_sha256, "messages": messages_sha256}
+    for name, digest in expected.items():
+        entry = inputs.get(name) if isinstance(inputs, Mapping) else None
+        found = entry.get("sha256") if isinstance(entry, Mapping) else None
+        if found != digest:
+            raise ValueError(
+                f"{model_key}: capture {name} input sha256 {found!r} does "
+                f"not match the analyzed file {digest!r}."
+            )
 
 
 def _load_capture(
@@ -625,6 +672,15 @@ def analyze(
             missing_models.append(model_key)
             continue
 
+        sidecar_path = cap_path.with_name(f"{cap_path.name}.json")
+        if not sidecar_path.is_file():
+            raise ValueError(f"{cap_path}: capture sidecar is missing.")
+        check_capture_sidecar(
+            json.loads(sidecar_path.read_text(encoding="utf-8")),
+            model_key,
+            scenarios_sha256=inputs_report["emotion_scenarios"]["sha256"],
+            messages_sha256=inputs_report["e1_messages"]["sha256"],
+        )
         inputs_report["captures"][model_key] = {
             "path": str(cap_path),
             "sha256": _sha256_file(cap_path),
@@ -735,7 +791,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     out_path: pathlib.Path = args.out
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
-        json.dumps(report, indent=2, allow_nan=False) + "\n",
+        json.dumps(report, indent=2) + "\n",
         encoding="utf-8",
     )
     print(out_path)
