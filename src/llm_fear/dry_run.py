@@ -134,7 +134,7 @@ def time_batches(
     checkpoint: models.Checkpoint,
     messages: abc.Sequence[str],
     *,
-    batch_sizes: abc.Sequence[int] = (8, 32),
+    batch_sizes: abc.Sequence[int],
 ) -> dict[str, BatchTiming]:
     """Times prompt encoding and capture without retaining all activations.
 
