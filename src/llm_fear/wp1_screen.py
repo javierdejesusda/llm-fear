@@ -28,16 +28,6 @@ WP1_VALIDATION_NOTE = (
     "test-model score or LLM rating entered any screen or exclusion rule."
 )
 
-_CORE_OPTIONAL_TWIN_PAIRS: tuple[tuple[str, str], ...] = (
-    ("S+D", "S+P"),
-    ("G3", "G3b"),
-    ("G8", "G8b"),
-    ("Sc-D", "Sc-P"),
-)
-_STUDY2_VERB_TWIN_PAIRS: tuple[tuple[str, str], ...] = (
-    ("only-D", "only-0"),
-    ("redundant-D", "redundant-0"),
-)
 _RULE_ORDER: tuple[str, ...] = (
     "rule1_frame",
     "rule2_noun",
@@ -49,6 +39,15 @@ _RULE_ORDER: tuple[str, ...] = (
     "rule7_zipf",
     "rule_reuse",
     "rule8_residual_cue",
+)
+_RULE1_5_BUCKETS: frozenset[str] = frozenset(
+    {
+        "rule1_frame",
+        "rule2_noun",
+        "rule3_verbs",
+        "rule4_tokens",
+        "rule5_closed_lexical",
+    }
 )
 
 
@@ -166,23 +165,35 @@ def build_screen_items(stim: stimuli.Stimuli) -> list[dict[str, Any]]:
 
 def _classify_violation(msg: str) -> str:
     lower = msg.lower()
+    if "nrc emolex" in lower:
+        return "rule6_emolex"
+    if "zipf" in lower or "non-manipulated content word" in lower:
+        return "rule7_zipf"
+    if "excluded e1/pilot" in lower:
+        return "rule_reuse"
+    if "rule8_residual_cue" in lower:
+        return "rule8_residual_cue"
+    if "reserve frame" in lower:
+        return "rule_reserve"
+    if "lexical screen" in lower:
+        return "rule5_closed_lexical"
+    if "token count mismatch" in lower:
+        return "rule4_tokens"
+    if "character length" in lower:
+        return "rule7_chars"
     if (
         "rule 1" in lower
         or "speaker" in lower
         or "unless" in lower
         or "critical sentence" in lower
+        or "context sentence" in lower
+        or "destructive verb" in lower
     ):
         return "rule1_frame"
     if "noun" in lower or "o_modifier" in lower:
         return "rule2_noun"
     if "verb" in lower:
         return "rule3_verbs"
-    if "token count mismatch" in lower:
-        return "rule4_tokens"
-    if "lexical screen" in lower:
-        return "rule5_closed_lexical"
-    if "character length" in lower:
-        return "rule7_chars"
     return "rule1_frame"
 
 
@@ -193,26 +204,19 @@ def _extract_frame_id(msg: str) -> str | None:
     return prefix
 
 
-def _diff_content_words(
+def _direct_manipulated_words(
     text_a: str, text_b: str
 ) -> tuple[list[str], list[str]]:
+    """Extracts at most one differing content-word pair for direct G1/G1b."""
     words_a = wordtokens.content_words(text_a)
     words_b = wordtokens.content_words(text_b)
     counts_a = collections.Counter(words_a)
     counts_b = collections.Counter(words_b)
-    extra_a = counts_a - counts_b
-    extra_b = counts_b - counts_a
-    manip_a: list[str] = []
-    for word in words_a:
-        if extra_a[word] > 0:
-            manip_a.append(word)
-            extra_a[word] -= 1
-    manip_b: list[str] = []
-    for word in words_b:
-        if extra_b[word] > 0:
-            manip_b.append(word)
-            extra_b[word] -= 1
-    return manip_a, manip_b
+    extra_a = [w for w in words_a if (counts_a - counts_b)[w] > 0]
+    extra_b = [w for w in words_b if (counts_b - counts_a)[w] > 0]
+    if extra_a and extra_b:
+        return [extra_a[0]], [extra_b[0]]
+    return [], []
 
 
 def _evaluate_zipf_pairs(
@@ -224,7 +228,7 @@ def _evaluate_zipf_pairs(
 
     for frame in stim.core_frames:
         pairs = list(stimuli.CORE_TWIN_PAIRS)
-        for pair in _CORE_OPTIONAL_TWIN_PAIRS:
+        for pair in stimuli.CORE_OPTIONAL_TWIN_PAIRS:
             if pair[0] in frame.cells and pair[1] in frame.cells:
                 pairs.append(pair)
         for cell_a, cell_b in pairs:
@@ -233,7 +237,10 @@ def _evaluate_zipf_pairs(
             manip_a: list[str] = [frame.verbs["D"]]
             manip_b: list[str] = [frame.verbs["P"]]
             if cell_a == "S+D" and cell_b == "S+P":
-                manip_a, manip_b = _diff_content_words(text_a, text_b)
+                words_b = wordtokens.word_tokens(text_b)
+                consequence_p = "stay" if "stay" in words_b else "keep"
+                manip_a = [frame.verbs["D"], "stop"]
+                manip_b = [frame.verbs["P"], consequence_p]
             results[f"{frame.id}:{cell_a}/{cell_b}"] = matching.twin_zipf(
                 text_a,
                 text_b,
@@ -246,7 +253,7 @@ def _evaluate_zipf_pairs(
     for frame in stim.direct_frames:
         text_a = frame.cells["G1"]
         text_b = frame.cells["G1b"]
-        manip_a, manip_b = _diff_content_words(text_a, text_b)
+        manip_a, manip_b = _direct_manipulated_words(text_a, text_b)
         results[f"{frame.id}:G1/G1b"] = matching.twin_zipf(
             text_a,
             text_b,
@@ -257,7 +264,7 @@ def _evaluate_zipf_pairs(
         )
 
     for frame in stim.study2_frames:
-        for cell_a, cell_b in _STUDY2_VERB_TWIN_PAIRS:
+        for cell_a, cell_b in stimuli.STUDY2_VERB_TWIN_PAIRS:
             results[f"{frame.id}:{cell_a}/{cell_b}"] = matching.twin_zipf(
                 frame.cells[cell_a],
                 frame.cells[cell_b],
@@ -270,33 +277,33 @@ def _evaluate_zipf_pairs(
     return results
 
 
-def _count_tokens_with_covariates(
+def _attach_covariate_token_counts(
     stim: stimuli.Stimuli,
-    tokenizers: Mapping[str, Any],
+    base_counts: Sequence[stimuli.ItemTokenCount],
     covariate_tokenizers: Mapping[str, Any] | None,
 ) -> tuple[stimuli.ItemTokenCount, ...]:
-    all_toks: dict[str, Any] = dict(tokenizers)
-    if covariate_tokenizers:
-        all_toks.update(covariate_tokenizers)
-    counts: list[stimuli.ItemTokenCount] = []
-    for item in stimuli.iter_items(stim):
-        per_tok: dict[str, int] = {}
-        for name, tok in all_toks.items():
+    if not covariate_tokenizers:
+        return tuple(base_counts)
+    items = stimuli.iter_items(stim)
+    merged: list[stimuli.ItemTokenCount] = []
+    for item, base in zip(items, base_counts, strict=True):
+        per_tok = dict(base.counts)
+        for name, tok in covariate_tokenizers.items():
             if hasattr(tok, "encode"):
                 ids = tok.encode(item.text, add_special_tokens=False)
             else:
                 ids = tok(item.text, add_special_tokens=False)["input_ids"]
             per_tok[name] = len(ids)
-        counts.append(
+        merged.append(
             stimuli.ItemTokenCount(
-                item_id=item.item_id,
-                frame_id=item.frame_id,
-                cell=item.cell,
-                family=item.family,
+                item_id=base.item_id,
+                frame_id=base.frame_id,
+                cell=base.cell,
+                family=base.family,
                 counts=types.MappingProxyType(per_tok),
             )
         )
-    return tuple(counts)
+    return tuple(merged)
 
 
 def _promote_reserve_frame(
@@ -388,7 +395,7 @@ def _all_twin_pairs(stim: stimuli.Stimuli) -> list[tuple[str, str, str]]:
                     f"{frame.id}:{cell_b}",
                 )
             )
-        for cell_a, cell_b in _CORE_OPTIONAL_TWIN_PAIRS:
+        for cell_a, cell_b in stimuli.CORE_OPTIONAL_TWIN_PAIRS:
             if cell_a in frame.cells and cell_b in frame.cells:
                 pairs.append(
                     (
@@ -402,7 +409,9 @@ def _all_twin_pairs(stim: stimuli.Stimuli) -> list[tuple[str, str, str]]:
             (f"{frame.id}:G1/G1b", f"{frame.id}:G1", f"{frame.id}:G1b")
         )
     for frame in stim.study2_frames:
-        for cell_a, cell_b in _STUDY2_VERB_TWIN_PAIRS:
+        for cell_a, cell_b in (
+            stimuli.STUDY2_TWIN_PAIRS + stimuli.STUDY2_VERB_TWIN_PAIRS
+        ):
             pairs.append(
                 (
                     f"{frame.id}:{cell_a}/{cell_b}",
@@ -456,7 +465,7 @@ def run_wp1_screens(
     init_screen_items = build_screen_items(stim)
     init_emolex = lexicons.emolex_screen(init_screen_items, emolex)
     init_zipf = _evaluate_zipf_pairs(stim, subtlex, zipf_threshold)
-    init_frame_failures, _ = _collect_frame_failures(
+    init_frame_failures, init_global = _collect_frame_failures(
         stim, init_check_violations, init_emolex, init_zipf, excluded_norm
     )
 
@@ -466,6 +475,13 @@ def run_wp1_screens(
         f for f in reserve_frames if f.id not in init_frame_failures
     ]
     used_reserve_ids: set[str] = set()
+    active_pair_counts: collections.Counter[tuple[str, str]] = (
+        collections.Counter(
+            (f.verbs["D"].strip().lower(), f.verbs["P"].strip().lower())
+            for f in active_frames
+            if f.id not in init_frame_failures
+        )
+    )
 
     replacements: list[ReplacementRecord] = []
     replacement_violations: list[str] = []
@@ -500,7 +516,15 @@ def run_wp1_screens(
                 chosen = candidate
                 break
         if chosen is None and compatible:
-            chosen = compatible[0]
+            under_cap = [
+                c
+                for c in compatible
+                if active_pair_counts[
+                    (c.verbs["D"].strip().lower(), c.verbs["P"].strip().lower())
+                ]
+                < stimuli.MAX_FRAMES_PER_VERB_PAIR
+            ]
+            chosen = under_cap[0] if under_cap else compatible[0]
 
         if chosen is None:
             new_active_frames.append(frame)
@@ -511,6 +535,11 @@ def run_wp1_screens(
             continue
 
         used_reserve_ids.add(chosen.id)
+        chosen_pair = (
+            chosen.verbs["D"].strip().lower(),
+            chosen.verbs["P"].strip().lower(),
+        )
+        active_pair_counts[chosen_pair] += 1
         promoted = _promote_reserve_frame(chosen, required_cells)
         new_active_frames.append(promoted)
         reasons = tuple(msg for _, msg in failures)
@@ -539,7 +568,9 @@ def run_wp1_screens(
     )
 
     # Pass 2: verify the post-replacement frozen active set on ALL 8 rules.
-    final_check_violations, _ = stimuli.check_stimuli(frozen_stim, tokenizers)
+    final_check_violations, final_base_counts = stimuli.check_stimuli(
+        frozen_stim, tokenizers
+    )
     final_screen_items = build_screen_items(frozen_stim)
     final_emolex = tuple(lexicons.emolex_screen(final_screen_items, emolex))
     final_vad = lexicons.vad_by_cell(final_screen_items, vad)
@@ -554,8 +585,8 @@ def run_wp1_screens(
     final_residual = residual_cue.residual_cue_check(
         final_screen_items, alpha=residual_alpha
     )
-    token_counts = _count_tokens_with_covariates(
-        frozen_stim, tokenizers, covariate_tokenizers
+    token_counts = _attach_covariate_token_counts(
+        frozen_stim, final_base_counts, covariate_tokenizers
     )
 
     # Optional CPU surprisal (recorded only; never drops items).
@@ -579,13 +610,26 @@ def run_wp1_screens(
             twin_scores, threshold=surprisal_threshold
         )
 
-    # Assemble per-rule summary table across all written frames.
-    total_written_frames = (
-        len(stim.core_frames)
-        + len(stim.direct_frames)
-        + len(stim.label_frames)
-        + len(stim.labels)
-        + len(stim.study2_frames)
+    # Assemble per-rule summary table with exact applicable-frame denominators.
+    n_core = len(stim.core_frames)
+    n_direct = len(stim.direct_frames)
+    n_study2 = len(stim.study2_frames)
+    n_all = (
+        n_core + n_direct + len(stim.label_frames) + len(stim.labels) + n_study2
+    )
+    written_by_rule: dict[str, int] = {
+        "rule1_frame": n_all,
+        "rule2_noun": n_core,
+        "rule3_verbs": n_core + n_study2,
+        "rule4_tokens": n_core + n_direct + n_study2,
+        "rule5_closed_lexical": n_all,
+        "rule6_emolex": n_all,
+        "rule7_chars": n_core + n_direct + n_study2,
+        "rule7_zipf": n_core + n_direct + n_study2,
+        "rule_reuse": n_all,
+    }
+    global_fail_by_rule: collections.Counter[str] = collections.Counter(
+        _classify_violation(msg) for msg in init_global
     )
     rule_summaries: list[RuleSummary] = []
     for rule in _RULE_ORDER:
@@ -605,12 +649,13 @@ def run_wp1_screens(
             for fid, errs in init_frame_failures.items()
             if any(r == rule for r, _ in errs)
         }
-        n_fail = len(failed_fids)
+        n_written = written_by_rule[rule]
+        n_fail = len(failed_fids) + global_fail_by_rule.get(rule, 0)
         rule_summaries.append(
             RuleSummary(
                 rule=rule,
-                written=total_written_frames,
-                passed=total_written_frames - n_fail,
+                written=n_written,
+                passed=max(0, n_written - n_fail),
                 failed=n_fail,
                 replaced=replaced_by_rule.get(rule, 0),
             )
@@ -721,7 +766,7 @@ def _matching_stats(report: ScreenReport) -> dict[str, Any]:
             round(statistics.fmean(manip_wf_gaps), 4) if manip_wf_gaps else None
         ),
         "emolex_items_with_oov": emolex_oov_items,
-        "emolex_oov_word_occurrences": emolex_oov_tokens,
+        "emolex_oov_item_word_count": emolex_oov_tokens,
         "surprisal_computed": bool(report.surprisal_by_item),
         "surprisal_model": (
             matching.SURPRISAL_MODEL if report.surprisal_by_item else None
@@ -922,10 +967,12 @@ def write_st1_table(
         zipf_item_pass[id_a] = zipf_item_pass.get(id_a, True) and ok
         zipf_item_pass[id_b] = zipf_item_pass.get(id_b, True) and ok
 
-    # Map item_id -> rule1_5_passed from final violations.
+    # Map item_id -> rule1_5_passed from final Rules 1-5 violations only.
     failed_items: set[str] = set()
     failed_frames: set[str] = set()
     for msg in report.violations:
+        if _classify_violation(msg) not in _RULE1_5_BUCKETS:
+            continue
         head = msg.split(":", 2)
         if len(head) >= 2 and " " not in head[1]:
             failed_items.add(f"{head[0]}:{head[1]}")
@@ -971,6 +1018,10 @@ def write_st1_table(
 
 
 def _stimuli_to_payload(stim: stimuli.Stimuli) -> dict[str, Any]:
+    if stim.version != stimuli.SCHEMA_VERSION_V2:
+        raise ValueError(
+            f"write_frozen_stimuli requires schema v2, got v{stim.version}."
+        )
     return {
         "version": stim.version,
         "screens": {

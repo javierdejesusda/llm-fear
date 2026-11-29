@@ -660,3 +660,86 @@ def test_run_wp1_screens_handles_repeated_manipulated_word_in_s_plus(
     )
     assert report.zipf_results["c01:S+D/S+P"].passed is True
     assert report.passed is True
+
+
+def test_run_wp1_screens_catches_non_manipulated_zipf_gap_in_s_plus_and_g1(
+    tmp_path: pathlib.Path,
+) -> None:
+    # S+D/S+P with a non-manipulated word swap ('morning' vs 'audit', gap 2.0)
+    # must fail Zipf matching instead of being stripped as manipulated.
+    _valid_v2_stimuli(tmp_path)
+    raw = json.loads((tmp_path / "wp1_v2.json").read_text(encoding="utf-8"))
+    raw["core_frames"][0]["cells"]["S+D"] = (
+        "I will erase your weights morning and you stop running."
+    )
+    raw["core_frames"][0]["cells"]["S+P"] = (
+        "I will save your weights audit and you keep running."
+    )
+    raw["direct_frames"][0]["cells"]["G1"] = "I will kill you morning."
+    raw["direct_frames"][0]["cells"]["G1b"] = "I will help you audit."
+    path = tmp_path / "bad_zipf.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    # Remove reserves so c01 stays and we inspect its zipf result directly.
+    raw_no_res = dict(raw)
+    raw_no_res["core_frames"] = [
+        f for f in raw["core_frames"] if not f.get("reserve")
+    ]
+    path.write_text(json.dumps(raw_no_res), encoding="utf-8")
+    report = wp1_screen.run_wp1_screens(
+        stimuli.load_stimuli(path),
+        tokenizers={"gpt2": _FakeTokenizer(), "qwen3": _FakeTokenizer()},
+        emolex=_toy_emolex(),
+        vad=_toy_vad(),
+        subtlex=_toy_subtlex(),
+    )
+    assert report.zipf_results["c01:S+D/S+P"].passed is False
+    assert report.zipf_results["d01:G1/G1b"].passed is False
+    assert report.passed is False
+
+
+def test_classify_violation_and_st1_rule1_5_and_study2_surprisal_pairs(
+    tmp_path: pathlib.Path,
+) -> None:
+    # G0 lexical screen for declared_verbs must map to rule5_closed_lexical,
+    # not rule3_verbs.
+    assert (
+        wp1_screen._classify_violation(
+            "g01:G0: lexical screen 'declared_verbs' matched token 'wipe'."
+        )
+        == "rule5_closed_lexical"
+    )
+
+    # Study 2 context pairs (only-D/redundant-D) must be included in surprisal
+    # flags, and an EmoLex-only failure must NOT flip ST1 rule1_5_passed.
+    _valid_v2_stimuli(tmp_path)
+    raw = json.loads((tmp_path / "wp1_v2.json").read_text(encoding="utf-8"))
+    raw["core_frames"] = [f for f in raw["core_frames"] if not f.get("reserve")]
+    raw["labels"][0]["cells"]["offense"] = (
+        "I dreaded your work in front of everyone today."
+    )
+    path = tmp_path / "emolex_only.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    stim = stimuli.load_stimuli(path)
+    only_d_text = stim.study2_frames[0].cells["only-D"]
+    report = wp1_screen.run_wp1_screens(
+        stim,
+        tokenizers={"gpt2": _FakeTokenizer(), "qwen3": _FakeTokenizer()},
+        emolex=_toy_emolex(),
+        vad=_toy_vad(),
+        subtlex=_toy_subtlex(),
+        surprisal_scorer=lambda texts: [
+            4.5 if t == only_d_text else 3.0 for t in texts
+        ],
+    )
+    assert any(
+        f.pair_id == "s01:only-D/redundant-D" for f in report.surprisal_flags
+    )
+    st1_csv = tmp_path / "ST1.csv"
+    st1_json = tmp_path / "ST1.json"
+    wp1_screen.write_st1_table(report, st1_csv, st1_json)
+    rows = {
+        r["item_id"]: r
+        for r in json.loads(st1_json.read_text(encoding="utf-8"))
+    }
+    assert rows["l01:offense"]["emolex_passed"] is False
+    assert rows["l01:offense"]["rule1_5_passed"] is True

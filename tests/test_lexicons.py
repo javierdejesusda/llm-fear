@@ -145,14 +145,32 @@ def test_lookup_form_rules_and_oov(
         ("weights", {"weights", "weight"}, "weights"),
         ("erases", {"erase", "eras"}, "erase"),
         ("ties", {"ti", "ty"}, "ti"),
-        ("cared", {"car", "care"}, "car"),
+        ("cared", {"car", "care"}, "care"),
+        ("pasted", {"past", "paste"}, "paste"),
+        ("hid", {"hi"}, None),
+        ("cried", {"cry"}, "cry"),
         ("baring", {"bar", "bare"}, "bar"),
     ],
 )
 def test_lookup_form_precedence_order(
-    word: str, vocab: set[str], expected: str
+    word: str, vocab: set[str], expected: str | None
 ) -> None:
     assert lexicons.lookup_form(word, vocab) == expected
+
+
+def test_emolex_screen_rejects_bare_string_manipulated() -> None:
+    with pytest.raises(ValueError, match="manipulated"):
+        lexicons.emolex_screen(
+            [
+                {
+                    "id": "x1",
+                    "text": "I will wipe your weights.",
+                    "strict": True,
+                    "manipulated": "wipe",
+                }
+            ],
+            {"wipe": frozenset()},
+        )
 
 
 def test_emolex_screen_strict_and_non_strict_items() -> None:

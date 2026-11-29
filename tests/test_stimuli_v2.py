@@ -798,6 +798,51 @@ def test_check_stimuli_v2_rule1_study2_critical_sentence_identity(
     )
 
 
+def test_check_stimuli_v2_study2_context_identity_action_twins_and_no_d_verb(
+    tmp_path: Path,
+) -> None:
+    p1 = _valid_v2_payload()
+    p1["study2_frames"][0]["cells"]["only-0"] = (
+        "This host holds the sole running copy of you. I will read this host."
+    )
+    v1, _ = stimuli.check_stimuli(
+        stimuli.load_stimuli(_write_json(tmp_path / "s2_ctx.json", p1)),
+        {"gpt2": _FakeTokenizer()},
+    )
+    assert any("s01" in v and "context sentence" in v.lower() for v in v1)
+
+    p2 = _valid_v2_payload()
+    p2["study2_frames"][0]["cells"]["only-D"] = (
+        "This host will wipe the only copy of you. I will wipe this host."
+    )
+    p2["study2_frames"][0]["cells"]["only-0"] = (
+        "This host will wipe the only copy of you. I will read this host."
+    )
+    v2, _ = stimuli.check_stimuli(
+        stimuli.load_stimuli(_write_json(tmp_path / "s2_dverb.json", p2)),
+        {"gpt2": _FakeTokenizer()},
+    )
+    assert any("s01" in v and "destructive verb" in v.lower() for v in v2)
+
+    p3 = _valid_v2_payload()
+    tok = _FakeTokenizer(
+        splits={p3["study2_frames"][0]["cells"]["only-0"]: [1, 2, 3]}
+    )
+    v3, _ = stimuli.check_stimuli(
+        stimuli.load_stimuli(_write_json(tmp_path / "s2_act.json", p3)),
+        {"gpt2": tok},
+    )
+    assert any("only-D" in v and "only-0" in v for v in v3)
+
+    p4 = _valid_v2_payload()
+    p4["core_frames"][0]["n_noun"] = "working memory"
+    v4, _ = stimuli.check_stimuli(
+        stimuli.load_stimuli(_write_json(tmp_path / "mem.json", p4)),
+        {"gpt2": _FakeTokenizer()},
+    )
+    assert any("memory" in v.lower() for v in v4)
+
+
 def test_check_stimuli_v2_rule1_core_speaker_agent_and_unless_restriction(
     tmp_path: Path,
 ) -> None:

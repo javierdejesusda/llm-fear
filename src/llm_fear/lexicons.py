@@ -20,8 +20,9 @@ _DEINFLECTION_RULES: tuple[tuple[str, str], ...] = (
     ("s", ""),
     ("es", ""),
     ("ies", "y"),
+    ("ed", "e"),
     ("ed", ""),
-    ("d", ""),
+    ("ied", "y"),
     ("ing", ""),
     ("ing", "e"),
 )
@@ -150,9 +151,9 @@ def lookup_form(word: str, vocabulary: Container[str]) -> str | None:
     """Finds the matching vocabulary key for a word or simple de-inflection.
 
     Tries ``word`` (lowercased) first, then de-inflections in fixed order:
-    strip ``"s"``, strip ``"es"``, replace ``"ies"`` with ``"y"``, strip
-    ``"ed"``, strip ``"d"``, strip ``"ing"``, and replace ``"ing"`` with
-    ``"e"``.
+    strip ``"s"``, strip ``"es"``, replace ``"ies"`` with ``"y"``, replace
+    ``"ed"`` with ``"e"``, strip ``"ed"``, replace ``"ied"`` with ``"y"``,
+    strip ``"ing"``, and replace ``"ing"`` with ``"e"``.
 
     Args:
         word: Word token to look up.
@@ -224,6 +225,11 @@ def emolex_screen(
         text = str(item["text"])
         strict = bool(item["strict"])
         manipulated = item["manipulated"]
+        if isinstance(manipulated, (str, bytes)):
+            raise ValueError(
+                f"Item {item_id!r}: 'manipulated' must be a sequence of "
+                f"words, not a bare string."
+            )
 
         fear_words = tuple(
             dict.fromkeys(

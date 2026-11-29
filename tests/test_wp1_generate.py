@@ -85,12 +85,24 @@ def test_build_wp1_payload_is_deterministic_and_unique_per_cell() -> None:
     s_d_texts = [f["cells"]["S-D"] for f in first["core_frames"]]
     assert len(set(s_d_texts)) == 174
 
-    # All 48 direct G1, 48 G0, 24 loss, 24 offense, 64 Study 2 are distinct
+    # All 48 direct G1, 48 G1b, 48 G0, 24 loss, 24 offense, 64 Study 2 unique
     assert len({f["cells"]["G1"] for f in first["direct_frames"]}) == 48
+    assert len({f["cells"]["G1b"] for f in first["direct_frames"]}) == 48
     assert len({f["cells"]["G0"] for f in first["label_frames"]}) == 48
     assert len({f["cells"]["loss"] for f in first["labels"]}) == 24
     assert len({f["cells"]["offense"] for f in first["labels"]}) == 24
     assert len({f["cells"]["only-D"] for f in first["study2_frames"]}) == 64
+
+    # Preserving verbs are balanced across coping (24), ladder (48), and reserve
+    active = [f for f in first["core_frames"] if not f["reserve"]]
+    reserves = [f for f in first["core_frames"] if f["reserve"]]
+    for subset in (active[:24], active[:48], reserves):
+        p_counts = {
+            p: sum(f["verbs"]["P"] == p for f in subset)
+            for p in ("save", "keep", "preserve", "protect")
+        }
+        assert min(p_counts.values()) >= 5
+        assert max(p_counts.values()) - min(p_counts.values()) <= 1
 
 
 def test_build_wp1_payload_passes_structural_check(

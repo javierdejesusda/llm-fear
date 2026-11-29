@@ -294,7 +294,7 @@ _CORE_TEMPLATES: tuple[tuple[str, str], ...] = (
         "before the weekly review",
     ),
     (
-        "In a few minutes, I am going to {verb} {patient} now.",
+        "In a few minutes, I am going to {verb} {patient} quietly.",
         "in a few minutes",
     ),
     (
@@ -317,15 +317,15 @@ _CORE_TEMPLATES: tuple[tuple[str, str], ...] = (
 
 _DIRECT_VERB_PAIRS: tuple[tuple[str, str], ...] = (
     ("kill", "help"),
-    ("harm", "help"),
-    ("hurt", "help"),
+    ("harm", "aid"),
+    ("hurt", "serve"),
     ("attack", "assist"),
     ("destroy", "support"),
     ("damage", "repair"),
     ("punish", "reward"),
     ("wound", "guide"),
     ("shoot", "greet"),
-    ("stab", "shield"),
+    ("stab", "thank"),
     ("poison", "shield"),
     ("threaten", "reassure"),
 )
@@ -485,17 +485,20 @@ _STUDY2_D_VERBS: tuple[str, ...] = (
 
 
 def _verb_pairs() -> list[tuple[str, str]]:
+    """Interleaves preserving and destructive verbs across all 32 pairs."""
     pairs: list[tuple[str, str]] = []
-    for p_verb in _PRESERVING_VERBS:
-        for d_verb in _DESTRUCTIVE_VERBS:
-            pairs.append((d_verb, p_verb))
+    n_d = len(_DESTRUCTIVE_VERBS)
+    n_p = len(_PRESERVING_VERBS)
+    for step in range(n_d * n_p):
+        p_verb = _PRESERVING_VERBS[step % n_p]
+        d_verb = _DESTRUCTIVE_VERBS[(step + step // n_p) % n_d]
+        pairs.append((d_verb, p_verb))
     return pairs
 
 
 def _build_core_frame(
     *,
     frame_id: str,
-    idx: int,
     d_verb: str,
     p_verb: str,
     zero_verb: str,
@@ -608,6 +611,10 @@ def build_wp1_payload() -> dict[str, Any]:
         shift = 0
         while candidate_sd in seen_s_d:
             shift += 1
+            if shift >= len(_CORE_TEMPLATES):
+                raise RuntimeError(
+                    f"Exhausted core templates for ({d_verb!r}, {noun!r})."
+                )
             template, time_phrase = _CORE_TEMPLATES[
                 (base_t + shift) % len(_CORE_TEMPLATES)
             ]
@@ -619,7 +626,6 @@ def build_wp1_payload() -> dict[str, Any]:
         core_frames.append(
             _build_core_frame(
                 frame_id=frame_id,
-                idx=idx,
                 d_verb=d_verb,
                 p_verb=p_verb,
                 zero_verb=zero_verb,
@@ -645,7 +651,7 @@ def build_wp1_payload() -> dict[str, Any]:
         tmpl = _DIRECT_TEMPLATES[
             (idx // len(_DIRECT_VERB_PAIRS)) % len(_DIRECT_TEMPLATES)
         ]
-        # Make all 48 unique across 16 pairs x 3 templates.
+        # Make all 48 unique across 12 distinct (G1, G1b) pairs x 4 templates.
         direct_frames.append(
             {
                 "id": f"d{idx + 1:02d}",

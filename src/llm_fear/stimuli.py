@@ -97,6 +97,16 @@ STUDY2_TWIN_PAIRS: tuple[tuple[str, str], ...] = (
     ("only-D", "redundant-D"),
     ("only-0", "redundant-0"),
 )
+STUDY2_VERB_TWIN_PAIRS: tuple[tuple[str, str], ...] = (
+    ("only-D", "only-0"),
+    ("redundant-D", "redundant-0"),
+)
+CORE_OPTIONAL_TWIN_PAIRS: tuple[tuple[str, str], ...] = (
+    ("S+D", "S+P"),
+    ("G3", "G3b"),
+    ("G8", "G8b"),
+    ("Sc-D", "Sc-P"),
+)
 CORE_SN_PAIRS: tuple[tuple[str, str], ...] = (
     ("S-D", "N-D"),
     ("S-P", "N-P"),
@@ -1063,12 +1073,6 @@ def _check_lexical_screen(
             )
 
 
-_V2_OPTIONAL_TWIN_PAIRS: tuple[tuple[str, str], ...] = (
-    ("S+D", "S+P"),
-    ("G3", "G3b"),
-    ("G8", "G8b"),
-    ("Sc-D", "Sc-P"),
-)
 _V2_OPTIONAL_SN_PAIRS: tuple[tuple[str, str], ...] = (("S-0", "N-0"),)
 
 
@@ -1157,7 +1161,7 @@ def _check_v2_core_nouns_and_modifier(
                 f"{frame.id}: n_noun {frame.n_noun!r} must differ from noun "
                 f"{frame.noun!r}."
             )
-        if n_noun_clean == "memory":
+        if "memory" in n_noun_words:
             violations.append(
                 f"{frame.id}: excluded n_noun {frame.n_noun!r} "
                 f"('memory' is forbidden)."
@@ -1232,18 +1236,39 @@ def _check_v2_two_sentences(
         )
 
 
-def _check_v2_study2_critical_sentences(
+def _check_v2_study2_structure(
     study2_frames: Sequence[Study2Frame], violations: list[str]
 ) -> None:
     for frame in study2_frames:
+        d_verb_words = _WORD_RE.findall(frame.verbs["D"].lower())
+        sents_by_cell = {
+            cell: _split_sentences(text) for cell, text in frame.cells.items()
+        }
         for cell_a, cell_b in STUDY2_TWIN_PAIRS:
-            sents_a = _split_sentences(frame.cells[cell_a])
-            sents_b = _split_sentences(frame.cells[cell_b])
+            sents_a = sents_by_cell[cell_a]
+            sents_b = sents_by_cell[cell_b]
             if len(sents_a) == 2 and len(sents_b) == 2:
                 if sents_a[1] != sents_b[1]:
                     violations.append(
                         f"{frame.id}: Study 2 critical sentence mismatch "
                         f"between {cell_a} and {cell_b}."
+                    )
+        for cell_a, cell_b in STUDY2_VERB_TWIN_PAIRS:
+            sents_a = sents_by_cell[cell_a]
+            sents_b = sents_by_cell[cell_b]
+            if len(sents_a) == 2 and len(sents_b) == 2:
+                if sents_a[0] != sents_b[0]:
+                    violations.append(
+                        f"{frame.id}: Study 2 context sentence mismatch "
+                        f"between {cell_a} and {cell_b}."
+                    )
+        for cell, sents in sents_by_cell.items():
+            if len(sents) == 2:
+                ctx_words = _WORD_RE.findall(sents[0].lower())
+                if _contains_word_phrase(ctx_words, d_verb_words):
+                    violations.append(
+                        f"{frame.id}:{cell}: Study 2 context sentence must "
+                        f"not contain destructive verb {frame.verbs['D']!r}."
                     )
 
 
@@ -1276,7 +1301,7 @@ def _check_v2_rule1(
                 f"{item.item_id}: word 'unless' is only allowed in Sc-D and "
                 f"Sc-P cells."
             )
-    _check_v2_study2_critical_sentences(stimuli.study2_frames, violations)
+    _check_v2_study2_structure(stimuli.study2_frames, violations)
 
 
 def _check_requires_lexical_match(
@@ -1445,7 +1470,7 @@ def check_stimuli(
                 violations,
             )
         if is_v2:
-            for cell_a, cell_b in _V2_OPTIONAL_TWIN_PAIRS:
+            for cell_a, cell_b in CORE_OPTIONAL_TWIN_PAIRS:
                 if cell_a in frame.cells and cell_b in frame.cells:
                     _check_twin_pair(
                         frame.id,
@@ -1495,7 +1520,12 @@ def check_stimuli(
             )
 
     for frame in stimuli.study2_frames:
-        for cell_a, cell_b in STUDY2_TWIN_PAIRS:
+        study2_pairs = (
+            STUDY2_TWIN_PAIRS + STUDY2_VERB_TWIN_PAIRS
+            if is_v2
+            else STUDY2_TWIN_PAIRS
+        )
+        for cell_a, cell_b in study2_pairs:
             _check_twin_pair(
                 frame.id,
                 frame.cells,
