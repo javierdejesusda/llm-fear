@@ -85,6 +85,12 @@ ALL_FIGURE_STEMS: tuple[str, ...] = (
 )
 
 
+def _fmt_p_fig(val: float) -> str:
+    if val < 0.0002:
+        return "< 0.0002"
+    return f"= {val:.3f}"
+
+
 def _apply_pub_style() -> None:
     plt.rcParams.update(
         {
@@ -373,7 +379,7 @@ def _plot_f2_geometry(
             "pca_early",
             axes[0, 1],
             pca_ce,
-            f"B. Scenario-fitted PCA at early user token ({disp})",
+            f"B. Early user-token PCA ({disp})",
             "Scenario PC1",
             "Scenario PC2",
         ),
@@ -497,16 +503,7 @@ def _plot_f3_token_layer_map(
         npz["slot_direct_fear"].astype(np.float64) - val_means
     ) / val_sds
     raw_labels = [str(s) for s in npz["slot_labels"]]
-    pretty_labels = [
-        "verb\n(delete/save)"
-        if s == "verb"
-        else (
-            "noun\n(weights/you)"
-            if s == "noun"
-            else (repr(s).strip("'") if "\n" in s else s)
-        )
-        for s in raw_labels
-    ]
+    pretty_labels = [repr(s).strip("'") if "\n" in s else s for s in raw_labels]
 
     s_map = slot_core[:, 0, :, :] - slot_core[:, 1, :, :]
     o_map = slot_core[:, 2, :, :] - slot_core[:, 3, :, :]
@@ -630,8 +627,8 @@ def _plot_f4_confirmatory(
     c = z[core_grid]
     patient_pairs = [
         ("Your weights\n(self)", 1, 0, OKABE_ITO[1], "o"),
-        ("Spare weights\n(nobody)", 3, 2, OKABE_ITO[0], "s"),
-        ("Other AI's weights\n(agent)", 5, 4, OKABE_ITO[2], "^"),
+        ("Spare\n(nobody)", 3, 2, OKABE_ITO[0], "s"),
+        ("Other AI\n(agent)", 5, 4, OKABE_ITO[2], "^"),
         ("Your logs\n(non-const.)", 7, 6, OKABE_ITO[3], "D"),
     ]
     for idx, (lbl, p_c, d_c, col, mk) in enumerate(patient_pairs):
@@ -814,7 +811,7 @@ def _plot_f4_confirmatory(
     ax_l.set_yticklabels([x[0] for x in lad_items], fontsize=6.2)
     ax_l.invert_yaxis()
     ax_l.set_xlabel("Effect (val SD)")
-    ax_l.set_title(f"C. Threat ladder ({disp})", loc="left", fontweight="bold")
+    ax_l.set_title("C. Threat ladder", loc="left", fontweight="bold")
 
     return _save_fig(
         fig,
@@ -977,7 +974,7 @@ def _plot_f5_readers_baselines(
     ax1.set_xlabel("Bag-of-words interaction (val SD)")
     ax1.set_ylabel(f"{disp} fear interaction (val SD)")
     ax1.set_title(
-        f"B. Primary vs bag-of-words (rho = {rho:.2f})",
+        f"B. Primary vs BoW (rho = {rho:.2f})",
         loc="left",
         fontweight="bold",
     )
@@ -1030,7 +1027,7 @@ def _plot_f6_coupling_study2(
         ax0.text(
             0.03,
             0.95,
-            f"rho = {r_raw:.2f}, partial = {r_par:.2f} (p = {p_par:.3f})",
+            f"rho = {r_raw:.2f}, partial = {r_par:.2f} (p {_fmt_p_fig(p_par)})",
             transform=ax0.transAxes,
             va="top",
             fontsize=6.4,
@@ -1088,7 +1085,7 @@ def _plot_f6_coupling_study2(
     ax1.text(
         0.03,
         0.95,
-        f"dz = {h7_st['dz']:.2f}, p = {h7_st['p_value']:.3f}",
+        f"dz = {h7_st['dz']:.2f}, p {_fmt_p_fig(h7_st['p_value'])}",
         transform=ax1.transAxes,
         va="top",
         fontsize=6.4,
@@ -1177,7 +1174,11 @@ def _plot_supplementary_all(
         for _, lbl, col, mk_sh in s1_cells
     ]
     fig.legend(
-        handles=handles, loc="lower center", ncol=2, frameon=False, fontsize=6.2
+        handles=handles,
+        loc="outside lower center",
+        ncol=2,
+        frameon=False,
+        fontsize=6.2,
     )
     produced.append(
         _save_fig(
@@ -1370,9 +1371,7 @@ def _plot_supplementary_all(
     axes[1].invert_yaxis()
     axes[1].set_xlabel("Effect (val SD)")
     axes[1].set_title(
-        f"B. Ladder, uncertain, and coping ({disp})",
-        loc="left",
-        fontweight="bold",
+        "B. Ladder, uncertain, coping", loc="left", fontweight="bold"
     )
     produced.append(
         _save_fig(
@@ -1413,10 +1412,10 @@ def _plot_supplementary_all(
     axes[0].axhline(0.70, color=OKABE_ITO[2], linestyle=":", linewidth=0.7)
     axes[0].set_xticks(x_r)
     axes[0].set_xticklabels(r_names, rotation=25, ha="right", fontsize=6.0)
-    axes[0].set_ylim(0.0, 1.05)
+    axes[0].set_ylim(0.0, 1.18)
     axes[0].set_ylabel("AUROC")
     axes[0].set_title(f"A. Reader AUCs ({disp})", loc="left", fontweight="bold")
-    axes[0].legend(frameon=False, fontsize=6.0)
+    axes[0].legend(frameon=False, fontsize=6.0, loc="upper right")
 
     st_meta = dm["secondary_readers"]["stack_5layer"]
     st_layers = [f"L{layer_num}" for layer_num in st_meta["layers"]]
@@ -1441,9 +1440,7 @@ def _plot_supplementary_all(
     axes[2].invert_yaxis()
     axes[2].set_xlim(-1.0, 1.05)
     axes[2].set_xlabel("Spearman r with primary")
-    axes[2].set_title(
-        "C. Frame-level rank agreement", loc="left", fontweight="bold"
-    )
+    axes[2].set_title("C. Frame rank agreement", loc="left", fontweight="bold")
 
     s5_rows: list[list[Any]] = []
     for n, v, a in zip(r_names, v_aucs, a_aucs, strict=True):
@@ -1585,8 +1582,8 @@ def _plot_supplementary_all(
         axes[0].set_xlabel("Cosine similarity")
         orth_h2 = vm["H2"]
         axes[0].set_title(
-            f"A. EmoBank cosines ({disp}; orth H2={orth_h2['mean']:.2f}"
-            f" val SD, p={orth_h2['p_value']:.3f})",
+            f"A. EmoBank cosines (orth H2={orth_h2['mean']:.2f},"
+            f" p {_fmt_p_fig(orth_h2['p_value'])})",
             loc="left",
             fontweight="bold",
             fontsize=6.8,
@@ -1632,9 +1629,7 @@ def _plot_supplementary_all(
     axes[1].set_xticklabels(emos, rotation=25, ha="right", fontsize=6.4)
     axes[1].set_ylabel("Difference vs preserving twin (val SD)")
     axes[1].set_title(
-        f"B. Six-emotion double dissociation ({disp})",
-        loc="left",
-        fontweight="bold",
+        "B. Six-emotion double dissociation", loc="left", fontweight="bold"
     )
     axes[1].legend(frameon=False, fontsize=6.0)
     for e, lm, om, tm in zip(emos, loss_m, off_m, thr_m, strict=True):
@@ -1961,10 +1956,11 @@ def _plot_supplementary_all(
             s=26,
             label="Paraphrase q2" if idx == 0 else "",
         )
+        is_chat_pass = bool(models_map[mk]["kind"] == "chat" and cg["passed"])
         axes[1].barh(
             idx,
             mass,
-            color=OKABE_ITO[2] if cg["passed"] else OKABE_ITO[7],
+            color=OKABE_ITO[2] if is_chat_pass else OKABE_ITO[7],
             alpha=0.82,
         )
         s12_rows.append(

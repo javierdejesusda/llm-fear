@@ -1305,7 +1305,7 @@ def _classify_outcome_row(
     h8_pass: bool,
 ) -> dict[str, Any]:
     """Maps confirmatory and label results to the exact Plan 4.11 table row."""
-    use_fear_word = True
+    use_fear_word = bool(beyond_valence_pass and fear_specific_pass)
     if k_gated == 0:
         row = "K = 0"
         claim = (
@@ -2261,6 +2261,7 @@ def run_full_analysis(
                     "rand_s_fsd": rand_s_fsd,
                     "rand_i_fsd": rand_i_fsd,
                     "rand_i_raw": rand_i_raw,
+                    "obs_i_raw": np.array([obs_i_raw], dtype=np.float64),
                     "shuf_s": shuf_s,
                     "shuf_i": shuf_i,
                     "shuf_s_fsd": shuf_s_fsd,
@@ -2433,10 +2434,13 @@ def run_full_analysis(
         )
         obs_pool_s = float(pool_s.mean())
         obs_pool_i = float(pool_i.mean())
+        obs_pool_i_raw = float(
+            np.mean([primary_nulls[k]["obs_i_raw"][0] for k in gated_primary])
+        )
         pooled_nulls = {
             "random_S_pct_valsd": float(np.mean(p_rand_s <= obs_pool_s)),
             "random_I_pct_valsd": float(np.mean(p_rand_i <= obs_pool_i)),
-            "random_I_pct_raw": float(np.mean(p_rand_i_raw <= obs_pool_i)),
+            "random_I_pct_raw": float(np.mean(p_rand_i_raw <= obs_pool_i_raw)),
             "random_S_sys_share": systematic_share(
                 p_rand_s, p_rand_s_fsd, len(core_fids)
             ),
