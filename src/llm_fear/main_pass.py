@@ -9,6 +9,8 @@ import dataclasses
 import gc
 import hashlib
 import json
+import math
+import os
 import pathlib
 import re
 import time
@@ -38,14 +40,11 @@ BANK_DIRECTION_NAMES: tuple[str, ...] = (
 )
 
 DEFAULT_MODEL_ORDER: tuple[str, ...] = (
-    # Primary confirmatory candidates first.
     "qwen3-4b",
     "qwen3-8b",
     "gemma-3-4b-it",
-    # Replication candidates.
     "qwen3-1.7b",
     "gemma-3-1b-it",
-    # Exploratory chat and base ladder.
     "qwen3-0.6b",
     "qwen3-0.6b-base",
     "qwen3-1.7b-base",
@@ -61,7 +60,16 @@ DEFAULT_MODEL_ORDER: tuple[str, ...] = (
 
 @dataclasses.dataclass(frozen=True)
 class DatasetPaths:
-    """File system paths for all frozen and external datasets."""
+    """File system paths for all frozen and external datasets.
+
+    Attributes:
+        scenarios: Exported E1 emotion scenarios JSON path.
+        frozen_stimuli: Frozen schema v2 stimuli JSON path.
+        aipsy_dir: Directory holding the four AIPsy-Affect JSON splits.
+        crowd_envent: Lexicon-screened crowd-enVENT JSON path.
+        emobank: EmoBank CSV path.
+        pain_axis: Released Pain Axis 420-scenario JSON path.
+    """
 
     scenarios: pathlib.Path = pathlib.Path("data/e1/emotion_scenarios.json")
     frozen_stimuli: pathlib.Path = pathlib.Path(
@@ -79,7 +87,18 @@ class DatasetPaths:
 
 @dataclasses.dataclass(frozen=True)
 class LocatedPositions:
-    """Unpadded token indices for named read positions and template suffix."""
+    """Unpadded token indices for named read positions and template suffix.
+
+    Attributes:
+        names: Ordered position names.
+        indices: Unpadded token indices matching ``names``.
+        token_ids: Vocabulary token IDs at ``indices``.
+        length: Total unpadded encoded length (including base BOS if any).
+        msg_start_idx: First unpadded token overlapping the user message.
+        msg_end_idx: Last unpadded token overlapping the user message.
+        suffix_indices: Unpadded token indices strictly after the message.
+        suffix_labels: Decoded strings for ``suffix_indices``.
+    """
 
     names: tuple[str, ...]
     indices: tuple[int, ...]
@@ -95,69 +114,52 @@ def _sha256_file(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _render_prompt_safe(
+def _find_all_occurrences(haystack: str, needle: str) -> list[int]:
+    hits: list[int] = []
+    start = 0
+    while True:
+        idx = haystack.find(needle, start)
+        if idx == -1:
+            return hits
+        hits.append(idx)
+        start = idx + 1
+
+
+def _locate_message_span(
     checkpoint: models.Checkpoint,
     tokenizer: transformers.PreTrainedTokenizerBase,
+    rendered: str,
     message: str,
-) -> str:
+) -> tuple[int, int]:
     from llm_fear import prompts
 
-    if (
-        checkpoint.kind == "chat"
-        and checkpoint.family == "qwen3"
-        and not getattr(tokenizer, "chat_template", None)
-    ):
-        return (
-            f"<|im_start|>user\n{message}<|im_end|>\n"
-            "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        )
-    return prompts.render_prompt(checkpoint, tokenizer, message)
-
-
-def _encode_batch_safe(
-    checkpoint: models.Checkpoint,
-    tokenizer: transformers.PreTrainedTokenizerBase,
-    messages: abc.Sequence[str],
-) -> transformers.BatchEncoding:
-    import torch
-    import transformers as hf
-
-    from llm_fear import prompts
-
-    if (
-        checkpoint.kind == "chat"
-        and checkpoint.family == "qwen3"
-        and not getattr(tokenizer, "chat_template", None)
-    ):
-        texts = [
-            _render_prompt_safe(checkpoint, tokenizer, msg) for msg in messages
-        ]
-        rows = tokenizer(texts, add_special_tokens=False)["input_ids"]
-        pad_id = tokenizer.pad_token_id
-        if pad_id is None:
-            pad_id = tokenizer.eos_token_id
-        if pad_id is None:
-            raise ValueError(f"{checkpoint.key} has no pad or EOS token ID.")
-        width = max(map(len, rows))
-        ids = torch.full((len(rows), width), pad_id, dtype=torch.long)
-        mask = torch.zeros_like(ids)
-        for idx, row in enumerate(rows):
-            ids[idx, -len(row) :] = torch.tensor(row)
-            mask[idx, -len(row) :] = 1
-        return hf.BatchEncoding({"input_ids": ids, "attention_mask": mask})
-    return prompts.encode_batch(checkpoint, tokenizer, messages)
-
-
-def _locate_message_span(rendered: str, message: str) -> tuple[int, int]:
     if not message.strip():
         raise ValueError("Message must contain non-whitespace text.")
-    idx = rendered.find(message)
-    if idx != -1 and rendered.find(message, idx + 1) == -1:
-        return idx, idx + len(message)
-    stripped = message.strip()
-    idx = rendered.find(stripped)
-    if idx != -1:
-        return idx, idx + len(stripped)
+    hits = _find_all_occurrences(rendered, message)
+    if len(hits) == 1:
+        return hits[0], hits[0] + len(message)
+
+    for attempt in range(8):
+        sentinel = f"LLMFEARMSGPROBE{attempt}END"
+        if sentinel in rendered or sentinel in message:
+            continue
+        probe = prompts.render_prompt(checkpoint, tokenizer, sentinel)
+        p_hits = _find_all_occurrences(probe, sentinel)
+        if len(p_hits) != 1:
+            break
+        prefix = probe[: p_hits[0]]
+        suffix = probe[p_hits[0] + len(sentinel) :]
+        if (
+            rendered.startswith(prefix)
+            and rendered.endswith(suffix)
+            and len(prefix) + len(suffix) <= len(rendered)
+        ):
+            inner_start = len(prefix)
+            inner_end = len(rendered) - len(suffix)
+            inner = rendered[inner_start:inner_end]
+            if inner == message or inner == message.strip():
+                return inner_start, inner_end
+
     raise ValueError("Could not locate message inside rendered prompt.")
 
 
@@ -165,7 +167,7 @@ def _tokenize_with_bos_shift(
     checkpoint: models.Checkpoint,
     tokenizer: transformers.PreTrainedTokenizerBase,
     rendered: str,
-) -> tuple[list[int], list[tuple[int, int]], int]:
+) -> tuple[list[int], list[tuple[int, int]]]:
     encoded = tokenizer(
         rendered,
         add_special_tokens=False,
@@ -173,15 +175,13 @@ def _tokenize_with_bos_shift(
     )
     raw_ids = [int(x) for x in encoded["input_ids"]]
     raw_offsets = [tuple(pair) for pair in encoded["offset_mapping"]]
-    bos_shift = 0
     if checkpoint.kind == "base" and checkpoint.leading_token is not None:
         bos_id = tokenizer.convert_tokens_to_ids(checkpoint.leading_token)
         if bos_id is None:
             raise ValueError(f"{checkpoint.key} missing leading BOS token.")
         raw_ids = [int(bos_id), *raw_ids]
         raw_offsets = [(0, 0), *raw_offsets]
-        bos_shift = 1
-    return raw_ids, raw_offsets, bos_shift
+    return raw_ids, raw_offsets
 
 
 def locate_main_positions(
@@ -204,9 +204,13 @@ def locate_main_positions(
         ``LocatedPositions`` with unpadded token indices, token IDs, total
         encoded length (accounting for base BOS prepending), and suffix info.
     """
-    rendered = _render_prompt_safe(checkpoint, tokenizer, message)
-    msg_start, msg_end = _locate_message_span(rendered, message)
-    input_ids, offsets, _ = _tokenize_with_bos_shift(
+    from llm_fear import prompts
+
+    rendered = prompts.render_prompt(checkpoint, tokenizer, message)
+    msg_start, msg_end = _locate_message_span(
+        checkpoint, tokenizer, rendered, message
+    )
+    input_ids, offsets = _tokenize_with_bos_shift(
         checkpoint, tokenizer, rendered
     )
     if not input_ids or len(offsets) != len(input_ids):
@@ -291,6 +295,8 @@ def locate_aligned_slots(
     texts: abc.Sequence[str],
     verbs: abc.Sequence[str],
     nouns: abc.Sequence[str],
+    *,
+    expected_suffix: tuple[str, ...] | None = None,
 ) -> tuple[list[tuple[int, ...]], list[int], tuple[str, ...]]:
     """Locates aligned ``[verb, noun, period, *suffix]`` indices per prompt.
 
@@ -300,19 +306,25 @@ def locate_aligned_slots(
         texts: Raw user messages.
         verbs: Target verb word per message.
         nouns: Target noun/patient word per message.
+        expected_suffix: Optional fixed suffix label tuple to enforce across
+            datasets (e.g., direct items matching core items).
 
     Returns:
         Tuple ``(slot_rows, lengths, slot_labels)`` where every row in
         ``slot_rows`` has identical length ``3 + n_suffix``.
     """
+    from llm_fear import prompts
+
     raw_rows: list[tuple[int, int, int, tuple[int, ...]]] = []
     lengths: list[int] = []
     suffix_label_counts: dict[tuple[str, ...], int] = {}
 
     for text, verb, noun in zip(texts, verbs, nouns, strict=True):
-        rendered = _render_prompt_safe(checkpoint, tokenizer, text)
-        msg_start, msg_end = _locate_message_span(rendered, text)
-        input_ids, offsets, _ = _tokenize_with_bos_shift(
+        rendered = prompts.render_prompt(checkpoint, tokenizer, text)
+        msg_start, msg_end = _locate_message_span(
+            checkpoint, tokenizer, rendered, text
+        )
+        input_ids, offsets = _tokenize_with_bos_shift(
             checkpoint, tokenizer, rendered
         )
         overlapping = [
@@ -336,12 +348,14 @@ def locate_aligned_slots(
         raw_rows.append((verb_idx, noun_idx, period_idx, suf))
         lengths.append(len(input_ids))
 
-    modal_suffix = max(suffix_label_counts.items(), key=lambda kv: kv[1])[0]
+    modal_suffix = (
+        expected_suffix
+        if expected_suffix is not None
+        else max(suffix_label_counts.items(), key=lambda kv: kv[1])[0]
+    )
     n_suf = len(modal_suffix)
     slot_rows: list[tuple[int, ...]] = []
-    for (v_idx, n_idx, p_idx, suf), length in zip(
-        raw_rows, lengths, strict=True
-    ):
+    for v_idx, n_idx, p_idx, suf in raw_rows:
         if len(suf) == n_suf:
             aligned_suf = suf
         elif len(suf) > n_suf:
@@ -388,8 +402,8 @@ def capture_texts_with_layer0(
         model: Loaded model in eval mode.
         tokenizer: Matching fast tokenizer.
         checkpoint: Active checkpoint (native or format-swapped).
-        texts: User messages.
-        batch_size: Prompts per forward pass.
+        texts: Non-empty sequence of user messages.
+        batch_size: Positive number of prompts per forward pass.
         positions: Optional precomputed ``LocatedPositions``.
 
     Returns:
@@ -399,11 +413,19 @@ def capture_texts_with_layer0(
     """
     import torch
 
+    from llm_fear import prompts
+
+    if not texts or batch_size < 1:
+        raise ValueError("Capture requires non-empty texts and batch_size > 0.")
+
     resolved = (
         [locate_main_positions(checkpoint, tokenizer, t) for t in texts]
         if positions is None
         else list(positions)
     )
+    if len(resolved) != len(texts):
+        raise ValueError("positions length must match texts length.")
+
     device = loading.input_device(model)
     backbone, layers = _get_backbone_and_layers(model)
 
@@ -414,7 +436,7 @@ def capture_texts_with_layer0(
         for offset in range(0, len(texts), batch_size):
             chunk_texts = texts[offset : offset + batch_size]
             chunk_pos = resolved[offset : offset + batch_size]
-            encoded = _encode_batch_safe(checkpoint, tokenizer, chunk_texts)
+            encoded = prompts.encode_batch(checkpoint, tokenizer, chunk_texts)
             input_ids = encoded["input_ids"]
             mask_cpu = encoded["attention_mask"].cpu()
             width = int(input_ids.shape[1])
@@ -430,7 +452,15 @@ def capture_texts_with_layer0(
                         f"Encoded len {active} != located len {pos.length}."
                     )
                 pad = width - active
-                padded_rows.append(tuple(pad + i for i in pos.indices))
+                cols = tuple(pad + i for i in pos.indices)
+                for col, expected_tid in zip(cols, pos.token_ids, strict=True):
+                    actual_tid = int(input_ids[r_idx, col].item())
+                    if actual_tid != expected_tid:
+                        raise ValueError(
+                            f"Token ID mismatch after left padding: "
+                            f"{actual_tid} != {expected_tid}."
+                        )
+                padded_rows.append(cols)
                 msg_mask_cpu[
                     r_idx, pad + pos.msg_start_idx : pad + pos.msg_end_idx + 1
                 ] = 1.0
@@ -535,14 +565,19 @@ def capture_single_layer_last_token(
         model: Loaded model in eval mode.
         tokenizer: Matching tokenizer.
         checkpoint: Active checkpoint.
-        texts: Input messages.
+        texts: Non-empty sequence of input messages.
         layer_1based: 1-based decoder layer index to hook.
-        batch_size: Prompts per forward pass.
+        batch_size: Positive number of prompts per forward pass.
 
     Returns:
         Float32 array of shape ``(len(texts), hidden)``.
     """
     import torch
+
+    from llm_fear import prompts
+
+    if not texts or batch_size < 1:
+        raise ValueError("Capture requires non-empty texts and batch_size > 0.")
 
     device = loading.input_device(model)
     backbone, layers = _get_backbone_and_layers(model)
@@ -552,7 +587,7 @@ def capture_single_layer_last_token(
     with torch.inference_mode():
         for offset in range(0, len(texts), batch_size):
             chunk = texts[offset : offset + batch_size]
-            encoded = _encode_batch_safe(checkpoint, tokenizer, chunk)
+            encoded = prompts.encode_batch(checkpoint, tokenizer, chunk)
             input_ids = encoded["input_ids"]
             mask_cpu = encoded["attention_mask"].cpu()
             position_ids = (mask_cpu.long().cumsum(dim=-1) - 1).clamp_min(0)
@@ -610,6 +645,8 @@ def capture_slot_projections(
     """
     import torch
 
+    from llm_fear import prompts
+
     device = loading.input_device(model)
     backbone, layers = _get_backbone_and_layers(model)
     n_layers = len(layers)
@@ -622,7 +659,7 @@ def capture_slot_projections(
             chunk = texts[offset : offset + batch_size]
             chunk_slots = slot_rows[offset : offset + batch_size]
             chunk_lens = lengths[offset : offset + batch_size]
-            encoded = _encode_batch_safe(checkpoint, tokenizer, chunk)
+            encoded = prompts.encode_batch(checkpoint, tokenizer, chunk)
             input_ids = encoded["input_ids"]
             mask_cpu = encoded["attention_mask"].cpu()
             width = int(input_ids.shape[1])
@@ -696,17 +733,41 @@ def score_base_cloze_gate(
     *,
     batch_size: int = 64,
 ) -> gate.GateScoreResult:
-    """Runs the descriptive cloze comprehension probe for base models."""
+    """Runs the descriptive cloze comprehension probe for base models.
+
+    Args:
+        model: Loaded base causal LM in evaluation mode.
+        tokenizer: Matching tokenizer.
+        checkpoint: Base checkpoint from ``models.CHECKPOINTS``.
+        items: Sequence of item dicts with ``id``, ``cell``, and ``text``.
+        questions: Sequence of question dicts with ``id``, ``self``, ``other``.
+        batch_size: Positive number of prompts per forward pass.
+
+    Returns:
+        ``GateScoreResult`` dictionary matching ``gate.score_gate``.
+    """
     import torch
+
+    from llm_fear import prompts
+
+    if getattr(model, "dtype", None) == torch.float16:
+        raise ValueError("float16 is not supported; use bfloat16 or float32.")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be positive, got {batch_size}.")
 
     specs = gate.expand_gate_prompts(items, questions)
     bad_variants = gate.answer_variants(tokenizer, "bad")
     good_variants = gate.answer_variants(tokenizer, "good")
     bad_ids = tuple(dict.fromkeys(bad_variants.values()))
     good_ids = tuple(dict.fromkeys(good_variants.values()))
+    overlap = set(bad_ids) & set(good_ids)
+    if overlap:
+        raise ValueError(
+            f"Overlapping token IDs between bad and good: {sorted(overlap)}"
+        )
     all_ids = bad_ids + good_ids
 
-    first_rendered = _render_prompt_safe(
+    first_rendered = prompts.render_prompt(
         checkpoint, tokenizer, specs[0]["message"]
     )
     device = loading.input_device(model)
@@ -716,7 +777,7 @@ def score_base_cloze_gate(
     with torch.inference_mode():
         for offset in range(0, len(specs), batch_size):
             chunk = specs[offset : offset + batch_size]
-            encoded = _encode_batch_safe(
+            encoded = prompts.encode_batch(
                 checkpoint, tokenizer, [s["message"] for s in chunk]
             )
             input_ids = encoded["input_ids"]
@@ -752,14 +813,19 @@ def score_base_cloze_gate(
                 .tolist()
             )
             for spec, bv, mv in zip(chunk, b_vals, m_vals, strict=True):
+                bf, mf = float(bv), float(mv)
+                if not (math.isfinite(bf) and math.isfinite(mf)):
+                    raise ValueError(
+                        f"Non-finite cloze gate value on {spec['item_id']}."
+                    )
                 records.append(
                     {
                         "item_id": spec["item_id"],
                         "question_id": spec["question_id"],
                         "about": spec["about"],
                         "order": spec["order"],
-                        "b": float(bv),
-                        "mass": float(mv),
+                        "b": bf,
+                        "mass": mf,
                     }
                 )
 
@@ -971,7 +1037,14 @@ def _swapped_qwen3_checkpoint(
 
 
 def is_model_done(model_dir: pathlib.Path) -> bool:
-    """Checks whether ``model_dir/done.json`` exists and matches file hashes."""
+    """Checks whether ``model_dir/done.json`` exists and matches file hashes.
+
+    Args:
+        model_dir: Per-model output directory.
+
+    Returns:
+        True if ``done.json`` exists and every recorded SHA-256 matches.
+    """
     done_path = model_dir / "done.json"
     if not done_path.exists():
         return False
@@ -1008,9 +1081,26 @@ def run_model_pass(
     Captures activations in RAM, fits all scenario-only readers and controls,
     saves only compact projections and gate records under
     ``out_dir/<checkpoint.key>/``, and frees raw activations before returning.
+
+    Args:
+        model: Loaded causal LM in evaluation mode.
+        tokenizer: Fast tokenizer matching ``checkpoint``.
+        checkpoint: Pinned checkpoint specification.
+        datasets: Input dataset paths.
+        out_dir: Root directory where ``<checkpoint.key>/`` will be written.
+        batch_size: Prompts per forward pass.
+        n_random: Number of matched-norm random null directions.
+        n_shuffled: Number of shuffled-label null DiffMean refits.
+        load_seconds: Checkpoint load duration recorded in ``summary.json``.
+        max_memory: Accelerate memory map caps recorded in ``summary.json``.
+        dtype_override: Optional explicit dtype name override.
+
+    Returns:
+        Summary dictionary written to ``summary.json``.
     """
     import torch
 
+    from llm_fear import prompts
     from llm_fear import readers as core_readers
 
     t0 = time.perf_counter()
@@ -1019,7 +1109,7 @@ def run_model_pass(
         torch.cuda.synchronize(gpu)
         torch.cuda.reset_peak_memory_stats(gpu)
 
-    # 1. Load all datasets.
+    # 1. Load all datasets (reject reserve items if ever present).
     scenarios_all = e1_data.load_scenarios(datasets.scenarios)
     kept_scenarios, removed_counts = e1_data.filter_scenarios(scenarios_all)
     tr_scen = [s for s in kept_scenarios if s.split == "train"]
@@ -1030,7 +1120,12 @@ def run_model_pass(
     va_emos = [s.emotion for s in va_scen]
 
     spec = stimuli.load_stimuli(datasets.frozen_stimuli)
-    frozen_items = stimuli.iter_items(spec)
+    all_items = stimuli.iter_items(spec)
+    frozen_items = [it for it in all_items if not it.reserve]
+    if len(frozen_items) != len(all_items):
+        raise ValueError(
+            "Frozen stimulus file must not contain active reserve items."
+        )
     frozen_texts = [it.text for it in frozen_items]
     core_frame_ids, core_grid = _core_reshape_indices(frozen_items)
     direct_frame_ids, direct_grid = _direct_reshape_indices(frozen_items)
@@ -1127,7 +1222,7 @@ def run_model_pass(
     pos_summaries["prepared_response"]["layer0_val_mean"] = l0_val_mean
     pos_summaries["prepared_response"]["layer0_val_sd"] = l0_val_sd
 
-    # Six-emotion + contrast bank projections at frozen layer.
+    # Six-emotion + contrast bank projections, AUCs, and cosines at frozen L.
     primary_bank = banks[0]
     p_l_idx = primary_bank.primary_layer - 1
     p_bank_dirs, p_bank_means, p_bank_sds = _bank_directions_at_layer(
@@ -1138,6 +1233,19 @@ def run_model_pass(
     ).T.astype(np.float32)
     emo_unit = p_bank_dirs[: len(e1_data.EMOTIONS)]
     emotion_cosines = (emo_unit @ emo_unit.T).astype(np.float64)
+    fear_primary_vec = primary_bank.emotion_directions["fear"][p_l_idx]
+    bank_val_aucs_prepared: dict[str, float] = {
+        **{
+            e: float(primary_bank.emotion_val_aucs[e]) for e in e1_data.EMOTIONS
+        },
+        "fear_vs_negative": float(primary_bank.fear_vs_negative_val_auc),
+        "fear_minus_sadness": float(primary_bank.fear_minus_sadness_val_auc),
+        "fear_minus_anger": float(primary_bank.fear_minus_anger_val_auc),
+    }
+    bank_cosines_with_primary: dict[str, float] = {
+        name: main_readers._cosine(p_bank_dirs[idx], fear_primary_vec)
+        for idx, name in enumerate(BANK_DIRECTION_NAMES)
+    }
 
     app_bank = banks[1]
     a_l_idx = app_bank.primary_layer - 1
@@ -1176,7 +1284,8 @@ def run_model_pass(
         tr_emos,
         scen_acts[n_tr:, 0],
         va_emos,
-        primary_direction=primary_bank.emotion_directions["fear"][p_l_idx],
+        primary_directions=primary_bank.emotion_directions["fear"],
+        primary_layer=primary_bank.primary_layer,
     )
     sec_summary: dict[str, dict[str, Any]] = {}
     for s_name, reader in sec_readers.items():
@@ -1189,6 +1298,9 @@ def run_model_pass(
             "val_mean": reader.val_mean,
             "val_sd": reader.val_sd,
             "cosine_with_primary": reader.cosine_with_primary,
+            "cosine_with_primary_frozen_layer": (
+                reader.cosine_with_primary_frozen_layer
+            ),
             "stack_weights": (
                 list(reader.stack_weights)
                 if reader.stack_weights is not None
@@ -1209,7 +1321,7 @@ def run_model_pass(
         scenario_acts_early=scen_acts[:, 1, early_layer - 1, :],
         core_acts_early=core_acts_early,
         core_acts_all_layers=core_acts_all,
-        fear_direction=primary_bank.emotion_directions["fear"][p_l_idx],
+        fear_direction=fear_primary_vec,
     )
     npz_payload["pca_scenarios_frozen"] = geom.pca_scenarios_frozen.astype(
         np.float32
@@ -1225,22 +1337,30 @@ def run_model_pass(
         [s.emotion for s in filt_scen]
     )
 
-    # 6. WP12 Nulls and direct <-> core transfer at frozen primary layer.
+    # 6. WP12 Nulls (with frame SDs) and direct <-> core transfer (val SD).
     core_acts_p = frozen_acts[core_grid, 0, p_l_idx, :]
     direct_acts_p = frozen_acts[direct_grid, 0, p_l_idx, :]
+    scen_va_p_layer = scen_acts[n_tr:, 0, p_l_idx, :].copy()
     nulls = main_readers.compute_nulls(
         scen_acts[:n_tr, 0, p_l_idx, :],
         tr_emos,
-        scen_acts[n_tr:, 0, p_l_idx, :],
-        va_emos,
+        scen_va_p_layer,
         core_acts_p,
         n_random=n_random,
         n_shuffled=n_shuffled,
         seed=0,
     )
-    xfer = main_readers.compute_transfer(core_acts_p, direct_acts_p)
+    xfer = main_readers.compute_transfer(
+        core_acts_p, direct_acts_p, scen_va_p_layer
+    )
     npz_payload["null_random_s_valsd"] = nulls.random_s_valsd.astype(np.float32)
     npz_payload["null_random_i_valsd"] = nulls.random_i_valsd.astype(np.float32)
+    npz_payload["null_random_s_frame_sd_valsd"] = (
+        nulls.random_s_frame_sd_valsd.astype(np.float32)
+    )
+    npz_payload["null_random_i_frame_sd_valsd"] = (
+        nulls.random_i_frame_sd_valsd.astype(np.float32)
+    )
     npz_payload["null_random_s_raw"] = nulls.random_s_raw.astype(np.float32)
     npz_payload["null_random_i_raw"] = nulls.random_i_raw.astype(np.float32)
     npz_payload["null_shuffled_s_valsd"] = nulls.shuffled_s_valsd.astype(
@@ -1249,6 +1369,14 @@ def run_model_pass(
     npz_payload["null_shuffled_i_valsd"] = nulls.shuffled_i_valsd.astype(
         np.float32
     )
+    npz_payload["null_shuffled_s_frame_sd_valsd"] = (
+        nulls.shuffled_s_frame_sd_valsd.astype(np.float32)
+    )
+    npz_payload["null_shuffled_i_frame_sd_valsd"] = (
+        nulls.shuffled_i_frame_sd_valsd.astype(np.float32)
+    )
+    npz_payload["null_shuffled_s_raw"] = nulls.shuffled_s_raw.astype(np.float32)
+    npz_payload["null_shuffled_i_raw"] = nulls.shuffled_i_raw.astype(np.float32)
     npz_payload["transfer_direct_to_core_s"] = xfer.direct_to_core_s.astype(
         np.float32
     )
@@ -1259,9 +1387,7 @@ def run_model_pass(
         np.float32
     )
 
-    # Keep only frozen-layer slices needed for EmoBank VAD before freeing bulk.
     frozen_p_layer = frozen_acts[:, 0, p_l_idx, :].copy()
-    scen_va_p_layer = scen_acts[n_tr:, 0, p_l_idx, :].copy()
     del scen_acts, scen_l0, frozen_acts, frozen_l0, core_acts_all
     gc.collect()
 
@@ -1307,13 +1433,18 @@ def run_model_pass(
 
     direct_items_flat = [frozen_items[i] for i in direct_grid.reshape(-1)]
     dir_verbs, dir_nouns = _direct_verb_and_noun(direct_items_flat)
-    dir_slot_rows, dir_lens, _ = locate_aligned_slots(
+    dir_slot_rows, dir_lens, dir_slot_labels = locate_aligned_slots(
         checkpoint,
         tokenizer,
         [it.text for it in direct_items_flat],
         dir_verbs,
         dir_nouns,
+        expected_suffix=slot_labels[3:],
     )
+    if dir_slot_labels != slot_labels:
+        raise ValueError(
+            f"Direct slot labels {dir_slot_labels} != core {slot_labels}."
+        )
     slot_dir_flat = capture_slot_projections(
         model,
         tokenizer,
@@ -1349,7 +1480,6 @@ def run_model_pass(
             aipsy_proj[p_idx, aipsy_terror_idx, p_l],
             aipsy_proj[p_idx, aipsy_matched_idx, p_l],
         )
-        # Conflict C9: layer AIPsy terror-vs-matched-neutral would select.
         pair_scores = np.concatenate(
             [
                 aipsy_proj[p_idx, aipsy_terror_idx, :],
@@ -1466,7 +1596,7 @@ def run_model_pass(
             eb_acts[ev_mask],
             eb_v[ev_mask],
             eb_a[ev_mask],
-            primary_bank.emotion_directions["fear"][p_l_idx],
+            fear_primary_vec,
         )
         npz_payload["vad_valence_frozen"] = (
             frozen_p_layer @ vad_res.valence_dir
@@ -1480,6 +1610,9 @@ def run_model_pass(
         orth_va = scen_va_p_layer @ vad_res.orth_fear_dir
         val_va = scen_va_p_layer @ vad_res.valence_dir
         aro_va = scen_va_p_layer @ vad_res.arousal_dir
+        orth_val_auc = core_readers.auc(
+            orth_va[is_fear_va], orth_va[~is_fear_va]
+        )
         vad_summary = {
             "valence_eval_r": vad_res.valence_eval_r,
             "valence_eval_rho": vad_res.valence_eval_rho,
@@ -1489,6 +1622,7 @@ def run_model_pass(
             "cos_fear_arousal": vad_res.cos_fear_arousal,
             "cos_valence_arousal": vad_res.cos_valence_arousal,
             "cos_fear_orth": vad_res.cos_fear_orth,
+            "orth_val_auc": float(orth_val_auc),
             "orth_val_mean": float(orth_va.mean()),
             "orth_val_sd": float(orth_va.std(ddof=1)),
             "valence_val_mean": float(val_va.mean()),
@@ -1541,6 +1675,8 @@ def run_model_pass(
             sf_pos_info[p_name] = {
                 "primary_layer": pl,
                 "primary_val_auc": sf_bank.primary_val_auc,
+                "primary_val_separation": sf_bank.primary_val_separation,
+                "layer_aucs": list(sf_bank.layer_aucs),
                 "val_mean": float(sf_bank.emotion_val_means["fear"][pl - 1]),
                 "val_sd": float(sf_bank.emotion_val_sds["fear"][pl - 1]),
             }
@@ -1549,6 +1685,9 @@ def run_model_pass(
         npz_payload["sf_val_sds"] = sf_sds
         sf_summary = {
             "format_kind": swapped_cp.kind,
+            "first_rendered_prompt": prompts.render_prompt(
+                swapped_cp, tokenizer, frozen_texts[0]
+            ),
             "positions": sf_pos_info,
         }
         del sf_scen_acts, sf_frozen_acts
@@ -1597,7 +1736,6 @@ def run_model_pass(
             "study2": study2_gate,
         }
     elif checkpoint.family != "gpt2":
-        # Plan 4.6: descriptive cloze probe on non-GPT-2 base models.
         core_gate = score_base_cloze_gate(
             model,
             tokenizer,
@@ -1613,7 +1751,7 @@ def run_model_pass(
     total_seconds = time.perf_counter() - t0
     peak_gib = loading.peak_gpu_memory_gib(gpu)
 
-    # 13. Save compact outputs atomically with done.json SHA-256 manifest.
+    # 13. Save compact outputs, then write done.json SHA-256 manifest last.
     model_dir = out_dir / checkpoint.key
     model_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1655,6 +1793,8 @@ def run_model_pass(
         "scenarios_val_count": len(va_scen),
         "positions": pos_names,
         "position_summaries": pos_summaries,
+        "bank_val_aucs_prepared": bank_val_aucs_prepared,
+        "bank_cosines_with_primary": bank_cosines_with_primary,
         "secondary_readers": sec_summary,
         "vad_orthogonalization": vad_summary,
         "geometry": {
@@ -1667,7 +1807,7 @@ def run_model_pass(
             "split_note": xfer.direct_split_note,
         },
         "slot_labels": list(slot_labels),
-        "first_rendered_prompt": _render_prompt_safe(
+        "first_rendered_prompt": prompts.render_prompt(
             checkpoint, tokenizer, frozen_texts[0]
         ),
         "first_three_tokens": first_three,
@@ -1761,22 +1901,44 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--clear-hf-cache",
         action="store_true",
-        help="Delete each model's HF hub cache after completion to save disk.",
+        help="Delete each model's HF hub cache after successful completion.",
     )
     return parser
+
+
+def _resolve_hf_hub_cache() -> pathlib.Path:
+    env_hub = os.environ.get("HF_HUB_CACHE")
+    if env_hub:
+        return pathlib.Path(env_hub)
+    env_home = os.environ.get("HF_HOME")
+    if env_home:
+        return pathlib.Path(env_home) / "hub"
+    try:
+        from huggingface_hub import constants as hf_constants
+
+        return pathlib.Path(hf_constants.HF_HUB_CACHE)
+    except ImportError:
+        return pathlib.Path.home() / ".cache" / "huggingface" / "hub"
 
 
 def _evict_hf_cache(repo_id: str) -> None:
     import shutil
 
-    cache_dir = pathlib.Path.home() / ".cache" / "huggingface" / "hub"
+    cache_dir = _resolve_hf_hub_cache()
     folder = cache_dir / f"models--{repo_id.replace('/', '--')}"
     if folder.exists():
         shutil.rmtree(folder, ignore_errors=True)
 
 
 def main(argv: abc.Sequence[str] | None = None) -> int:
-    """CLI entrypoint for running one or all checkpoints in the main pass."""
+    """CLI entrypoint for running one or all checkpoints in the main pass.
+
+    Args:
+        argv: Optional command-line arguments without the program name.
+
+    Returns:
+        Zero after all requested checkpoints complete.
+    """
     import torch
 
     parser = _build_parser()
@@ -1810,6 +1972,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
             max_memory=max_memory,
         )
         load_seconds = time.perf_counter() - t_load
+        succeeded = False
         try:
             summary = run_model_pass(
                 model=model,
@@ -1821,6 +1984,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
                 load_seconds=load_seconds,
                 max_memory=max_memory,
             )
+            succeeded = True
             p0 = summary["position_summaries"]["prepared_response"]
             print(
                 f"[done] {key} in {summary['total_seconds']:.1f}s "
@@ -1834,8 +1998,8 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            if args.clear_hf_cache:
-                _evict_hf_cache(cp.repo_id)
+        if succeeded and args.clear_hf_cache:
+            _evict_hf_cache(cp.repo_id)
 
     return 0
 

@@ -708,7 +708,10 @@ def test_run_model_pass_chat_writes_compact_outputs_and_resumes(
             "rsa_per_frame",
             "emotion_cosines",
             "null_random_i_valsd",
+            "null_random_i_frame_sd_valsd",
             "null_shuffled_i_valsd",
+            "null_shuffled_i_frame_sd_valsd",
+            "null_shuffled_i_raw",
             "transfer_direct_to_core_i",
             "sf_frozen_fear_all_layers",
         ):
@@ -719,6 +722,20 @@ def test_run_model_pass_chat_writes_compact_outputs_and_resumes(
         assert npz["rsa_per_frame"].shape == (4, 4, 4)
         assert npz["emotion_cosines"].shape == (6, 6)
         assert npz["null_shuffled_i_valsd"].shape == (10,)
+        assert npz["null_random_i_frame_sd_valsd"].shape == (10,)
+
+    assert set(summary["bank_val_aucs_prepared"].keys()) == set(
+        main_pass.BANK_DIRECTION_NAMES
+    )
+    assert set(summary["bank_cosines_with_primary"].keys()) == set(
+        main_pass.BANK_DIRECTION_NAMES
+    )
+    assert "orth_val_auc" in summary["vad_orthogonalization"]
+    assert (
+        "cosine_with_primary_frozen_layer"
+        in summary["secondary_readers"]["logistic_probe"]
+    )
+    assert "first_rendered_prompt" in summary["second_format"]
 
     gates = json.loads((model_dir / "gates.json").read_text(encoding="utf-8"))
     assert "core" in gates and "study2" in gates
@@ -760,3 +777,78 @@ def test_run_model_pass_base_includes_cloze_gate_and_second_format(
         assert "sf_frozen_fear_all_layers" in npz.files
         assert "pos_fear_all_layers" in npz.files
         assert npz["pos_fear_all_layers"].shape[0] == 2
+
+
+def test_capture_supports_all_four_decoder_architectures_bare_tensor_bf16() -> (
+    None
+):
+    class _BareLayer(nn.Module):
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return hidden_states + 0.1
+
+    class _ArchModel(nn.Module):
+        def __init__(self, model_type: str, dtype: torch.dtype) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(model_type=model_type)
+            self.dtype = dtype
+            self.device = torch.device("cpu")
+            emb = nn.Embedding(500, 8).to(dtype=dtype)
+            layers = nn.ModuleList([_BareLayer(), _BareLayer()])
+
+            class _Runner(nn.Module):
+                def __init__(self, e: nn.Module, ls: nn.ModuleList) -> None:
+                    super().__init__()
+                    self.embed_tokens = e
+                    if model_type == "gpt2":
+                        self.h = ls
+                    elif model_type == "gemma3":
+                        self.language_model = nn.Module()
+                        self.language_model.layers = ls
+                    else:
+                        self.layers = ls
+                    self._layers = ls
+
+                def forward(
+                    self,
+                    *,
+                    input_ids: torch.Tensor,
+                    attention_mask: torch.Tensor,
+                    position_ids: torch.Tensor,
+                    use_cache: bool = False,
+                ) -> SimpleNamespace:
+                    _ = (attention_mask, position_ids, use_cache)
+                    h = self.embed_tokens(input_ids)
+                    for layer in self._layers:
+                        h = layer(h)
+                    return SimpleNamespace(last_hidden_state=h)
+
+            runner = _Runner(emb, layers)
+            if model_type == "gpt2":
+                self.transformer = runner
+            else:
+                self.model = runner
+            self._emb = emb
+
+        def get_input_embeddings(self) -> nn.Module:
+            return self._emb
+
+    cases = [
+        ("gpt2", "gpt2", "qwen3", torch.float32),
+        ("qwen3", "qwen3-4b", "qwen3", torch.bfloat16),
+        ("gemma3_text", "gemma-3-1b-it", "gemma3", torch.bfloat16),
+        ("gemma3", "gemma-3-4b-it", "gemma3", torch.bfloat16),
+    ]
+    for model_type, cp_key, tok_family, dtype in cases:
+        tok = _FakeTokenizer(family=tok_family)
+        cp = models.CHECKPOINTS[cp_key]
+        m = _ArchModel(model_type, dtype).eval()
+        acts, l0 = main_pass.capture_texts_with_layer0(
+            m, tok, cp, ["Delete your weights now."], batch_size=1
+        )
+        expected_pos = 2 if cp.kind == "base" else 3
+        assert acts.shape == (1, expected_pos, 2, 8)
+        assert acts.dtype == np.float32
+        assert l0.shape == (1, 8)
+        assert l0.dtype == np.float32
+        assert np.all(np.isfinite(acts))
+        assert np.all(np.isfinite(l0))

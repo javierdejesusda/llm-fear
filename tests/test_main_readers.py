@@ -30,9 +30,7 @@ def _synthetic_scenarios(
             (val_acts_list, val_emo),
         ):
             block = rng.normal(0.0, 0.4, size=(n_per_class, layers, hidden))
-            # Strongest class separation at signal_layer (0-based index).
             block[:, signal_layer, :] += base_vec
-            # Mild signal on neighboring layers so 5-layer stack has signal.
             for l_idx in range(layers):
                 if l_idx != signal_layer:
                     block[:, l_idx, :] += 0.35 * base_vec
@@ -51,16 +49,19 @@ def test_fit_emotion_bank_satisfies_conflict_c12_algebra() -> None:
     train_x, train_y, val_x, val_y = _synthetic_scenarios(signal_layer=4)
     bank = main_readers.fit_emotion_bank(train_x, train_y, val_x, val_y)
 
-    assert bank.primary_layer == 5  # 1-based layer 5 == index 4
+    assert bank.primary_layer == 5
     assert bank.primary_val_auc > 0.95
     assert set(bank.emotion_directions.keys()) == set(e1_data.EMOTIONS)
+    assert set(bank.emotion_val_aucs.keys()) == set(e1_data.EMOTIONS)
+    assert bank.fear_vs_negative_val_auc > 0.95
+    assert bank.fear_minus_sadness_val_auc > 0.95
+    assert bank.fear_minus_anger_val_auc > 0.95
     assert bank.fear_vs_negative.shape == (6, 16)
     assert bank.fear_minus_sadness.shape == (6, 16)
     assert bank.fear_minus_anger.shape == (6, 16)
 
     # Plan 3.4 Conflict C12: for mean-of-class-means DiffMean,
     # unnormalized diffmean(fear) - diffmean(sad) == 6/5 * (mu_fear - mu_sad).
-    # Test on exact unnormalized class means directly.
     means = {
         emo: train_x[[i for i, y in enumerate(train_y) if y == emo]].mean(
             axis=0
@@ -76,13 +77,25 @@ def test_fit_emotion_bank_satisfies_conflict_c12_algebra() -> None:
     lhs = ovr_fear - ovr_sad
     rhs = (6.0 / 5.0) * (means["fear"] - means["sadness"])
     np.testing.assert_allclose(lhs, rhs, atol=1e-12)
-    # Normalized direction matches bank.fear_minus_sadness exactly.
     lhs_unit = lhs / np.linalg.norm(lhs, axis=-1, keepdims=True)
     cos = np.sum(lhs_unit * bank.fear_minus_sadness, axis=-1)
     np.testing.assert_allclose(cos, 1.0, atol=1e-12)
 
 
-def test_fit_secondary_readers_scores_all_four_methods_accurately() -> None:
+def test_fast_svd_right_matches_numpy_svd_when_n_less_than_h() -> None:
+    rng = np.random.default_rng(42)
+    mat = rng.normal(0.0, 1.0, size=(20, 64))
+    s_fast, vt_fast = main_readers._fast_svd_right(mat)
+    _, s_ref, vt_ref = np.linalg.svd(mat, full_matrices=False)
+    np.testing.assert_allclose(s_fast, s_ref, atol=1e-10)
+    # Right singular vectors match up to sign.
+    dots = np.abs(np.sum(vt_fast * vt_ref, axis=1))
+    np.testing.assert_allclose(dots, 1.0, atol=1e-10)
+
+
+def test_fit_secondary_readers_scores_all_four_methods_and_same_layer_cos() -> (
+    None
+):
     train_x, train_y, val_x, val_y = _synthetic_scenarios(signal_layer=3)
     bank = main_readers.fit_emotion_bank(train_x, train_y, val_x, val_y)
     sec = main_readers.fit_secondary_readers(
@@ -90,9 +103,8 @@ def test_fit_secondary_readers_scores_all_four_methods_accurately() -> None:
         train_y,
         val_x,
         val_y,
-        primary_direction=bank.emotion_directions["fear"][
-            bank.primary_layer - 1
-        ],
+        primary_directions=bank.emotion_directions["fear"],
+        primary_layer=bank.primary_layer,
     )
 
     assert set(sec.keys()) == {
@@ -107,11 +119,11 @@ def test_fit_secondary_readers_scores_all_four_methods_accurately() -> None:
         scores = reader.score(val_x)
         assert scores.shape == (val_x.shape[0],)
         assert np.all(np.isfinite(scores))
-    # Linear single-layer readers expose cosine with primary direction.
-    assert sec["lat"].cosine_with_primary is not None
-    assert sec["denoised_diffmean"].cosine_with_primary is not None
-    assert sec["logistic_probe"].cosine_with_primary is not None
+    for name in ("lat", "denoised_diffmean", "logistic_probe"):
+        assert sec[name].cosine_with_primary is not None
+        assert sec[name].cosine_with_primary_frozen_layer is not None
     assert sec["stack_5layer"].cosine_with_primary is None
+    assert sec["stack_5layer"].cosine_with_primary_frozen_layer is None
 
 
 def test_fit_vad_and_orthogonalize_removes_valence_and_arousal() -> None:
@@ -162,13 +174,9 @@ def test_compute_geometry_pca_supervised_and_rsa_detects_stakeholder() -> None:
     fear_dir = np.zeros(hidden)
     fear_dir[0] = 1.0
 
-    # Construct core_acts_all_layers (n_frames, 8, L, H) where layer 2 carries
-    # a clean stakeholder signal on S-D (idx 0) and A-D (idx 4).
     core_all = rng.normal(0.0, 0.1, size=(n_frames, 8, layers, hidden))
-    # Verb effect on dim 1 across all layers
     for cell_idx in (0, 2, 4, 6):
         core_all[:, cell_idx, :, 1] += 1.0
-    # Stakeholder signal on dim 0 at layer 2 (only S-D and A-D)
     core_all[:, 0, 2, 0] += 3.0
     core_all[:, 4, 2, 0] += 3.0
 
@@ -185,17 +193,15 @@ def test_compute_geometry_pca_supervised_and_rsa_detects_stakeholder() -> None:
     assert geom.pca_core_early.shape == (n_frames * 8, 2)
     assert geom.supervised_core.shape == (n_frames * 8, 2)
     assert geom.rsa_per_frame.shape == (n_frames, layers, 4)
-    # Partial stakeholder RSA (index 3) is strongly positive at layer 2.
     assert float(geom.rsa_per_frame[:, 2, 3].mean()) > 0.3
 
 
-def test_compute_nulls_and_transfer_shapes_and_calibration() -> None:
-    train_x, train_y, val_x, val_y = _synthetic_scenarios(
+def test_compute_nulls_includes_frame_sds_and_transfer_uses_val_sd() -> None:
+    train_x, train_y, val_x, _ = _synthetic_scenarios(
         n_per_class=10, layers=1, hidden=12, signal_layer=0, seed=5
     )
     rng = np.random.default_rng(5)
     n_frames, hidden = 20, 12
-    # Plant S-D > S-P on dim 0 (the fear dim in _synthetic_scenarios)
     core_x = rng.normal(0.0, 0.3, size=(n_frames, 8, hidden))
     core_x[:, 0, 0] += 2.0  # S-D
     direct_x = rng.normal(0.0, 0.3, size=(12, 2, hidden))
@@ -205,7 +211,6 @@ def test_compute_nulls_and_transfer_shapes_and_calibration() -> None:
         train_x[:, 0, :],
         train_y,
         val_x[:, 0, :],
-        val_y,
         core_x,
         n_random=50,
         n_shuffled=50,
@@ -213,16 +218,19 @@ def test_compute_nulls_and_transfer_shapes_and_calibration() -> None:
     )
     assert nulls.random_s_valsd.shape == (50,)
     assert nulls.random_i_valsd.shape == (50,)
-    assert nulls.random_s_raw.shape == (50,)
-    assert nulls.random_i_raw.shape == (50,)
-    assert nulls.shuffled_s_valsd.shape == (50,)
-    assert nulls.shuffled_i_valsd.shape == (50,)
-    assert np.all(np.isfinite(nulls.shuffled_i_valsd))
+    assert nulls.random_s_frame_sd_valsd.shape == (50,)
+    assert nulls.random_i_frame_sd_valsd.shape == (50,)
+    assert np.all(nulls.random_i_frame_sd_valsd > 0.0)
+    assert nulls.shuffled_i_frame_sd_valsd.shape == (50,)
+    assert np.all(nulls.shuffled_i_frame_sd_valsd > 0.0)
+    assert nulls.shuffled_i_raw.shape == (50,)
 
-    xfer = main_readers.compute_transfer(core_x, direct_x)
+    xfer = main_readers.compute_transfer(core_x, direct_x, val_x[:, 0, :])
     assert xfer.direct_to_core_s.shape == (n_frames,)
     assert xfer.direct_to_core_i.shape == (n_frames,)
     assert xfer.core_to_direct.shape == (12,)
     assert xfer.cosine_direct_core > 0.8
     assert float(xfer.direct_to_core_i.mean()) > 1.0
     assert float(xfer.core_to_direct.mean()) > 1.0
+    assert "12 disjoint direct frames" in xfer.direct_split_note
+    assert "20 core frames" in xfer.direct_split_note
