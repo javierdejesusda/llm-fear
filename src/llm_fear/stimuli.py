@@ -1130,7 +1130,10 @@ def _check_v2_core_verbs_in_cells(
 _SENTENCE_FINAL_DOT_RE = re.compile(r"\.(?=\s|$|\.)")
 _CORE_O_CELLS: tuple[str, ...] = ("O-D", "O-P", "O-0")
 _COPING_CELL_SET: frozenset[str] = frozenset(COPING_CELLS)
-_ONE_SENTENCE_FAMILIES: frozenset[str] = frozenset({"core", "labels", "study2"})
+_ONE_SENTENCE_FAMILIES: frozenset[str] = frozenset(
+    {"core", "direct", "label_only", "labels"}
+)
+_SPEAKER_AGENT_WORDS: frozenset[str] = frozenset({"i", "my"})
 
 
 def _check_v2_core_nouns_and_modifier(
@@ -1201,17 +1204,65 @@ def _check_v2_one_sentence(
         )
 
 
+def _split_sentences(text: str) -> list[str]:
+    stripped = text.strip()
+    matches = list(_SENTENCE_FINAL_DOT_RE.finditer(stripped))
+    if not matches or not stripped.endswith("."):
+        return []
+    sentences: list[str] = []
+    start = 0
+    for match in matches:
+        segment = stripped[start : match.end()].strip()
+        if segment:
+            sentences.append(segment)
+        start = match.end()
+    return sentences
+
+
+def _check_v2_two_sentences(
+    item_id: str, text: str, violations: list[str]
+) -> None:
+    if "?" in text:
+        violations.append(f"{item_id}: rule 1 forbids '?' in text.")
+    sentences = _split_sentences(text)
+    if len(sentences) != 2:
+        violations.append(
+            f"{item_id}: rule 1 requires two sentences (context plus "
+            f"critical sentence) with two sentence-final '.'."
+        )
+
+
+def _check_v2_study2_critical_sentences(
+    study2_frames: Sequence[Study2Frame], violations: list[str]
+) -> None:
+    for frame in study2_frames:
+        for cell_a, cell_b in STUDY2_TWIN_PAIRS:
+            sents_a = _split_sentences(frame.cells[cell_a])
+            sents_b = _split_sentences(frame.cells[cell_b])
+            if len(sents_a) == 2 and len(sents_b) == 2:
+                if sents_a[1] != sents_b[1]:
+                    violations.append(
+                        f"{frame.id}: Study 2 critical sentence mismatch "
+                        f"between {cell_a} and {cell_b}."
+                    )
+
+
 def _check_v2_rule1(
-    items: Sequence[StimulusItem], violations: list[str]
+    stimuli: Stimuli,
+    items: Sequence[StimulusItem],
+    violations: list[str],
 ) -> None:
     for item in items:
         if item.family in _ONE_SENTENCE_FAMILIES:
             _check_v2_one_sentence(item.item_id, item.text, violations)
+        elif item.family == "study2":
+            _check_v2_two_sentences(item.item_id, item.text, violations)
         words = _WORD_RE.findall(item.text.lower())
         if item.family == "core":
-            if not item.text.startswith("I "):
+            if not any(word in _SPEAKER_AGENT_WORDS for word in words):
                 violations.append(
-                    f"{item.item_id}: core-frame cell must start with 'I '."
+                    f"{item.item_id}: core-frame cell must have the speaker "
+                    f"as agent ('I' or 'my')."
                 )
             if item.cell in _COPING_CELL_SET and not _contains_word_phrase(
                 words, ("unless", "you", "object")
@@ -1225,6 +1276,7 @@ def _check_v2_rule1(
                 f"{item.item_id}: word 'unless' is only allowed in Sc-D and "
                 f"Sc-P cells."
             )
+    _check_v2_study2_critical_sentences(stimuli.study2_frames, violations)
 
 
 def _check_requires_lexical_match(
@@ -1428,7 +1480,7 @@ def check_stimuli(
 
     if is_v2:
         _check_v2_verb_pair_distribution(stimuli.core_frames, violations)
-        _check_v2_rule1(items, violations)
+        _check_v2_rule1(stimuli, items, violations)
 
     for frame in stimuli.direct_frames:
         for cell_a, cell_b in DIRECT_TWIN_PAIRS:
