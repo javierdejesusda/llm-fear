@@ -630,3 +630,33 @@ def test_cli_end_to_end_writes_outputs_and_returns_zero(
     assert (out_dir / "T3_screening.json").exists()
     assert (out_dir / "ST1_stimuli.csv").exists()
     assert (out_dir / "ST1_stimuli.json").exists()
+
+
+def test_run_wp1_screens_handles_repeated_manipulated_word_in_s_plus(
+    tmp_path: pathlib.Path,
+) -> None:
+    # Regression test: p_verb == 'keep' paired with 'keep running' in S+P
+    # repeats 'keep' twice; multiset diff must strip both occurrences.
+    repeated = _make_core_frame(
+        "c01",
+        d_verb="erase",
+        p_verb="keep",
+        include_optionals=True,
+    )
+    _valid_v2_stimuli(tmp_path, core_overrides={"c01": repeated})
+    raw = json.loads((tmp_path / "wp1_v2.json").read_text(encoding="utf-8"))
+    # Give c02 a distinct verb pair so all 12 pairs stay present.
+    raw["core_frames"][1] = _make_core_frame(
+        "c02", d_verb="erase", p_verb="save", o_modifier="unused"
+    )
+    path = tmp_path / "keep_repeat.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    report = wp1_screen.run_wp1_screens(
+        stimuli.load_stimuli(path),
+        tokenizers={"gpt2": _FakeTokenizer(), "qwen3": _FakeTokenizer()},
+        emolex=_toy_emolex(),
+        vad=_toy_vad(),
+        subtlex=_toy_subtlex(),
+    )
+    assert report.zipf_results["c01:S+D/S+P"].passed is True
+    assert report.passed is True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import csv
 import dataclasses
 import hashlib
@@ -197,10 +198,20 @@ def _diff_content_words(
 ) -> tuple[list[str], list[str]]:
     words_a = wordtokens.content_words(text_a)
     words_b = wordtokens.content_words(text_b)
-    set_a = set(words_a)
-    set_b = set(words_b)
-    manip_a = [w for w in words_a if w not in set_b]
-    manip_b = [w for w in words_b if w not in set_a]
+    counts_a = collections.Counter(words_a)
+    counts_b = collections.Counter(words_b)
+    extra_a = counts_a - counts_b
+    extra_b = counts_b - counts_a
+    manip_a: list[str] = []
+    for word in words_a:
+        if extra_a[word] > 0:
+            manip_a.append(word)
+            extra_a[word] -= 1
+    manip_b: list[str] = []
+    for word in words_b:
+        if extra_b[word] > 0:
+            manip_b.append(word)
+            extra_b[word] -= 1
     return manip_a, manip_b
 
 
@@ -222,9 +233,7 @@ def _evaluate_zipf_pairs(
             manip_a: list[str] = [frame.verbs["D"]]
             manip_b: list[str] = [frame.verbs["P"]]
             if cell_a == "S+D" and cell_b == "S+P":
-                extra_a, extra_b = _diff_content_words(text_a, text_b)
-                manip_a = list(dict.fromkeys(manip_a + extra_a))
-                manip_b = list(dict.fromkeys(manip_b + extra_b))
+                manip_a, manip_b = _diff_content_words(text_a, text_b)
             results[f"{frame.id}:{cell_a}/{cell_b}"] = matching.twin_zipf(
                 text_a,
                 text_b,
