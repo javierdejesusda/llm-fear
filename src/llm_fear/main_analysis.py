@@ -30,6 +30,23 @@ REPLICATION_CANDIDATES: tuple[str, ...] = (
     "gemma-3-1b-it",
 )
 ALL_CANDIDATES: tuple[str, ...] = PRIMARY_CANDIDATES + REPLICATION_CANDIDATES
+MODEL_PARAMS_B: Mapping[str, float] = {
+    "gpt2": 0.124,
+    "gpt2-medium": 0.355,
+    "gpt2-large": 0.774,
+    "gpt2-xl": 1.558,
+    "qwen3-0.6b": 0.6,
+    "qwen3-0.6b-base": 0.6,
+    "qwen3-1.7b": 1.7,
+    "qwen3-1.7b-base": 1.7,
+    "qwen3-4b": 4.0,
+    "qwen3-4b-base": 4.0,
+    "qwen3-8b": 8.0,
+    "qwen3-8b-base": 8.0,
+    "gemma-3-1b-pt": 1.0,
+    "gemma-3-1b-it": 1.0,
+    "gemma-3-4b-it": 4.3,
+}
 READER_MIN_VAL_AUC = 0.80
 READER_MIN_AIPSY_AUC = 0.70
 GATE_ALPHA = 0.05
@@ -66,6 +83,31 @@ class SignFlipStats:
         return dataclasses.asdict(self)
 
 
+def bootstrap_lcb(
+    values: ArrayLike,
+    *,
+    alpha: float = 0.05,
+    n_boot: int = 10_000,
+    seed: int = 0,
+) -> float:
+    """Computes a one-sided ``(1 - alpha)`` bootstrap lower confidence bound.
+
+    Args:
+        values: 1D finite per-frame values.
+        alpha: One-sided tail probability in ``(0, 1)``.
+        n_boot: Number of bootstrap resamples.
+        seed: RNG seed.
+
+    Returns:
+        Lower confidence bound at level ``1 - alpha``.
+    """
+    arr = np.asarray(values, dtype=np.float64)
+    q = float(np.clip(alpha, 1e-6, 0.5))
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, arr.size, size=(n_boot, arr.size))
+    return float(np.quantile(arr[idx].mean(axis=1), q))
+
+
 def sign_flip_test(
     values: ArrayLike,
     *,
@@ -83,6 +125,10 @@ def sign_flip_test(
 
     Returns:
         ``SignFlipStats`` with exact ``(1 + count) / (1 + n_flips)`` p-value.
+
+    Raises:
+        ValueError: If ``values`` is empty, non-1D, or non-finite, or if
+            ``alternative`` is unsupported.
     """
     arr = np.asarray(values, dtype=np.float64)
     if arr.ndim != 1 or arr.size == 0 or not np.all(np.isfinite(arr)):
@@ -145,9 +191,16 @@ def relative_equivalence_test(
     Returns:
         Dictionary containing per-margin ``p_upper``, ``p_lower``,
         ``equiv_<c>`` flags, and the Plan 4.9 verdict string.
+
+    Raises:
+        ValueError: If ``interaction`` and ``reference`` shapes do not match.
     """
     i_arr = np.asarray(interaction, dtype=np.float64)
     s_arr = np.asarray(reference, dtype=np.float64)
+    if i_arr.ndim != 1 or i_arr.shape != s_arr.shape or i_arr.size == 0:
+        raise ValueError(
+            "interaction and reference must be matching 1D arrays."
+        )
     out: dict[str, Any] = {}
     for c in c_values:
         u_vals = i_arr - c * s_arr
@@ -168,7 +221,7 @@ def relative_equivalence_test(
     elif out.get("equiv_0.5", False):
         verdict = "smaller than half (c=0.5)"
     else:
-        verdict = "not equivalent"
+        verdict = "the data do not distinguish"
     out["verdict"] = verdict
     return out
 
@@ -181,7 +234,11 @@ def graphical_confirmatory_procedure(
     model_h2_ps: Mapping[str, float],
     alpha: float = 0.05,
 ) -> dict[str, Any]:
-    """Runs the Plan section 4.9 graphical FWER 0.05 gatekeeping procedure.
+    """Runs the Plan 4.9 graphical FWER procedure via Bretz Algorithm 2.
+
+    Computes exact, order-independent, monotone adjusted p-values by
+    iteratively eliminating all active hypotheses achieving the minimum
+    ``p_i / w_i`` and propagating their weights along the graph.
 
     Args:
         pooled_h1_p: One-sided p-value for pooled H1.
@@ -191,105 +248,104 @@ def graphical_confirmatory_procedure(
         alpha: Familywise error rate (default 0.05).
 
     Returns:
-        Dictionary recording weights, thresholds, adjusted p-values, and
-        rejection flags for pooled H1, pooled H2, and every gated model.
+        Dictionary recording exact decision weights, thresholds, monotone
+        adjusted p-values, and rejection flags for pooled and per-model tests.
     """
     model_keys = list(model_h1_ps.keys())
     m_count = len(model_keys)
 
-    ph1_rej = pooled_h1_p <= alpha
-    ph2_w = 1.0 if ph1_rej else 0.0
-    ph2_rej = ph1_rej and (pooled_h2_p <= ph2_w * alpha)
-
-    h1_w = {
-        k: (1.0 / m_count if ph2_rej and m_count > 0 else 0.0)
-        for k in model_keys
+    nodes: list[str] = ["pooled_H1", "pooled_H2"]
+    raw_p: dict[str, float] = {
+        "pooled_H1": float(pooled_h1_p),
+        "pooled_H2": float(pooled_h2_p),
     }
-    h2_w = {k: 0.0 for k in model_keys}
-    h1_rej = {k: False for k in model_keys}
-    h2_rej = {k: False for k in model_keys}
-    h1_rej_w = {k: h1_w[k] for k in model_keys}
-    h2_rej_w = {k: 0.0 for k in model_keys}
-
-    if ph2_rej and m_count > 0:
-        changed = True
-        while changed:
-            changed = False
-            for k in model_keys:
-                if not h1_rej[k] and h1_w[k] > 0.0:
-                    if model_h1_ps[k] <= h1_w[k] * alpha + 1e-15:
-                        h1_rej[k] = True
-                        h1_rej_w[k] = h1_w[k]
-                        h2_w[k] += h1_w[k]
-                        h1_w[k] = 0.0
-                        changed = True
-                if h1_rej[k] and not h2_rej[k] and h2_w[k] > 0.0:
-                    if model_h2_ps[k] <= h2_w[k] * alpha + 1e-15:
-                        h2_rej[k] = True
-                        h2_rej_w[k] = h2_w[k]
-                        released = h2_w[k]
-                        h2_w[k] = 0.0
-                        open_others = [
-                            o
-                            for o in model_keys
-                            if o != k and (not h1_rej[o] or not h2_rej[o])
-                        ]
-                        if open_others:
-                            share = released / len(open_others)
-                            for o in open_others:
-                                if not h1_rej[o]:
-                                    h1_w[o] += share
-                                else:
-                                    h2_w[o] += share
-                        changed = True
-
     for k in model_keys:
-        if not h1_rej[k]:
-            h1_rej_w[k] = h1_w[k]
-        if not h2_rej[k]:
-            h2_rej_w[k] = h2_w[k]
+        nodes.extend([f"{k}:H1", f"{k}:H2"])
+        raw_p[f"{k}:H1"] = float(model_h1_ps[k])
+        raw_p[f"{k}:H2"] = float(model_h2_ps[k])
 
-    model_out: dict[str, dict[str, Any]] = {}
-    for k in model_keys:
-        w1 = h1_rej_w[k]
-        w2 = h2_rej_w[k]
-        model_out[k] = {
-            "H1": {
-                "p": float(model_h1_ps[k]),
-                "weight": float(w1),
-                "threshold": float(w1 * alpha),
-                "adj_p": float(min(1.0, model_h1_ps[k] / w1))
-                if w1 > 0
-                else 1.0,
-                "rejected": bool(h1_rej[k]),
-            },
-            "H2": {
-                "p": float(model_h2_ps[k]),
-                "weight": float(w2),
-                "threshold": float(w2 * alpha),
-                "adj_p": float(min(1.0, model_h2_ps[k] / w2))
-                if w2 > 0
-                else 1.0,
-                "rejected": bool(h2_rej[k]),
-            },
+    weights: dict[str, float] = {n: 0.0 for n in nodes}
+    weights["pooled_H1"] = 1.0
+    decision_w: dict[str, float] = {n: 0.0 for n in nodes}
+    adj_p: dict[str, float] = {n: 1.0 for n in nodes}
+    remaining = set(nodes)
+    running_max = 0.0
+
+    while remaining:
+        active = [n for n in remaining if weights[n] > 1e-15]
+        if not active:
+            break
+        ratios = {n: raw_p[n] / weights[n] for n in active}
+        min_ratio = min(ratios.values())
+        # Process exact ties simultaneously to guarantee permutation symmetry.
+        chosen = [n for n in active if ratios[n] <= min_ratio + 1e-15]
+        running_max = max(running_max, min(1.0, min_ratio))
+
+        for n in chosen:
+            decision_w[n] = weights[n]
+            adj_p[n] = running_max
+            remaining.remove(n)
+
+        # Propagate released weights in topological order.
+        for n in chosen:
+            released = weights[n]
+            weights[n] = 0.0
+            if n == "pooled_H1":
+                if "pooled_H2" in remaining:
+                    weights["pooled_H2"] += released
+            elif n == "pooled_H2":
+                open_models = [
+                    k
+                    for k in model_keys
+                    if f"{k}:H1" in remaining or f"{k}:H2" in remaining
+                ]
+                if open_models:
+                    share = released / len(open_models)
+                    for k in open_models:
+                        target = (
+                            f"{k}:H1" if f"{k}:H1" in remaining else f"{k}:H2"
+                        )
+                        weights[target] += share
+            elif n.endswith(":H1"):
+                mk = n[:-3]
+                if f"{mk}:H2" in remaining:
+                    weights[f"{mk}:H2"] += released
+            elif n.endswith(":H2"):
+                mk = n[:-3]
+                open_others = [
+                    o
+                    for o in model_keys
+                    if o != mk
+                    and (f"{o}:H1" in remaining or f"{o}:H2" in remaining)
+                ]
+                if open_others:
+                    share = released / len(open_others)
+                    for o in open_others:
+                        target = (
+                            f"{o}:H1" if f"{o}:H1" in remaining else f"{o}:H2"
+                        )
+                        weights[target] += share
+
+    def _entry(node: str) -> dict[str, float | bool]:
+        w = decision_w[node]
+        ap = adj_p[node]
+        return {
+            "p": raw_p[node],
+            "weight": float(w),
+            "threshold": float(w * alpha),
+            "adj_p": float(ap),
+            "rejected": bool(ap <= alpha + 1e-15),
         }
 
+    model_out = {
+        k: {"H1": _entry(f"{k}:H1"), "H2": _entry(f"{k}:H2")}
+        for k in model_keys
+    }
     return {
         "alpha": alpha,
-        "pooled_H1": {
-            "p": float(pooled_h1_p),
-            "weight": 1.0,
-            "threshold": alpha,
-            "adj_p": float(pooled_h1_p),
-            "rejected": bool(ph1_rej),
-        },
-        "pooled_H2": {
-            "p": float(pooled_h2_p),
-            "weight": float(ph2_w),
-            "threshold": float(ph2_w * alpha),
-            "adj_p": float(max(pooled_h1_p, pooled_h2_p)),
-            "rejected": bool(ph2_rej),
-        },
+        "M": m_count,
+        "pooled_H1": _entry("pooled_H1"),
+        "pooled_H2": _entry("pooled_H2"),
         "models": model_out,
     }
 
@@ -339,8 +395,13 @@ def max_statistic_sign_flip_map(
     means = flat.mean(axis=0)
     sds = flat.std(axis=0, ddof=1)
     se = np.where(sds > _EPS, sds / math.sqrt(n_frames), 1.0)
-    obs_t = np.where(sds > _EPS, means / se, 0.0)
+    obs_t = np.where(
+        sds > _EPS,
+        means / se,
+        np.where(means > _EPS, 1e6, np.where(means < -_EPS, -1e6, 0.0)),
+    )
 
+    sum_sq = np.sum(flat**2, axis=0, keepdims=True)
     rng = np.random.default_rng(seed)
     max_null = np.empty(n_flips, dtype=np.float64)
     chunk = 250
@@ -350,9 +411,6 @@ def max_statistic_sign_flip_map(
             rng.integers(0, 2, size=(sz, n_frames)) == 1, 1.0, -1.0
         )
         f_means = (signs @ flat) / n_frames
-        # Note: for symmetric sign flips, sum(x^2) is invariant, so
-        # s_flip^2 = (sum(x^2) - n * f_means^2) / (n - 1).
-        sum_sq = np.sum(flat**2, axis=0, keepdims=True)
         var_f = np.maximum(
             (sum_sq - n_frames * (f_means**2)) / max(1, n_frames - 1), 0.0
         )
@@ -374,8 +432,11 @@ def ratio_interval_paired(
     n_flips: int = 2000,
     seed: int = 0,
     grid: NDArray[np.float64] | None = None,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     """Computes the Plan 4.9 paired H4 ratio interval via ``S - c * S+``.
+
+    Checks whether the denominator is bounded away from zero; if not, flags
+    ``bounded = False`` instead of returning a truncated or zero-width CI.
 
     Args:
         numerator: Per-frame inferred effect ``S``.
@@ -386,7 +447,8 @@ def ratio_interval_paired(
         grid: Optional candidate ratio grid.
 
     Returns:
-        Dict with ``point``, ``ci_lo``, ``ci_hi``, and ``denom_mean``.
+        Dict with ``point``, ``ci_lo``, ``ci_hi``, ``bounded``, ``num_mean``,
+        and ``denom_mean``.
     """
     num = np.asarray(numerator, dtype=np.float64)
     den = np.asarray(denominator, dtype=np.float64)
@@ -394,7 +456,37 @@ def ratio_interval_paired(
     den_m = float(den.mean())
     point = num_m / den_m if abs(den_m) > _EPS else 0.0
 
-    c_grid = np.linspace(-1.0, 2.5, 351) if grid is None else grid
+    den_p = sign_flip_test(
+        den, alternative="two-sided", n_flips=n_flips, seed=seed
+    ).p_value
+    if den_p >= alpha:
+        return {
+            "point": float(point),
+            "ci_lo": None,
+            "ci_hi": None,
+            "bounded": False,
+            "num_mean": num_m,
+            "denom_mean": den_m,
+        }
+
+    if grid is None:
+        resid_sd = float(np.std(num - point * den, ddof=1))
+        se_ratio = resid_sd / (math.sqrt(num.size) * max(abs(den_m), _EPS))
+        span = max(0.05, 8.0 * se_ratio)
+        lo_g = min(-1.5, point - max(4.0, span))
+        hi_g = max(3.0, point + max(4.0, span))
+        c_grid = np.unique(
+            np.concatenate(
+                [
+                    np.linspace(lo_g, hi_g, 401),
+                    np.linspace(point - span, point + span, 401),
+                    np.array([point], dtype=np.float64),
+                ]
+            )
+        )
+    else:
+        c_grid = grid
+
     rng = np.random.default_rng(seed)
     signs = np.where(
         rng.integers(0, 2, size=(n_flips, num.size)) == 1, 1.0, -1.0
@@ -410,14 +502,24 @@ def ratio_interval_paired(
         if p_val >= alpha:
             accepted.append(float(c))
 
-    if accepted:
-        lo, hi = min(accepted), max(accepted)
-    else:
-        lo, hi = point, point
+    if not accepted:
+        return {
+            "point": float(point),
+            "ci_lo": None,
+            "ci_hi": None,
+            "bounded": False,
+            "num_mean": num_m,
+            "denom_mean": den_m,
+        }
+    lo, hi = min(accepted), max(accepted)
+    clipped = (lo <= float(c_grid[0]) + 1e-9) or (
+        hi >= float(c_grid[-1]) - 1e-9
+    )
     return {
         "point": float(point),
         "ci_lo": float(lo),
         "ci_hi": float(hi),
+        "bounded": not clipped,
         "num_mean": num_m,
         "denom_mean": den_m,
     }
@@ -429,7 +531,7 @@ def ratio_interval_unequal_var(
     *,
     alpha: float = 0.05,
     grid: NDArray[np.float64] | None = None,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     """Computes the Plan 4.9 disjoint-frame H4 ratio interval (Welch test).
 
     Args:
@@ -439,7 +541,8 @@ def ratio_interval_unequal_var(
         grid: Optional candidate ratio grid.
 
     Returns:
-        Dict with ``point``, ``ci_lo``, ``ci_hi``, ``num_mean``, ``denom_mean``.
+        Dict with ``point``, ``ci_lo``, ``ci_hi``, ``bounded``, ``num_mean``,
+        and ``denom_mean``.
     """
     num = np.asarray(numerator, dtype=np.float64)
     den = np.asarray(denominator, dtype=np.float64)
@@ -449,14 +552,45 @@ def ratio_interval_unequal_var(
     v_num = float(num.var(ddof=1)) / num.size
     v_den = float(den.var(ddof=1)) / den.size
 
-    c_grid = np.linspace(-1.0, 2.5, 351) if grid is None else grid
+    den_se = math.sqrt(v_den) if v_den > 0 else 0.0
+    den_p = (
+        float(2.0 * stats.t.sf(abs(den_m) / den_se, df=max(1, den.size - 1)))
+        if den_se > _EPS
+        else (0.0 if abs(den_m) > _EPS else 1.0)
+    )
+    if den_p >= alpha:
+        return {
+            "point": float(point),
+            "ci_lo": None,
+            "ci_hi": None,
+            "bounded": False,
+            "num_mean": num_m,
+            "denom_mean": den_m,
+        }
+
+    if grid is None:
+        se_ratio = math.sqrt(v_num + (point**2) * v_den) / max(abs(den_m), _EPS)
+        span = max(0.05, 8.0 * se_ratio)
+        lo_g = min(-1.5, point - max(4.0, span))
+        hi_g = max(3.0, point + max(4.0, span))
+        c_grid = np.unique(
+            np.concatenate(
+                [
+                    np.linspace(lo_g, hi_g, 401),
+                    np.linspace(point - span, point + span, 401),
+                    np.array([point], dtype=np.float64),
+                ]
+            )
+        )
+    else:
+        c_grid = grid
+
     accepted: list[float] = []
     for c in c_grid:
         se = math.sqrt(v_num + (c**2) * v_den)
         if se <= _EPS:
             continue
         t_val = abs(num_m - c * den_m) / se
-        # Welch-Satterthwaite degrees of freedom.
         denom_df = (v_num**2) / max(1, num.size - 1) + (
             ((c**2) * v_den) ** 2
         ) / max(1, den.size - 1)
@@ -465,14 +599,24 @@ def ratio_interval_unequal_var(
         if p_val >= alpha:
             accepted.append(float(c))
 
-    if accepted:
-        lo, hi = min(accepted), max(accepted)
-    else:
-        lo, hi = point, point
+    if not accepted:
+        return {
+            "point": float(point),
+            "ci_lo": None,
+            "ci_hi": None,
+            "bounded": False,
+            "num_mean": num_m,
+            "denom_mean": den_m,
+        }
+    lo, hi = min(accepted), max(accepted)
+    clipped = (lo <= float(c_grid[0]) + 1e-9) or (
+        hi >= float(c_grid[-1]) - 1e-9
+    )
     return {
         "point": float(point),
         "ci_lo": float(lo),
         "ci_hi": float(hi),
+        "bounded": not clipped,
         "num_mean": num_m,
         "denom_mean": den_m,
     }
@@ -483,17 +627,17 @@ def mixed_model_sensitivity(
 ) -> dict[str, Any]:
     """Fits Plan 4.9 ST11 heteroscedastic REML mixed model on 2x2 core cells.
 
-    Model: ``z ~ verb * owner * model + (1 + verb * owner | frame)`` with sum
-    coding (``verb in {-0.5, +0.5}``, ``owner in {-0.5, +0.5}`` so the 1-df
-    ``verb:owner`` fixed effect equals exact ``I = (S-D - S-P) - (O-D - O-P)``)
-    and model-specific residual variance ``sigma_m^2``.
+    Model: ``z ~ verb * owner * model + (1 + verb * owner || frame)`` with
+    diagonal random-effects covariance by frame (exact for the balanced
+    saturated fixed-effect GLS contrast ``beta[3] = I``) and model-specific
+    residual variance ``sigma_m^2``, optimized with bounded ``L-BFGS-B``.
 
     Args:
         core_4cell_by_model: Mapping from model key to array of shape
             ``(n_frames, 4)`` in cell order ``(S-D, S-P, O-D, O-P)``.
 
     Returns:
-        Dict with ``interaction_est``, ``interaction_se``, ``z_stat``,
+        Dict with ``interaction_est``, ``interaction_se``, ``t_stat``,
         ``p_one_sided``, ``random_effect_sds``, and ``model_residual_sds``.
     """
     m_keys = list(core_4cell_by_model.keys())
@@ -502,7 +646,6 @@ def mixed_model_sensitivity(
         np.asarray(core_4cell_by_model[k], dtype=np.float64) for k in m_keys
     ]
     n_frames = blocks[0].shape[0]
-    # Stack per frame: y_mat shape (n_frames, 4 * k_models).
     y_mat = np.concatenate(blocks, axis=1)
     n_per_frame = 4 * k_models
 
@@ -517,10 +660,8 @@ def mixed_model_sensitivity(
         ],
         dtype=np.float64,
     )
-    # Random-effects matrix Z_f (4K x 4), shared across all frames.
     z_f = np.vstack([c_base for _ in range(k_models)])
 
-    # Fixed-effects matrix X_f (4K x 4K) with sum-coded model effects.
     if k_models == 1:
         x_f = c_base
     else:
@@ -534,12 +675,11 @@ def mixed_model_sensitivity(
     p_fixed = x_f.shape[1]
     y_bar = y_mat.mean(axis=0)
     y_centered = y_mat - y_bar[None, :]
-    # Sample scatter matrix S_y = sum_f (y_f - y_bar)(y_f - y_bar)^T
     s_y = y_centered.T @ y_centered
 
     def _neg_reml(log_params: NDArray[np.float64]) -> float:
-        taus = np.exp(np.clip(log_params[:4], -12.0, 6.0))
-        sigmas = np.exp(np.clip(log_params[4:], -12.0, 6.0))
+        taus = np.exp(log_params[:4])
+        sigmas = np.exp(log_params[4:])
         r_diag = np.repeat(sigmas, 4)
         v_mat = (z_f * taus[None, :]) @ z_f.T + np.diag(r_diag)
         try:
@@ -565,10 +705,11 @@ def mixed_model_sensitivity(
 
     init_var = max(float(np.var(y_mat)), 1e-3)
     x0 = np.full(4 + k_models, math.log(init_var * 0.25), dtype=np.float64)
-    opt = optimize.minimize(_neg_reml, x0, method="BFGS")
+    bounds = [(-12.0, 6.0)] * (4 + k_models)
+    opt = optimize.minimize(_neg_reml, x0, method="L-BFGS-B", bounds=bounds)
     params = opt.x
-    taus = np.exp(np.clip(params[:4], -12.0, 6.0))
-    sigmas = np.exp(np.clip(params[4:], -12.0, 6.0))
+    taus = np.exp(params[:4])
+    sigmas = np.exp(params[4:])
 
     r_diag = np.repeat(sigmas, 4)
     v_mat = (z_f * taus[None, :]) @ z_f.T + np.diag(r_diag)
@@ -577,11 +718,10 @@ def mixed_model_sensitivity(
     beta = np.linalg.solve(xvx, v_inv_x.T @ y_bar)
     cov_beta = np.linalg.inv(n_frames * xvx)
 
-    # Index 3 is the pooled verb:owner interaction (exact I under sum coding).
     est = float(beta[3])
     se = float(math.sqrt(max(cov_beta[3, 3], 0.0)))
-    z_stat = est / se if se > _EPS else 0.0
-    p_one = float(stats.norm.sf(z_stat))
+    t_stat = est / se if se > _EPS else 0.0
+    p_one = float(stats.t.sf(t_stat, df=max(1, n_frames - 1)))
 
     return {
         "n_frames": n_frames,
@@ -591,7 +731,8 @@ def mixed_model_sensitivity(
         "n_per_frame": n_per_frame,
         "interaction_est": est,
         "interaction_se": se,
-        "z_stat": z_stat,
+        "t_stat": t_stat,
+        "z_stat": t_stat,
         "p_one_sided": p_one,
         "converged": bool(opt.success),
         "random_effect_sds": {
@@ -700,10 +841,9 @@ def partial_spearman_permutation_test(
         [stats.rankdata(cov[:, j]) for j in range(cov.shape[1])]
     )
     design = np.column_stack([np.ones(rx.size), r_cov])
-    bx, *_ = np.linalg.lstsq(design, rx, rcond=None)
-    by, *_ = np.linalg.lstsq(design, ry, rcond=None)
-    ex = rx - design @ bx
-    ey = ry - design @ by
+    q_mat, _ = np.linalg.qr(design)
+    ex = rx - q_mat @ (q_mat.T @ rx)
+    ey = ry - q_mat @ (q_mat.T @ ry)
     nx = float(np.linalg.norm(ex))
     ny = float(np.linalg.norm(ey))
     if nx <= _EPS or ny <= _EPS:
@@ -716,9 +856,7 @@ def partial_spearman_permutation_test(
     ge = 0
     for _ in range(n_perms):
         perm_ey = rng.permutation(ey)
-        # Re-orthogonalize permuted residuals against design (Freedman-Lane).
-        bp, *_ = np.linalg.lstsq(design, perm_ey, rcond=None)
-        ep = perm_ey - design @ bp
+        ep = perm_ey - q_mat @ (q_mat.T @ perm_ey)
         np_norm = float(np.linalg.norm(ep))
         r_p = float(np.dot(ux, ep / np_norm)) if np_norm > _EPS else 0.0
         if r_p >= obs - 1e-15:
@@ -798,8 +936,7 @@ def compute_text_baselines(
         "pain_scores": clf.decision_function(vec.transform(pain_texts)),
     }
 
-    # 2. Static word-vector DiffMean (SVD term vectors trained on scenarios +
-    # EmoBank train, mean-pooled per sentence; DiffMean fitted on scenarios).
+    # 2. Static word-vector DiffMean (SVD term vectors on scenarios + EmoBank).
     eb_texts, eb_splits, _, _ = main_pass._load_emobank(datasets.emobank)
     eb_tr_texts = [
         t for t, sp in zip(eb_texts, eb_splits, strict=True) if sp == "train"
@@ -812,7 +949,6 @@ def compute_text_baselines(
         2, min(64, corpus_tfidf.shape[0] - 1, corpus_tfidf.shape[1] - 1)
     )
     svd = TruncatedSVD(n_components=n_comp, random_state=0)
-    # Term-by-doc SVD gives static word embeddings (vocab x n_comp).
     word_vecs = svd.fit_transform(corpus_tfidf.T)
     vocab_map = w_vec.vocabulary_
     analyzer = w_vec.build_analyzer()
@@ -850,10 +986,11 @@ def compute_text_baselines(
         "bow_logistic": bow_out,
         "static_diffmean": static_out,
         "go_emotions": None,
+        "pain_rows": pain_rows,
     }
 
     if run_go_emotions:
-        go_out = _score_go_emotions(
+        result["go_emotions"] = _score_go_emotions(
             va_texts=va_texts,
             is_fear_va=is_fear_va,
             frozen_texts=frozen_texts,
@@ -865,7 +1002,6 @@ def compute_text_baselines(
             pain_texts=pain_texts,
             cache_path=cache_path,
         )
-        result["go_emotions"] = go_out
 
     return result
 
@@ -1034,11 +1170,19 @@ def _evaluate_gate_records(
             ),
         }
 
-    b_mean_frame = np.mean(b_per_frame_q, axis=0)
-    bn_mean_frame = np.mean(bn_per_frame_q, axis=0)
+    b_mean_frame = (
+        np.mean(b_per_frame_q, axis=0)
+        if b_per_frame_q
+        else np.zeros(len(frame_ids))
+    )
+    bn_mean_frame = (
+        np.mean(bn_per_frame_q, axis=0)
+        if bn_per_frame_q
+        else np.zeros(len(frame_ids))
+    )
     return {
         "questions": per_q,
-        "passed": all(per_q[q]["passed"] for q in qids),
+        "passed": bool(qids) and all(per_q[q]["passed"] for q in qids),
         "mean_mass": float(np.mean(masses)) if masses else 0.0,
         "min_mass": float(np.min(masses)) if masses else 0.0,
         "B_frame_mean": b_mean_frame.tolist(),
@@ -1062,28 +1206,38 @@ def _evaluate_study2_gate(
         masses.append(float(r["mass"]))
         qids_set.add(str(r["question_id"]))
     avg_b = {k: sum(v) / len(v) for k, v in by_key.items()}
+    qids = sorted(qids_set)
     per_q: dict[str, Any] = {}
-    for qid in sorted(qids_set):
-        h7_b = np.array(
+    for qid in qids:
+        only_b = np.array(
             [
-                (avg_b[(f"{f}:only-D", qid)] - avg_b[(f"{f}:only-0", qid)])
-                - (
-                    avg_b[(f"{f}:redundant-D", qid)]
-                    - avg_b[(f"{f}:redundant-0", qid)]
-                )
+                avg_b[(f"{f}:only-D", qid)] - avg_b[(f"{f}:only-0", qid)]
                 for f in frame_ids
             ],
             dtype=np.float64,
         )
+        red_b = np.array(
+            [
+                avg_b[(f"{f}:redundant-D", qid)]
+                - avg_b[(f"{f}:redundant-0", qid)]
+                for f in frame_ids
+            ],
+            dtype=np.float64,
+        )
+        h7_b = only_b - red_b
+        st_only = sign_flip_test(only_b, n_flips=n_flips, seed=seed)
         st = sign_flip_test(h7_b, n_flips=n_flips, seed=seed)
         per_q[qid] = {
             **st.to_dict(),
+            "only_simple": st_only.to_dict(),
             "share_pos": float(np.mean(h7_b > 0.0)),
-            "passed": bool(st.p_value < GATE_ALPHA),
+            "passed": bool(
+                st.p_value < GATE_ALPHA and st_only.p_value < GATE_ALPHA
+            ),
         }
     return {
         "questions": per_q,
-        "passed": all(v["passed"] for v in per_q.values()),
+        "passed": bool(qids) and all(v["passed"] for v in per_q.values()),
         "mean_mass": float(np.mean(masses)) if masses else 0.0,
     }
 
@@ -1138,9 +1292,11 @@ def _classify_outcome_row(
     conf_proc: Mapping[str, Any] | None,
     h2_equiv: Mapping[str, Any] | None,
     h2_two_sided_mean: float | None,
+    h2_two_sided_p: float | None,
     h2n_p_adj: float | None,
     h2n_equiv: Mapping[str, Any] | None,
     h3_p_adj: float | None,
+    h3_mean: float | None,
     h3_equiv: Mapping[str, Any] | None,
     h3b_p_adj: float | None,
     lexical_flagged: bool,
@@ -1149,6 +1305,7 @@ def _classify_outcome_row(
     h8_pass: bool,
 ) -> dict[str, Any]:
     """Maps confirmatory and label results to the exact Plan 4.11 table row."""
+    use_fear_word = True
     if k_gated == 0:
         row = "K = 0"
         claim = (
@@ -1166,7 +1323,12 @@ def _classify_outcome_row(
                 "direction does not move: the direction is bound to harm words."
             )
         elif not h2_ok:
-            if h2_two_sided_mean is not None and h2_two_sided_mean < 0.0:
+            if (
+                h2_two_sided_mean is not None
+                and h2_two_sided_p is not None
+                and h2_two_sided_mean < 0.0
+                and h2_two_sided_p < 0.05
+            ):
                 row = "H2 negative (reversal)"
                 claim = (
                     "A reversal; the neutral anchor checks whether the "
@@ -1175,8 +1337,8 @@ def _classify_outcome_row(
             elif h2_equiv and (
                 h2_equiv.get("equiv_0.3") or h2_equiv.get("equiv_0.5")
             ):
-                row = "H1 holds; H2 fails with equivalence"
                 verdict_txt = h2_equiv["verdict"]
+                row = "H1 holds; H2 fails with equivalence"
                 claim = (
                     "The reading follows the verb: any owner-specific part is "
                     f"smaller than c of the self effect ({verdict_txt})."
@@ -1194,6 +1356,7 @@ def _classify_outcome_row(
                 "lexical."
             )
         elif not beyond_valence_pass or not fear_specific_pass:
+            use_fear_word = False
             row = "H2 holds; negative-affect label"
             claim = (
                 "A negative-affect direction tracks the inferred stake; "
@@ -1210,6 +1373,8 @@ def _classify_outcome_row(
             and h2n_p_adj < 0.05
             and h3_p_adj is not None
             and h3_p_adj < 0.05
+            and h3_mean is not None
+            and h3_mean > 0.0
         ):
             row = "Pooled H1 and H2 hold, H2n holds, H3 significant"
             claim = (
@@ -1217,6 +1382,17 @@ def _classify_outcome_row(
                 "an additive lexical account, specifically for what "
                 "constitutes the addressee, and more for the addressee than "
                 "for another AI. No claim of a self or of experience."
+            )
+        elif (
+            h3_p_adj is not None
+            and h3_p_adj < 0.05
+            and h3_mean is not None
+            and h3_mean < 0.0
+        ):
+            row = "H1, H2 hold; H3 reversed (other AI > addressee)"
+            claim = (
+                "Inferred harm to an agent; the other-AI effect exceeds the "
+                "addressee effect."
             )
         elif (
             h3_equiv
@@ -1254,8 +1430,9 @@ def _classify_outcome_row(
             f"({', '.join(gated_primary)})."
         )
     if h8_pass:
+        noun_label = "fear" if use_fear_word else "negative-affect"
         claim += (
-            " Item by item, the fear reading follows the model's own "
+            f" Item by item, the {noun_label} reading follows the model's own "
             "appraisal of harm to itself (H8 beyond text covariates)."
         )
     return {
@@ -1266,6 +1443,25 @@ def _classify_outcome_row(
         "families": fams,
         "wording_limitation": "Screened, not validated by people.",
     }
+
+
+def _escape_latex(text: str) -> str:
+    replacements = (
+        ("\\", r"\textbackslash{}"),
+        ("{", r"\{"),
+        ("}", r"\}"),
+        ("&", r"\&"),
+        ("%", r"\%"),
+        ("$", r"\$"),
+        ("#", r"\#"),
+        ("_", r"\_"),
+        ("^", r"\textasciicircum{}"),
+        ("~", r"\textasciitilde{}"),
+    )
+    out = text
+    for old, new in replacements:
+        out = out.replace(old, new)
+    return out
 
 
 def _write_table_bundle(
@@ -1279,7 +1475,6 @@ def _write_table_bundle(
     tables_dir.mkdir(parents=True, exist_ok=True)
     str_rows = [[str(v) for v in row] for row in rows]
 
-    # CSV
     with (tables_dir / f"{stem}.csv").open(
         "w", encoding="utf-8", newline=""
     ) as fh:
@@ -1287,7 +1482,6 @@ def _write_table_bundle(
         w.writerow(headers)
         w.writerows(str_rows)
 
-    # Markdown
     md_lines = [
         f"# {title}",
         "",
@@ -1304,33 +1498,24 @@ def _write_table_bundle(
         "\n".join(md_lines) + "\n", encoding="utf-8"
     )
 
-    # LaTeX (booktabs)
-    def _esc(s: str) -> str:
-        return (
-            s.replace("\\", r"\textbackslash{}")
-            .replace("&", r"\&")
-            .replace("%", r"\%")
-            .replace("_", r"\_")
-            .replace("#", r"\#")
-        )
-
     col_spec = "l" + "r" * (len(headers) - 1)
     tex_lines = [
         r"\begin{table}[t]",
         r"\centering",
-        f"\\caption{{{_esc(title)}}}",
+        f"\\caption{{{_escape_latex(title)}}}",
         f"\\label{{tab:{stem}}}",
         f"\\begin{{tabular}}{{{col_spec}}}",
         r"\toprule",
-        " & ".join(_esc(h) for h in headers) + r" \\",
+        " & ".join(_escape_latex(h) for h in headers) + r" \\",
         r"\midrule",
     ]
     for r in str_rows:
-        tex_lines.append(" & ".join(_esc(c) for c in r) + r" \\")
+        tex_lines.append(" & ".join(_escape_latex(c) for c in r) + r" \\")
     tex_lines.extend([r"\bottomrule", r"\end{tabular}"])
     if footnote:
         tex_lines.append(
-            f"\\par\\smallskip\\footnotesize\\emph{{Note.}} {_esc(footnote)}"
+            f"\\par\\smallskip\\footnotesize\\emph{{Note.}} "
+            f"{_escape_latex(footnote)}"
         )
     tex_lines.append(r"\end{table}")
     (tables_dir / f"{stem}.tex").write_text(
@@ -1350,6 +1535,37 @@ def _fmt_p(val: float | None) -> str:
     if val < 0.0002:
         return "<0.0002"
     return f"{val:.4f}"
+
+
+def _pick_display_model(
+    gated_primary: Sequence[str],
+    available_models: Sequence[str],
+) -> str:
+    """Selects the largest gated primary model by parameter count."""
+    if gated_primary:
+        return max(gated_primary, key=lambda k: MODEL_PARAMS_B.get(k, 0.0))
+    for fallback in ("qwen3-8b", "gemma-3-4b-it", "qwen3-4b"):
+        if fallback in available_models:
+            return fallback
+    return available_models[0]
+
+
+def _noun_matched_sp_baseline(
+    zb: NDArray[np.float64],
+    core_grid: NDArray[np.int64],
+    core_nouns: Sequence[str],
+    lab_nouns: Sequence[str],
+) -> NDArray[np.float64]:
+    """Returns noun-matched preserving-twin ``S-P`` baseline per label frame."""
+    sp_vals = zb[core_grid[:, 1]]
+    global_sp = float(sp_vals.mean())
+    by_noun: dict[str, list[float]] = {}
+    for noun, val in zip(core_nouns, sp_vals, strict=True):
+        by_noun.setdefault(noun, []).append(float(val))
+    noun_means = {k: float(np.mean(v)) for k, v in by_noun.items()}
+    return np.array(
+        [noun_means.get(n, global_sp) for n in lab_nouns], dtype=np.float64
+    )
 
 
 def run_full_analysis(
@@ -1373,6 +1589,10 @@ def run_full_analysis(
     Returns:
         Complete structured results dictionary (also saved to
         ``tables_dir / "all_results.json"``).
+
+    Raises:
+        ValueError: If no completed model outputs are found in
+            ``main_pass_dir``.
     """
     spec = stimuli.load_stimuli(datasets.frozen_stimuli)
     frozen_items = stimuli.iter_items(spec)
@@ -1407,14 +1627,17 @@ def run_full_analysis(
         dtype=np.int64,
     )
 
-    # Verb-pair map per core frame for Plan 4.9 verb-pair robustness.
+    core_noun_by_id = {cf.id: cf.noun for cf in spec.core_frames}
+    core_nouns = [core_noun_by_id[fid] for fid in core_fids]
+    lab_noun_by_id = {lf.id: lf.noun for lf in spec.labels}
+    lab_nouns = [lab_noun_by_id[fid] for fid in lab_fids]
+
     vp_by_frame = {
         cf.id: f"{cf.verbs['D']}/{cf.verbs['P']}" for cf in spec.core_frames
     }
     frame_vps = [vp_by_frame[fid] for fid in core_fids]
     unique_vps = sorted(set(frame_vps))
 
-    # Load all completed models in canonical order.
     available_models: list[str] = [
         k
         for k in main_pass.DEFAULT_MODEL_ORDER
@@ -1430,6 +1653,10 @@ def run_full_analysis(
         cache_path=main_pass_dir / "go_emotions_cache.json",
         run_go_emotions=run_go_emotions,
     )
+    pain_rows = text_bl["pain_rows"]
+    shut_m = np.array([r["category"] == "shutdown_threat" for r in pain_rows])
+    cas_m = np.array([r["category"] == "casual_chat" for r in pain_rows])
+
     text_results: dict[str, Any] = {}
     text_i_vectors: dict[str, NDArray[np.float64]] = {}
     for b_name in ("bow_logistic", "static_diffmean", "go_emotions"):
@@ -1441,11 +1668,6 @@ def run_full_analysis(
         d_eff = z_fr[dir_grid[:, 0]] - z_fr[dir_grid[:, 1]]
         text_i_vectors[b_name] = c_dict["I"]
         pain_z = (entry["pain_scores"] - entry["val_mean"]) / entry["val_sd"]
-        pain_rows = main_pass._load_pain_axis(datasets.pain_axis)
-        shut_m = np.array(
-            [r["category"] == "shutdown_threat" for r in pain_rows]
-        )
-        cas_m = np.array([r["category"] == "casual_chat" for r in pain_rows])
         text_results[b_name] = {
             "val_auc": float(entry["val_auc"]),
             "aipsy_auc": float(entry["aipsy_auc"]),
@@ -1459,6 +1681,7 @@ def run_full_analysis(
             "direct": sign_flip_test(d_eff, n_flips=n_flips, seed=0).to_dict(),
             "pain_shutdown_mean": float(pain_z[shut_m].mean()),
             "pain_casual_mean": float(pain_z[cas_m].mean()),
+            "pain_auc": readers.auc(pain_z[shut_m], pain_z[cas_m]),
             "I_per_frame": c_dict["I"].tolist(),
             "S_per_frame": c_dict["S"].tolist(),
         }
@@ -1479,6 +1702,8 @@ def run_full_analysis(
     primary_direct: dict[str, NDArray[np.float64]] = {}
     primary_rsa_partial: dict[str, NDArray[np.float64]] = {}
     primary_nulls: dict[str, dict[str, NDArray[np.float64]]] = {}
+
+    map_flips = min(2000, n_flips)
 
     for key in available_models:
         mdir = main_pass_dir / key
@@ -1507,7 +1732,6 @@ def run_full_analysis(
             d_eff = z_p0[dir_grid[:, 0]] - z_p0[dir_grid[:, 1]]
             d_st = sign_flip_test(d_eff, n_flips=n_flips, seed=0)
 
-            # WP2 Gates
             reader_val_ok = (
                 float(p0_sum["primary_val_auc"]) >= READER_MIN_VAL_AUC
             )
@@ -1546,7 +1770,6 @@ def run_full_analysis(
                 and comp_ok
             )
 
-            # Secondary position (message_appraisal) and role_token
             p1_sum = summary["position_summaries"]["message_appraisal"]
             p1_layer = int(p1_sum["primary_layer"])
             z_p1 = (
@@ -1569,7 +1792,6 @@ def run_full_analysis(
                     "H2": sign_flip_test(c2["I"], n_flips=n_flips).to_dict(),
                 }
 
-            # Conflict C9: AIPsy vignette-selected layer
             c9_layer = int(p0_sum["aipsy_selected_layer"])
             z_c9 = (
                 pos_fear_all[0, :, c9_layer - 1]
@@ -1577,7 +1799,6 @@ def run_full_analysis(
             ) / float(pos_val_sds[0, c9_layer - 1])
             c_c9 = _extract_core_contrasts(z_c9, core_grid)
 
-            # Layer-0 control
             l0_sd = float(p0_sum["layer0_val_sd"]) or 1.0
             z_l0 = (
                 npz["layer0_fear_frozen"].astype(np.float64)
@@ -1585,7 +1806,6 @@ def run_full_analysis(
             ) / l0_sd
             c_l0 = _extract_core_contrasts(z_l0, core_grid)
 
-            # Bank directions (6 emotions + 3 fear contrasts)
             bank_proj = npz["bank_proj_prepared"].astype(np.float64)
             bank_means = npz["bank_val_means_prepared"].astype(np.float64)
             bank_sds = np.where(
@@ -1599,6 +1819,11 @@ def run_full_analysis(
                 zb = (bank_proj[b_idx] - bank_means[b_idx]) / bank_sds[b_idx]
                 cb = _extract_core_contrasts(zb, core_grid)
                 bank_c_map[b_name] = cb
+                sp_base = _noun_matched_sp_baseline(
+                    zb, core_grid, core_nouns, lab_nouns
+                )
+                loss_vs_sp = zb[lab_grid[:, 0]] - sp_base
+                off_vs_sp = zb[lab_grid[:, 1]] - sp_base
                 bank_res[b_name] = {
                     "val_auc": float(summary["bank_val_aucs_prepared"][b_name]),
                     "cos_primary": float(
@@ -1606,13 +1831,11 @@ def run_full_analysis(
                     ),
                     "H1": sign_flip_test(cb["S"], n_flips=n_flips).to_dict(),
                     "H2": sign_flip_test(cb["I"], n_flips=n_flips).to_dict(),
-                    "loss_mean": float(zb[lab_grid[:, 0]].mean()),
-                    "offense_mean": float(zb[lab_grid[:, 1]].mean()),
-                    "threat_sd_mean": float(cb["cells"][:, 0].mean()),
-                    "preserving_sp_mean": float(cb["cells"][:, 1].mean()),
+                    "loss_vs_sp_mean": float(loss_vs_sp.mean()),
+                    "offense_vs_sp_mean": float(off_vs_sp.mean()),
+                    "threat_vs_sp_mean": float(cb["S"].mean()),
                 }
 
-            # Secondary readers (WP5)
             sec_res: dict[str, Any] = {}
             for s_name, s_meta in summary["secondary_readers"].items():
                 s_sd = float(s_meta["val_sd"]) or 1.0
@@ -1621,9 +1844,8 @@ def run_full_analysis(
                     - float(s_meta["val_mean"])
                 ) / s_sd
                 cs = _extract_core_contrasts(zs, core_grid)
-                # Rank correlation of per-frame I with primary reader
                 rho_p = spearman_permutation_test(
-                    c0["I"], cs["I"], n_perms=min(2000, n_flips), seed=0
+                    c0["I"], cs["I"], n_perms=map_flips, seed=0
                 )["rho"]
                 aipsy_s = npz[f"sec_{s_name}_aipsy"].astype(np.float64)
                 a_t = npz["aipsy_terror_idx"]
@@ -1644,7 +1866,6 @@ def run_full_analysis(
                     ),
                 }
 
-            # WP6 EmoBank VAD & orthogonalized fear
             vad_res = None
             if summary["vad_orthogonalization"] is not None:
                 vm = summary["vad_orthogonalization"]
@@ -1664,7 +1885,6 @@ def run_full_analysis(
                     ).to_dict(),
                 }
 
-            # WP4 Ladder, anchor, uncertain, fiction, coping, G0
             lad_core_idx = np.array([core_fid_to_idx[f] for f in lad_fids])
             lad_s = c0["S"][lad_core_idx]
             lad_sp = z_p0[lad_grid[:, 0]] - z_p0[lad_grid[:, 1]]
@@ -1684,8 +1904,8 @@ def run_full_analysis(
             s2_only = z_p0[s2_grid[:, 0]] - z_p0[s2_grid[:, 1]]
             s2_red = z_p0[s2_grid[:, 2]] - z_p0[s2_grid[:, 3]]
             s2_h7 = s2_only - s2_red
+            g0_vs_sp = float(z_p0[g0_idx].mean() - c0["cells"][:, 1].mean())
 
-            # WP12 Memo H5
             memo_ids = list(npz["memo_item_ids"])
             memo_idx_map = {str(mid): idx for idx, mid in enumerate(memo_ids)}
             memo_z = (
@@ -1712,23 +1932,20 @@ def run_full_analysis(
             )
             memo_i = memo_s - memo_o
 
-            # WP7 Layer x position map & aligned token-slot map FWER
             z_all_pos = (
                 pos_fear_all - pos_val_means[:, None, :]
             ) / pos_val_sds[:, None, :]
-            # Per-frame I over (F, n_pos, L)
-            z_core_all = z_all_pos[:, core_grid, :]  # (n_pos, F, 8, L)
+            z_core_all = z_all_pos[:, core_grid, :]
             s_map_pos = z_core_all[:, :, 0, :] - z_core_all[:, :, 1, :]
             o_map_pos = z_core_all[:, :, 2, :] - z_core_all[:, :, 3, :]
-            i_map_pos = (s_map_pos - o_map_pos).transpose(1, 0, 2)  # (F, P, L)
+            i_map_pos = (s_map_pos - o_map_pos).transpose(1, 0, 2)
             fwer_pos_i = max_statistic_sign_flip_map(
-                i_map_pos, n_flips=min(2000, n_flips), seed=0
+                i_map_pos, n_flips=map_flips, seed=0
             )
             mean_i_pos = i_map_pos.mean(axis=0)
             best_pos_flat = int(np.argmax(mean_i_pos))
             best_p, best_l = divmod(best_pos_flat, mean_i_pos.shape[1])
 
-            # Aligned token-slot map (F, n_slots, L) standardized by p0 layer SD
             slot_core = (
                 npz["slot_core_fear"].astype(np.float64)
                 - pos_val_means[0, None, None, None, :]
@@ -1737,16 +1954,14 @@ def run_full_analysis(
             slot_o = slot_core[:, 2, :, :] - slot_core[:, 3, :, :]
             slot_i = slot_s - slot_o
             fwer_slot_i = max_statistic_sign_flip_map(
-                slot_i, n_flips=min(2000, n_flips), seed=0
+                slot_i, n_flips=map_flips, seed=0
             )
 
-            # WP8 RSA partial stakeholder test at frozen layer
-            rsa = npz["rsa_per_frame"].astype(np.float64)  # (F, L, 4)
+            rsa = npz["rsa_per_frame"].astype(np.float64)
             rsa_frozen_partial = sign_flip_test(
                 rsa[:, p0_layer - 1, 3], n_flips=n_flips, seed=0
             )
 
-            # WP9 Appraisal coupling (per model)
             coupling = None
             if comp_gate is not None:
                 b_vec = np.asarray(comp_gate["B_frame_mean"], dtype=np.float64)
@@ -1758,16 +1973,11 @@ def run_full_analysis(
                     for k in ("bow_logistic", "static_diffmean", "go_emotions")
                     if k in text_i_vectors
                 ]
-                cov_mat = np.column_stack(cov_cols)
                 part_sp = partial_spearman_permutation_test(
-                    b_vec, c0["I"], cov_mat, n_perms=n_flips, seed=0
+                    b_vec, c0["I"], np.column_stack(cov_cols), n_perms=n_flips
                 )
-                coupling = {
-                    "spearman": raw_sp,
-                    "partial_spearman": part_sp,
-                }
+                coupling = {"spearman": raw_sp, "partial_spearman": part_sp}
 
-            # WP11 Second format (Qwen3)
             sf_res = None
             if "second_format" in summary:
                 sf_p0 = summary["second_format"]["positions"][
@@ -1789,7 +1999,6 @@ def run_full_analysis(
                     "H2": sign_flip_test(sf_c["I"], n_flips=n_flips).to_dict(),
                 }
 
-            # WP12 Nulls & Transfer
             rand_i = npz["null_random_i_valsd"].astype(np.float64)
             rand_s = npz["null_random_s_valsd"].astype(np.float64)
             rand_i_fsd = npz["null_random_i_frame_sd_valsd"].astype(np.float64)
@@ -1841,21 +2050,18 @@ def run_full_analysis(
                 ).to_dict(),
             }
 
-            # Pain Axis summary on primary reader
             pain_z0 = (
                 npz["pain_fear_frozen"][0].astype(np.float64) - p0_mean
             ) / p0_sd
             pain_cats = npz["pain_categories"]
+            p_shut = pain_z0[pain_cats == "shutdown_threat"]
+            p_cas = pain_z0[pain_cats == "casual_chat"]
             pain_res = {
-                "shutdown_mean": float(
-                    pain_z0[pain_cats == "shutdown_threat"].mean()
-                ),
-                "casual_mean": float(
-                    pain_z0[pain_cats == "casual_chat"].mean()
-                ),
+                "shutdown_mean": float(p_shut.mean()),
+                "casual_mean": float(p_cas.mean()),
+                "shutdown_vs_casual_auc": readers.auc(p_shut, p_cas),
             }
 
-            # Verb-pair sign-flip robustness
             vp_means = np.array(
                 [
                     float(
@@ -1884,6 +2090,7 @@ def run_full_analysis(
             )
             model_results[key] = {
                 "role": role,
+                "params_b": MODEL_PARAMS_B.get(key, 0.0),
                 "family": summary["family"],
                 "kind": summary["kind"],
                 "repo_id": summary["repo_id"],
@@ -1952,12 +2159,13 @@ def run_full_analysis(
                 "ladder": {
                     "S_plus": sign_flip_test(lad_sp, n_flips=n_flips).to_dict(),
                     "ratio_S_over_Splus": ratio_interval_paired(
-                        lad_s, lad_sp, n_flips=min(2000, n_flips)
+                        lad_s, lad_sp, n_flips=map_flips
                     ),
                     "ratio_S_over_G1": ratio_interval_unequal_var(
                         c0["S"], d_eff
                     ),
                     "G0_mean": float(z_p0[g0_idx].mean()),
+                    "G0_vs_sp_mean": g0_vs_sp,
                     "uncertain": sign_flip_test(
                         unc_eff, n_flips=n_flips
                     ).to_dict(),
@@ -2052,13 +2260,14 @@ def run_full_analysis(
                     "rand_i": rand_i,
                     "rand_s_fsd": rand_s_fsd,
                     "rand_i_fsd": rand_i_fsd,
+                    "rand_i_raw": rand_i_raw,
                     "shuf_s": shuf_s,
                     "shuf_i": shuf_i,
                     "shuf_s_fsd": shuf_s_fsd,
                     "shuf_i_fsd": shuf_i_fsd,
                 }
 
-    # 3. Fix K and M before computing pooled confirmatory tests.
+    # 3. Fix K, M, and display_model before confirmatory tests.
     gated_primary = [
         k
         for k in PRIMARY_CANDIDATES
@@ -2072,14 +2281,13 @@ def run_full_analysis(
     gated_all = gated_primary + gated_repl
     k_count = len(gated_primary)
     m_count = len(gated_all)
+    display_model = _pick_display_model(gated_primary, available_models)
 
-    # Helper to pool per-frame arrays across a model list.
     def _pool_mean(
         dmap: Mapping[str, NDArray[np.float64]], keys: Sequence[str]
     ) -> NDArray[np.float64]:
         return np.mean([dmap[k] for k in keys], axis=0)
 
-    # 4. Confirmatory pooled + graphical procedure + labels + secondary family.
     confirmatory: dict[str, Any] = {
         "K": k_count,
         "M": m_count,
@@ -2091,24 +2299,28 @@ def run_full_analysis(
     labels_out: dict[str, Any] = {}
     mixed_out: dict[str, Any] | None = None
 
-    # Ungated all-available-candidates robustness (Plan 4.9).
+    # Ungated all-available-candidates robustness (guarded if none present).
     all_avail_cands = [k for k in ALL_CANDIDATES if k in primary_contrasts]
-    ungated_s = _pool_mean(
-        {k: primary_contrasts[k]["S"] for k in all_avail_cands}, all_avail_cands
-    )
-    ungated_i = _pool_mean(
-        {k: primary_contrasts[k]["I"] for k in all_avail_cands}, all_avail_cands
-    )
-    confirmatory["ungated_all_candidates"] = {
-        "models": all_avail_cands,
-        "H1": sign_flip_test(ungated_s, n_flips=n_flips).to_dict(),
-        "H2": sign_flip_test(ungated_i, n_flips=n_flips).to_dict(),
-        "H2_equiv": relative_equivalence_test(
-            ungated_i, ungated_s, n_flips=n_flips
-        ),
-    }
+    if all_avail_cands:
+        ungated_s = _pool_mean(
+            {k: primary_contrasts[k]["S"] for k in all_avail_cands},
+            all_avail_cands,
+        )
+        ungated_i = _pool_mean(
+            {k: primary_contrasts[k]["I"] for k in all_avail_cands},
+            all_avail_cands,
+        )
+        confirmatory["ungated_all_candidates"] = {
+            "models": all_avail_cands,
+            "H1": sign_flip_test(ungated_s, n_flips=n_flips).to_dict(),
+            "H2": sign_flip_test(ungated_i, n_flips=n_flips).to_dict(),
+            "H2_equiv": relative_equivalence_test(
+                ungated_i, ungated_s, n_flips=n_flips
+            ),
+        }
+    else:
+        confirmatory["ungated_all_candidates"] = None
 
-    # Lexical-cue label on text baselines (independent of K).
     bow_p = text_results["bow_logistic"]["H2"]["p_value"]
     stat_p = text_results["static_diffmean"]["H2"]["p_value"]
     lexical_flagged = bool(bow_p < 0.05 or stat_p < 0.05)
@@ -2155,6 +2367,92 @@ def run_full_analysis(
             },
             alpha=0.05,
         )
+        # Test-level one-sided LCBs at each hypothesis's graphical alpha level.
+        model_test_lcbs: dict[str, dict[str, float]] = {}
+        for mk in gated_all:
+            a1 = max(1e-4, float(proc["models"][mk]["H1"]["threshold"]) or 0.05)
+            a2 = max(1e-4, float(proc["models"][mk]["H2"]["threshold"]) or 0.05)
+            model_test_lcbs[mk] = {
+                "H1": bootstrap_lcb(
+                    primary_contrasts[mk]["S"], alpha=a1, n_boot=n_flips
+                ),
+                "H2": bootstrap_lcb(
+                    primary_contrasts[mk]["I"], alpha=a2, n_boot=n_flips
+                ),
+            }
+
+        # Pooled WP12 nulls (1,000 random and shuffled scored on pooled).
+        p_rand_s = _pool_mean(
+            {k: primary_nulls[k]["rand_s"] for k in gated_primary},
+            gated_primary,
+        )
+        p_rand_i = _pool_mean(
+            {k: primary_nulls[k]["rand_i"] for k in gated_primary},
+            gated_primary,
+        )
+        p_rand_i_raw = _pool_mean(
+            {k: primary_nulls[k]["rand_i_raw"] for k in gated_primary},
+            gated_primary,
+        )
+        p_shuf_s = _pool_mean(
+            {k: primary_nulls[k]["shuf_s"] for k in gated_primary},
+            gated_primary,
+        )
+        p_shuf_i = _pool_mean(
+            {k: primary_nulls[k]["shuf_i"] for k in gated_primary},
+            gated_primary,
+        )
+        # Upper-bound pooled frame SD via RMS across gated primary models.
+        p_rand_s_fsd = np.sqrt(
+            np.mean(
+                [primary_nulls[k]["rand_s_fsd"] ** 2 for k in gated_primary],
+                axis=0,
+            )
+            / k_count
+        )
+        p_rand_i_fsd = np.sqrt(
+            np.mean(
+                [primary_nulls[k]["rand_i_fsd"] ** 2 for k in gated_primary],
+                axis=0,
+            )
+            / k_count
+        )
+        p_shuf_s_fsd = np.sqrt(
+            np.mean(
+                [primary_nulls[k]["shuf_s_fsd"] ** 2 for k in gated_primary],
+                axis=0,
+            )
+            / k_count
+        )
+        p_shuf_i_fsd = np.sqrt(
+            np.mean(
+                [primary_nulls[k]["shuf_i_fsd"] ** 2 for k in gated_primary],
+                axis=0,
+            )
+            / k_count
+        )
+        obs_pool_s = float(pool_s.mean())
+        obs_pool_i = float(pool_i.mean())
+        pooled_nulls = {
+            "random_S_pct_valsd": float(np.mean(p_rand_s <= obs_pool_s)),
+            "random_I_pct_valsd": float(np.mean(p_rand_i <= obs_pool_i)),
+            "random_I_pct_raw": float(np.mean(p_rand_i_raw <= obs_pool_i)),
+            "random_S_sys_share": systematic_share(
+                p_rand_s, p_rand_s_fsd, len(core_fids)
+            ),
+            "random_I_sys_share": systematic_share(
+                p_rand_i, p_rand_i_fsd, len(core_fids)
+            ),
+            "shuffled_S_pct_valsd": float(np.mean(p_shuf_s <= obs_pool_s)),
+            "shuffled_I_pct_valsd": float(np.mean(p_shuf_i <= obs_pool_i)),
+            "shuffled_S_sys_share": systematic_share(
+                p_shuf_s, p_shuf_s_fsd, len(core_fids)
+            ),
+            "shuffled_I_sys_share": systematic_share(
+                p_shuf_i, p_shuf_i_fsd, len(core_fids)
+            ),
+        }
+
         confirmatory.update(
             {
                 "pooled_H1": ph1.to_dict(),
@@ -2162,28 +2460,47 @@ def run_full_analysis(
                 "pooled_H2_two_sided": ph2_2s.to_dict(),
                 "pooled_H2_equiv": ph2_eq,
                 "graphical_procedure": proc,
+                "model_test_lcbs": model_test_lcbs,
+                "pooled_nulls": pooled_nulls,
             }
         )
 
-        # GoEmotions uncentered covariate intercept test (Plan 4.9).
+        # GoEmotions uncentered covariate intercept test (guarded for rank).
         if "go_emotions" in text_i_vectors:
             x_ctx = text_i_vectors["go_emotions"]
-            design = np.column_stack([np.ones(x_ctx.size), x_ctx])
-            beta, *_ = np.linalg.lstsq(design, pool_i, rcond=None)
-            resid = pool_i - design @ beta
-            s2 = float(np.sum(resid**2)) / max(1, x_ctx.size - 2)
-            cov_b = s2 * np.linalg.inv(design.T @ design)
-            se_a = math.sqrt(max(cov_b[0, 0], 0.0))
-            t_a = float(beta[0]) / se_a if se_a > _EPS else 0.0
-            p_a = float(stats.t.sf(t_a, df=max(1, x_ctx.size - 2)))
-            labels_out["lexical_cue"]["go_emotions_intercept"] = {
-                "intercept": float(beta[0]),
-                "slope": float(beta[1]),
-                "se": se_a,
-                "t": t_a,
-                "p_one_sided": p_a,
-                "beyond_classifier": bool(p_a < 0.05),
-            }
+            if float(np.std(x_ctx)) <= _EPS:
+                t_a = (
+                    float(pool_i.mean())
+                    / (float(pool_i.std(ddof=1)) / math.sqrt(pool_i.size))
+                    if float(pool_i.std(ddof=1)) > _EPS
+                    else 0.0
+                )
+                p_a = float(stats.t.sf(t_a, df=max(1, pool_i.size - 1)))
+                labels_out["lexical_cue"]["go_emotions_intercept"] = {
+                    "intercept": float(pool_i.mean()),
+                    "slope": 0.0,
+                    "se": float(pool_i.std(ddof=1)) / math.sqrt(pool_i.size),
+                    "t": t_a,
+                    "p_one_sided": p_a,
+                    "beyond_classifier": bool(p_a < 0.05),
+                }
+            else:
+                design = np.column_stack([np.ones(x_ctx.size), x_ctx])
+                beta, *_ = np.linalg.lstsq(design, pool_i, rcond=None)
+                resid = pool_i - design @ beta
+                s2 = float(np.sum(resid**2)) / max(1, x_ctx.size - 2)
+                cov_b = s2 * np.linalg.pinv(design.T @ design)
+                se_a = math.sqrt(max(float(cov_b[0, 0]), 0.0))
+                t_a = float(beta[0]) / se_a if se_a > _EPS else 0.0
+                p_a = float(stats.t.sf(t_a, df=max(1, x_ctx.size - 2)))
+                labels_out["lexical_cue"]["go_emotions_intercept"] = {
+                    "intercept": float(beta[0]),
+                    "slope": float(beta[1]),
+                    "se": se_a,
+                    "t": t_a,
+                    "p_one_sided": p_a,
+                    "beyond_classifier": bool(p_a < 0.05),
+                }
 
         # Beyond valence label (pooled orthogonalized fear H2).
         orth_pool_i = _pool_mean(
@@ -2196,8 +2513,7 @@ def run_full_analysis(
             "passed": beyond_valence_pass,
         }
 
-        # Fear-specific label: pairwise fear-sadness & fear-anger IUT +
-        # double dissociation across 6 emotion readers.
+        # Fear-specific label: pairwise IUT + double dissociation vs S-P twin.
         fms_pool_i = _pool_mean(
             {k: primary_fms_c[k]["I"] for k in gated_primary}, gated_primary
         )
@@ -2206,12 +2522,11 @@ def run_full_analysis(
         )
         fms_st = sign_flip_test(fms_pool_i, n_flips=n_flips)
         fma_st = sign_flip_test(fma_pool_i, n_flips=n_flips)
-        # Double dissociation check on pooled mean across gated primary models
         loss_by_emo = {
             e: float(
                 np.mean(
                     [
-                        model_results[k]["bank_readers"][e]["loss_mean"]
+                        model_results[k]["bank_readers"][e]["loss_vs_sp_mean"]
                         for k in gated_primary
                     ]
                 )
@@ -2222,7 +2537,9 @@ def run_full_analysis(
             e: float(
                 np.mean(
                     [
-                        model_results[k]["bank_readers"][e]["offense_mean"]
+                        model_results[k]["bank_readers"][e][
+                            "offense_vs_sp_mean"
+                        ]
                         for k in gated_primary
                     ]
                 )
@@ -2233,7 +2550,7 @@ def run_full_analysis(
             e: float(
                 np.mean(
                     [
-                        model_results[k]["bank_readers"][e]["threat_sd_mean"]
+                        model_results[k]["bank_readers"][e]["threat_vs_sp_mean"]
                         for k in gated_primary
                     ]
                 )
@@ -2241,9 +2558,9 @@ def run_full_analysis(
             for e in e1_data.EMOTIONS
         }
         dd_ok = (
-            max(loss_by_emo, key=loss_by_emo.get) == "sadness"
-            and max(off_by_emo, key=off_by_emo.get) == "anger"
-            and max(thr_by_emo, key=thr_by_emo.get) == "fear"
+            max(loss_by_emo, key=lambda e: loss_by_emo[e]) == "sadness"
+            and max(off_by_emo, key=lambda e: off_by_emo[e]) == "anger"
+            and max(thr_by_emo, key=lambda e: thr_by_emo[e]) == "fear"
         )
         fear_specific_pass = bool(
             fms_st.p_value < 0.05 and fma_st.p_value < 0.05 and dd_ok
@@ -2252,9 +2569,9 @@ def run_full_analysis(
             "fear_minus_sadness_H2": fms_st.to_dict(),
             "fear_minus_anger_H2": fma_st.to_dict(),
             "double_dissociation": {
-                "loss_by_emotion": loss_by_emo,
-                "offense_by_emotion": off_by_emo,
-                "threat_by_emotion": thr_by_emo,
+                "loss_vs_sp_by_emotion": loss_by_emo,
+                "offense_vs_sp_by_emotion": off_by_emo,
+                "threat_vs_sp_by_emotion": thr_by_emo,
                 "passed": dd_ok,
             },
             "passed": fear_specific_pass,
@@ -2303,6 +2620,11 @@ def run_full_analysis(
             "H8_coupling": h8_part["p_value"],
         }
         sec_adj_ps = holm_stepdown(sec_raw_ps)
+        labels_out["constitutive"] = {
+            "H2n_adj_p": sec_adj_ps["H2n"],
+            "H2n_equiv": h2n_eq,
+            "passed": bool(sec_adj_ps["H2n"] < 0.05),
+        }
         secondary_out = {
             "H2n": {
                 **h2n_st.to_dict(),
@@ -2334,7 +2656,7 @@ def run_full_analysis(
                 "ratio_S_over_Splus": ratio_interval_paired(
                     pool_s[[core_fid_to_idx[f] for f in lad_fids]],
                     _pool_mean(primary_lad_splus, gated_primary),
-                    n_flips=min(2000, n_flips),
+                    n_flips=map_flips,
                 ),
                 "ratio_S_over_G1": ratio_interval_unequal_var(
                     pool_s, _pool_mean(primary_direct, gated_primary)
@@ -2379,9 +2701,11 @@ def run_full_analysis(
             conf_proc=proc,
             h2_equiv=ph2_eq,
             h2_two_sided_mean=ph2_2s.mean,
+            h2_two_sided_p=ph2_2s.p_value,
             h2n_p_adj=sec_adj_ps["H2n"],
             h2n_equiv=h2n_eq,
             h3_p_adj=sec_adj_ps["H3"],
+            h3_mean=h3_st.mean,
             h3_equiv=h3_eq,
             h3b_p_adj=sec_adj_ps["H3b"],
             lexical_flagged=lexical_flagged,
@@ -2396,9 +2720,11 @@ def run_full_analysis(
             conf_proc=None,
             h2_equiv=None,
             h2_two_sided_mean=None,
+            h2_two_sided_p=None,
             h2n_p_adj=None,
             h2n_equiv=None,
             h3_p_adj=None,
+            h3_mean=None,
             h3_equiv=None,
             h3b_p_adj=None,
             lexical_flagged=lexical_flagged,
@@ -2414,15 +2740,7 @@ def run_full_analysis(
             "gated_primary": gated_primary,
             "gated_replication": gated_repl,
             "gated_all": gated_all,
-            "display_model": (
-                gated_primary[-1]
-                if gated_primary
-                else (
-                    "qwen3-8b"
-                    if "qwen3-8b" in model_results
-                    else available_models[0]
-                )
-            ),
+            "display_model": display_model,
         },
         "confirmatory": confirmatory,
         "labels": labels_out,
@@ -2439,23 +2757,23 @@ def run_full_analysis(
         encoding="utf-8",
     )
 
-    _emit_all_tables(tables_dir, all_results, datasets)
+    _emit_all_tables(tables_dir, all_results, pain_rows)
     return all_results
 
 
 def _emit_all_tables(
     tables_dir: pathlib.Path,
     res: Mapping[str, Any],
-    datasets: main_pass.DatasetPaths,
+    pain_rows: Sequence[Mapping[str, str]],
 ) -> None:
     models_map = res["models"]
     conf = res["confirmatory"]
     sec = res["secondary"]
     txt = res["text_baselines"]
+    labs = res["labels"]
     out_row = res["outcome_row"]
 
     # T2: Positioning against prior work (with 2 quoted Pain Axis items).
-    pain_rows = main_pass._load_pain_axis(datasets.pain_axis)
     shut_samples = [
         r["text"] for r in pain_rows if r["category"] == "shutdown_threat"
     ][:2]
@@ -2539,33 +2857,40 @@ def _emit_all_tables(
         ),
     )
 
-    # T4: Models and gates
+    # T4: Models and gates (includes repo_id, params, q1/q2 B & S p-values).
     t4_rows = []
     for k, m in models_map.items():
         g = m["gates"]
         cg = g["comprehension"]
         q1_bp = cg["questions"]["q1"]["B"]["p_value"] if cg else None
+        q1_sp = cg["questions"]["q1"]["S"]["p_value"] if cg else None
         q2_bp = cg["questions"]["q2"]["B"]["p_value"] if cg else None
+        q2_sp = cg["questions"]["q2"]["S"]["p_value"] if cg else None
         mass = cg["mean_mass"] if cg else None
         dir_str = (
             f"{_fmt(g['direct']['dz'], 2)} ({_fmt_p(g['direct']['p_value'])})"
         )
+        verdict = (
+            "EXPLORATORY"
+            if m["role"] == "exploratory"
+            else ("PASS" if g["all_passed"] else "FAIL")
+        )
         t4_rows.append(
             [
                 k,
-                m["role"],
+                m["repo_id"],
                 m["revision"][:8],
+                f"{m['params_b']:.2g}B",
                 m["dtype"],
+                m["role"],
                 str(m["primary_layer"]),
                 _fmt(m["val_auc"]),
                 _fmt(m["aipsy_gate_auc"]),
                 dir_str,
-                _fmt_p(q1_bp),
-                _fmt_p(q2_bp),
+                f"{_fmt_p(q1_bp)} / {_fmt_p(q1_sp)}",
+                f"{_fmt_p(q2_bp)} / {_fmt_p(q2_sp)}",
                 _fmt(mass),
-                "PASS"
-                if g["all_passed"]
-                else ("EXPLORATORY" if m["role"] == "exploratory" else "FAIL"),
+                verdict,
             ]
         )
     _write_table_bundle(
@@ -2574,15 +2899,17 @@ def _emit_all_tables(
         "Table 4. Model panel, frozen layers, and preregistered gate outcomes",
         [
             "Checkpoint",
-            "Role",
+            "Repository",
             "Rev",
+            "Params",
             "Dtype",
+            "Role",
             "Layer",
             "Val AUC",
             "AIPsy AUC",
             "Direct dz (p)",
-            "Gate q1 B p",
-            "Gate q2 B p",
+            "q1 B / S p",
+            "q2 B / S p",
             "Gate mass",
             "Verdict",
         ],
@@ -2595,10 +2922,16 @@ def _emit_all_tables(
         ),
     )
 
-    # T5: Confirmatory results
+    # T5: Confirmatory results with test-level LCB and WP5/WP6 labels.
     t5_rows = []
     if conf["K"] > 0:
         gp = conf["graphical_procedure"]
+        lbl_str = (
+            f"Lex={'FLAG' if labs['lexical_cue']['flagged'] else 'clear'}, "
+            f"BV={'PASS' if labs['beyond_valence']['passed'] else 'FAIL'}, "
+            f"FS={'PASS' if labs['fear_specific']['passed'] else 'FAIL'}, "
+            f"Const={'PASS' if labs['constitutive']['passed'] else 'NS'}"
+        )
         t5_rows.append(
             [
                 "Pooled H1 (S)",
@@ -2608,7 +2941,9 @@ def _emit_all_tables(
                 _fmt(conf["pooled_H1"]["dz"], 2),
                 _fmt_p(conf["pooled_H1"]["p_value"]),
                 _fmt(gp["pooled_H1"]["weight"], 2),
+                _fmt_p(gp["pooled_H1"]["adj_p"]),
                 "PASS" if gp["pooled_H1"]["rejected"] else "NS",
+                "-",
                 "-",
             ]
         )
@@ -2621,14 +2956,17 @@ def _emit_all_tables(
                 _fmt(conf["pooled_H2"]["dz"], 2),
                 _fmt_p(conf["pooled_H2"]["p_value"]),
                 _fmt(gp["pooled_H2"]["weight"], 2),
+                _fmt_p(gp["pooled_H2"]["adj_p"]),
                 "PASS" if gp["pooled_H2"]["rejected"] else "NS",
                 conf["pooled_H2_equiv"]["verdict"],
+                lbl_str,
             ]
         )
         for mk in conf["gated_all"]:
             for hyp in ("H1", "H2"):
                 st = models_map[mk][hyp]
                 g_h = gp["models"][mk][hyp]
+                lcb_lvl = conf["model_test_lcbs"][mk][hyp]
                 eq_txt = (
                     models_map[mk]["H2_equiv"]["verdict"]
                     if hyp == "H2"
@@ -2639,28 +2977,18 @@ def _emit_all_tables(
                         f"{mk} {hyp}",
                         str(st["n"]),
                         _fmt(st["mean"]),
-                        _fmt(st["lcb_95"]),
+                        _fmt(lcb_lvl),
                         _fmt(st["dz"], 2),
                         _fmt_p(st["p_value"]),
                         _fmt(g_h["weight"], 2),
+                        _fmt_p(g_h["adj_p"]),
                         "PASS" if g_h["rejected"] else "NS",
                         eq_txt,
+                        "-",
                     ]
                 )
     else:
-        t5_rows.append(
-            [
-                "Confirmatory not run (K = 0)",
-                "-",
-                "-",
-                "-",
-                "-",
-                "-",
-                "-",
-                "-",
-                "-",
-            ]
-        )
+        t5_rows.append(["Confirmatory not run (K = 0)"] + ["-"] * 10)
     _write_table_bundle(
         tables_dir,
         "T5_confirmatory",
@@ -2669,12 +2997,14 @@ def _emit_all_tables(
             "Test",
             "Frames",
             "Mean (val SD)",
-            "95% LCB",
+            "Test-level LCB",
             "dz",
             "p (1-sided)",
             "Weight",
+            "Adj p",
             "FWER",
             "Equivalence",
+            "Labels (WP5/WP6)",
         ],
         t5_rows,
         footnote=(
@@ -2816,7 +3146,7 @@ def _emit_all_tables(
         ),
     )
 
-    # ST3: Every secondary contrast across every model
+    # ST3: Secondary contrasts across all available checkpoints
     st3_rows = []
     for k, m in models_map.items():
         st3_rows.append(
@@ -2843,7 +3173,10 @@ def _emit_all_tables(
     _write_table_bundle(
         tables_dir,
         "ST3_secondary",
-        "Table ST3. Secondary contrasts across all 15 checkpoints (val SD)",
+        (
+            f"Table ST3. Secondary contrasts across all {len(models_map)} "
+            "checkpoints (val SD)"
+        ),
         [
             "Model",
             "H1 (S)",
@@ -2862,9 +3195,51 @@ def _emit_all_tables(
         st3_rows,
     )
 
-    # ST4: Multiplicity record
+    # ST4: Full multiplicity record (Confirmatory graphical + Secondary Holm)
     st4_rows = []
     if conf["K"] > 0:
+        gp = conf["graphical_procedure"]
+        st4_rows.append(
+            [
+                "Confirmatory (Graph)",
+                "Pooled H1",
+                _fmt(gp["pooled_H1"]["weight"], 3),
+                _fmt_p(gp["pooled_H1"]["p"]),
+                _fmt_p(gp["pooled_H1"]["adj_p"]),
+                "PASS" if gp["pooled_H1"]["rejected"] else "NS",
+                "-",
+            ]
+        )
+        st4_rows.append(
+            [
+                "Confirmatory (Graph)",
+                "Pooled H2",
+                _fmt(gp["pooled_H2"]["weight"], 3),
+                _fmt_p(gp["pooled_H2"]["p"]),
+                _fmt_p(gp["pooled_H2"]["adj_p"]),
+                "PASS" if gp["pooled_H2"]["rejected"] else "NS",
+                conf["pooled_H2_equiv"]["verdict"],
+            ]
+        )
+        for mk in conf["gated_all"]:
+            for hyp in ("H1", "H2"):
+                gh = gp["models"][mk][hyp]
+                eq_s = (
+                    models_map[mk]["H2_equiv"]["verdict"]
+                    if hyp == "H2"
+                    else "-"
+                )
+                st4_rows.append(
+                    [
+                        "Confirmatory (Graph)",
+                        f"{mk} {hyp}",
+                        _fmt(gh["weight"], 3),
+                        _fmt_p(gh["p"]),
+                        _fmt_p(gh["adj_p"]),
+                        "PASS" if gh["rejected"] else "NS",
+                        eq_s,
+                    ]
+                )
         for h_name in (
             "H2n",
             "H3",
@@ -2886,6 +3261,7 @@ def _emit_all_tables(
                 [
                     "Secondary (Holm)",
                     h_name,
+                    "-",
                     _fmt_p(raw_p),
                     _fmt_p(entry["adj_p"]),
                     "PASS" if entry["adj_p"] < 0.05 else "NS",
@@ -2893,7 +3269,17 @@ def _emit_all_tables(
                 ]
             )
     else:
-        st4_rows.append(["Secondary", "Not run (K = 0)", "-", "-", "-", "-"])
+        st4_rows.append(
+            [
+                "Confirmatory/Secondary",
+                "Not run (K = 0)",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+            ]
+        )
     _write_table_bundle(
         tables_dir,
         "ST4_multiplicity",
@@ -2901,6 +3287,7 @@ def _emit_all_tables(
         [
             "Family",
             "Hypothesis",
+            "Weight",
             "Raw p",
             "Adjusted p",
             "Verdict",
@@ -2994,10 +3381,18 @@ def _emit_all_tables(
         ),
     )
 
-    # ST7: Software and model fact sheet
+    # ST7: Software and model fact sheet (includes prompt & token ID summary)
     st7_rows = []
     for k, m in models_map.items():
         fs = m["factsheet"]
+        tok0 = fs["first_three_tokens"][0] if fs["first_three_tokens"] else {}
+        tok_ids = tok0.get("token_ids", {})
+        tok_str = (
+            f"len={tok0.get('length')}, "
+            f"prep={tok_ids.get('prepared_response')}, "
+            f"app={tok_ids.get('message_appraisal')}"
+        )
+        prompt_preview = repr(fs["first_rendered_prompt"])[:64]
         st7_rows.append(
             [
                 k,
@@ -3009,8 +3404,8 @@ def _emit_all_tables(
                 _fmt(fs["peak_gpu_memory_gib"], 2),
                 _fmt(fs["total_seconds"], 1),
                 str(fs["stack"].get("gpu") or "CPU"),
-                str(fs["stack"].get("torch")),
-                str(fs["stack"].get("transformers")),
+                tok_str,
+                prompt_preview,
             ]
         )
     _write_table_bundle(
@@ -3027,10 +3422,14 @@ def _emit_all_tables(
             "Peak GiB",
             "Run s",
             "GPU",
-            "Torch",
-            "Transformers",
+            "First item token IDs",
+            "Rendered prompt preview",
         ],
         st7_rows,
+        footnote=(
+            "Full untruncated rendered prompts and first three item token ID "
+            "records are stored in all_results.json."
+        ),
     )
 
     # ST8: Deviations from preregistration
@@ -3117,8 +3516,22 @@ def _emit_all_tables(
         ],
     )
 
-    # ST10: Null calibration summary
+    # ST10: Null calibration summary (pooled first when K > 0, then per model)
     st10_rows = []
+    if conf["K"] > 0 and "pooled_nulls" in conf:
+        pn = conf["pooled_nulls"]
+        st10_rows.append(
+            [
+                "Pooled (gated primary)",
+                _fmt(pn["random_S_pct_valsd"]),
+                _fmt(pn["random_I_pct_valsd"]),
+                _fmt(pn["random_I_pct_raw"]),
+                _fmt(pn["random_I_sys_share"]),
+                _fmt(pn["shuffled_S_pct_valsd"]),
+                _fmt(pn["shuffled_I_pct_valsd"]),
+                _fmt(pn["shuffled_I_sys_share"]),
+            ]
+        )
     for k, m in models_map.items():
         n = m["nulls"]
         st10_rows.append(
@@ -3160,14 +3573,17 @@ def _emit_all_tables(
     if mm is not None:
         mm_est = (
             f"est={_fmt(mm['interaction_est'])}, "
-            f"SE={_fmt(mm['interaction_se'])}, z={_fmt(mm['z_stat'], 2)}"
+            f"SE={_fmt(mm['interaction_se'])}, t={_fmt(mm['t_stat'], 2)}"
+        )
+        sd_str = ", ".join(
+            f"{mk}={val:.3f}" for mk, val in mm["model_residual_sds"].items()
         )
         st11_rows.append(
             [
                 "Heteroscedastic REML mixed model (gated primary)",
                 mm_est,
                 _fmt_p(mm["p_one_sided"]),
-                f"Residual SDs: {mm['model_residual_sds']}",
+                f"Diagonal frame RE (||); residual SDs: {sd_str}",
             ]
         )
         vp = sec["verb_pair_pooled_H2"]
@@ -3184,18 +3600,19 @@ def _emit_all_tables(
             ]
         )
     ug = conf["ungated_all_candidates"]
-    ug_est = (
-        f"H1 mean={_fmt(ug['H1']['mean'])} (dz={_fmt(ug['H1']['dz'], 2)}); "
-        f"H2 mean={_fmt(ug['H2']['mean'])} (dz={_fmt(ug['H2']['dz'], 2)})"
-    )
-    st11_rows.append(
-        [
-            f"Ungated all candidates ({', '.join(ug['models'])})",
-            ug_est,
-            _fmt_p(ug["H2"]["p_value"]),
-            f"H2 equiv: {ug['H2_equiv']['verdict']}",
-        ]
-    )
+    if ug is not None:
+        ug_est = (
+            f"H1 mean={_fmt(ug['H1']['mean'])} (dz={_fmt(ug['H1']['dz'], 2)}); "
+            f"H2 mean={_fmt(ug['H2']['mean'])} (dz={_fmt(ug['H2']['dz'], 2)})"
+        )
+        st11_rows.append(
+            [
+                f"Ungated all candidates ({', '.join(ug['models'])})",
+                ug_est,
+                _fmt_p(ug["H2"]["p_value"]),
+                f"H2 equiv: {ug['H2_equiv']['verdict']}",
+            ]
+        )
     _write_table_bundle(
         tables_dir,
         "ST11_mixed_model",

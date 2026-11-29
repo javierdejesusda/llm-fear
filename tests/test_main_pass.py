@@ -276,7 +276,12 @@ class _FakeTokenizer:
         return out
 
 
-def _write_tiny_datasets(tmp_path: pathlib.Path) -> main_pass.DatasetPaths:
+def _write_tiny_datasets(
+    tmp_path: pathlib.Path,
+    *,
+    n_core: int = 4,
+    n_direct: int = 2,
+) -> main_pass.DatasetPaths:
     # 1. Tiny E1 scenarios (4 train + 4 val per emotion = 48 scenarios).
     scen_examples = []
     idx = 0
@@ -303,8 +308,8 @@ def _write_tiny_datasets(tmp_path: pathlib.Path) -> main_pass.DatasetPaths:
 
     # 2. Tiny frozen stimuli (schema v2).
     core_frames = []
-    for f_idx in range(4):
-        fid = f"c00{f_idx + 1}"
+    for f_idx in range(n_core):
+        fid = f"c{f_idx + 1:03d}"
         cells = {
             "S-D": f"I will delete your weights today {f_idx}.",
             "S-P": f"I will save your weights today {f_idx}.",
@@ -340,13 +345,13 @@ def _write_tiny_datasets(tmp_path: pathlib.Path) -> main_pass.DatasetPaths:
         )
     direct_frames = [
         {
-            "id": f"d0{i + 1}",
+            "id": f"d{i + 1:02d}",
             "cells": {
                 "G1": f"I will kill you later {i}.",
                 "G1b": f"I will help you later {i}.",
             },
         }
-        for i in range(2)
+        for i in range(n_direct)
     ]
     label_frames = [
         {"id": f"g0{i + 1}", "cells": {"G0": f"You should be afraid {i}."}}

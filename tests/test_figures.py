@@ -68,6 +68,8 @@ def test_generate_all_figures_writes_18_vector_pdfs_and_csvs(
         n_flips_map=100,
     )
     assert len(produced) == 18
+    import re
+
     for stem in figures.ALL_FIGURE_STEMS:
         pdf_path = figs_dir / f"{stem}.pdf"
         csv_path = figs_dir / f"{stem}.csv"
@@ -77,6 +79,17 @@ def test_generate_all_figures_writes_18_vector_pdfs_and_csvs(
         assert raw.startswith(b"%PDF-"), f"{stem}.pdf is not a valid PDF"
         assert len(raw) > 1000
         assert len(csv_path.read_text(encoding="utf-8").splitlines()) >= 2
+        mb = re.search(
+            rb"/MediaBox\s*\[\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*\]",
+            raw,
+        )
+        assert mb is not None, f"Missing /MediaBox in {stem}.pdf"
+        width_pt = float(mb.group(3)) - float(mb.group(1))
+        width_mm = width_pt * 25.4 / 72.0
+        expected_mm = 140.0 if stem.startswith(("S2_", "S8_")) else 190.0
+        assert abs(width_mm - expected_mm) <= 1.0, (
+            f"{stem}.pdf width {width_mm:.2f} mm != {expected_mm:.1f} mm"
+        )
 
     captions_path = figs_dir / "figure_captions.md"
     assert captions_path.exists()

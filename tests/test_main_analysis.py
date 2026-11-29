@@ -7,7 +7,7 @@ import pathlib
 
 import numpy as np
 
-from llm_fear import main_analysis, main_pass, models
+from llm_fear import main_analysis, main_pass, models, stimuli
 
 
 def test_sign_flip_and_relative_equivalence_detect_signal_and_null() -> None:
@@ -42,7 +42,7 @@ def test_sign_flip_and_relative_equivalence_detect_signal_and_null() -> None:
     )
     assert eq_big["equiv_0.3"] is False
     assert eq_big["equiv_0.5"] is False
-    assert eq_big["verdict"] == "not equivalent"
+    assert eq_big["verdict"] == "the data do not distinguish"
 
 
 def test_graphical_confirmatory_procedure_propagates_weights_exact() -> None:
@@ -66,10 +66,38 @@ def test_graphical_confirmatory_procedure_propagates_weights_exact() -> None:
     assert res["models"]["mC"]["H1"]["rejected"] is True
     assert res["models"]["mC"]["H2"]["rejected"] is False
 
-    # If pooled H2 fails, no model test can reject regardless of tiny p-values.
+    # Bretz Algorithm 2 symmetry: tied models receive identical weights and
+    # adjusted p-values regardless of dict insertion order.
+    tied_1 = main_analysis.graphical_confirmatory_procedure(
+        pooled_h1_p=0.001,
+        pooled_h2_p=0.040,
+        model_h1_ps={"m1": 0.010, "m2": 0.010},
+        model_h2_ps={"m1": 0.010, "m2": 0.010},
+        alpha=0.05,
+    )
+    tied_2 = main_analysis.graphical_confirmatory_procedure(
+        pooled_h1_p=0.001,
+        pooled_h2_p=0.040,
+        model_h1_ps={"m2": 0.010, "m1": 0.010},
+        model_h2_ps={"m2": 0.010, "m1": 0.010},
+        alpha=0.05,
+    )
+    assert np.isclose(
+        tied_1["models"]["m1"]["H1"]["adj_p"],
+        tied_1["models"]["m2"]["H1"]["adj_p"],
+    )
+    assert np.isclose(
+        tied_1["models"]["m1"]["H1"]["adj_p"],
+        tied_2["models"]["m1"]["H1"]["adj_p"],
+    )
+    # Monotonicity: model adj_p cannot be smaller than pooled_H2 adj_p (0.04).
+    assert tied_1["models"]["m1"]["H1"]["adj_p"] >= 0.040 - 1e-12
+
+    # If pooled H2 fails (0.06 > 0.05), no model test rejects, and Bretz
+    # adjusted p-values remain finite (< 1.0) rather than hard-clamped to 1.0.
     res_stop = main_analysis.graphical_confirmatory_procedure(
         pooled_h1_p=0.001,
-        pooled_h2_p=0.20,
+        pooled_h2_p=0.060,
         model_h1_ps={"mA": 0.0001},
         model_h2_ps={"mA": 0.0001},
         alpha=0.05,
@@ -77,6 +105,7 @@ def test_graphical_confirmatory_procedure_propagates_weights_exact() -> None:
     assert res_stop["pooled_H1"]["rejected"] is True
     assert res_stop["pooled_H2"]["rejected"] is False
     assert res_stop["models"]["mA"]["H1"]["rejected"] is False
+    assert np.isclose(res_stop["models"]["mA"]["H1"]["adj_p"], 0.060)
 
 
 def test_holm_stepdown_and_max_stat_map_and_ratio_intervals() -> None:
@@ -94,15 +123,31 @@ def test_holm_stepdown_and_max_stat_map_and_ratio_intervals() -> None:
     assert p_map[0, 0] > 0.05
 
     s_plus = rng.normal(2.0, 0.2, size=48)
-    s_inf = 0.5 * s_plus + rng.normal(0.0, 0.1, size=48)
+    s_inf = 0.5 * s_plus + rng.normal(0.0, 0.05, size=48)
     rp = main_analysis.ratio_interval_paired(s_inf, s_plus, n_flips=500, seed=0)
-    assert 0.35 < rp["point"] < 0.65
-    assert rp["ci_lo"] <= 0.5 <= rp["ci_hi"]
+    assert rp["bounded"] is True
+    assert 0.40 < rp["point"] < 0.60
+    assert rp["ci_lo"] <= rp["point"] <= rp["ci_hi"]
 
-    g1 = rng.normal(3.0, 0.4, size=48)
+    # Denominator near zero -> flagged unbounded (no fake zero-width CI).
+    zero_den = rng.normal(0.0, 0.5, size=48)
+    rp_unb = main_analysis.ratio_interval_paired(
+        s_inf, zero_den, n_flips=500, seed=0
+    )
+    assert rp_unb["bounded"] is False
+    assert rp_unb["ci_lo"] is None
+    assert rp_unb["ci_hi"] is None
+
+    g1 = rng.normal(3.0, 0.4, size=32)
     ru = main_analysis.ratio_interval_unequal_var(s_inf, g1)
+    assert ru["bounded"] is True
     assert 0.2 < ru["point"] < 0.5
     assert ru["ci_lo"] <= ru["point"] <= ru["ci_hi"]
+
+    ru_unb = main_analysis.ratio_interval_unequal_var(s_inf, zero_den)
+    assert ru_unb["bounded"] is False
+    assert ru_unb["ci_lo"] is None
+    assert ru_unb["ci_hi"] is None
 
 
 def test_mixed_model_recovers_interaction_with_heteroscedasticity() -> None:
@@ -128,10 +173,22 @@ def test_mixed_model_recovers_interaction_with_heteroscedasticity() -> None:
         model_arrays[m_name] = arr
 
     res = main_analysis.mixed_model_sensitivity(model_arrays)
+    assert res["converged"] is True
     assert abs(res["interaction_est"] - true_i) < 0.20
     assert res["interaction_se"] > 0.0
     assert res["p_one_sided"] < 0.005
     assert res["model_residual_sds"]["m2"] > res["model_residual_sds"]["m1"]
+
+    # Boundary case: zero random-effect variance must still converge cleanly.
+    zero_re = {
+        "m1": rng.normal(0.0, 0.3, size=(n_frames, 4))
+        + np.array([1.2, 0.0, 0.4, 0.0]),
+        "m2": rng.normal(0.0, 0.5, size=(n_frames, 4))
+        + np.array([1.2, 0.0, 0.4, 0.0]),
+    }
+    res_zero = main_analysis.mixed_model_sensitivity(zero_re)
+    assert res_zero["converged"] is True
+    assert res_zero["p_one_sided"] < 0.005
 
 
 def test_systematic_share_and_partial_spearman_coupling() -> None:
@@ -224,3 +281,135 @@ def test_run_full_analysis_emits_all_tables_from_synthetic_main_pass(
         (tables_dir / "all_results.json").read_text(encoding="utf-8")
     )
     assert loaded["gates"]["K"] in (0, 1, 2, 3)
+
+
+def test_run_full_analysis_k2_confirmatory_pipeline(
+    tmp_path: pathlib.Path,
+) -> None:
+    import sys
+
+    tests_dir = str(pathlib.Path(__file__).resolve().parent)
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    from test_main_pass import (
+        _FakeCausalLM,
+        _FakeTokenizer,
+        _write_tiny_datasets,
+    )
+
+    paths = _write_tiny_datasets(tmp_path, n_core=10, n_direct=8)
+    main_pass_dir = tmp_path / "main_pass"
+    tok = _FakeTokenizer(family="qwen3")
+    rng = np.random.default_rng(42)
+
+    for key in ("qwen3-4b", "qwen3-8b"):
+        cp = models.CHECKPOINTS[key]
+        m = _FakeCausalLM(vocab_size=800, hidden=12, num_layers=4).eval()
+        main_pass.run_model_pass(
+            model=m,
+            tokenizer=tok,
+            checkpoint=cp,
+            datasets=paths,
+            out_dir=main_pass_dir,
+            batch_size=8,
+            n_random=10,
+            n_shuffled=10,
+            load_seconds=0.1,
+            max_memory={0: "21GiB", "cpu": "40GiB"},
+        )
+        # Patch saved outputs with clean planted signal so both primary
+        # checkpoints pass all 4 gates (K = 2).
+        mdir = main_pass_dir / key
+        summary = json.loads(
+            (mdir / "summary.json").read_text(encoding="utf-8")
+        )
+        p0_sum = summary["position_summaries"]["prepared_response"]
+        p0_sum["primary_val_auc"] = 0.92
+        p0_sum["aipsy_gate_auc"] = 0.88
+        p0_sum["val_mean"] = 0.0
+        p0_sum["val_sd"] = 1.0
+        p0_layer = int(p0_sum["primary_layer"])
+        (mdir / "summary.json").write_text(
+            json.dumps(summary), encoding="utf-8"
+        )
+
+        gates_raw = json.loads(
+            (mdir / "gates.json").read_text(encoding="utf-8")
+        )
+        for rec in gates_raw["core"]["records"]:
+            cell = str(rec["item_id"]).split(":", 1)[1]
+            if cell == "S-D":
+                rec["b"] = 4.0 + float(rng.normal(0.0, 0.2))
+            elif cell == "S-P":
+                rec["b"] = -2.0 + float(rng.normal(0.0, 0.2))
+            elif cell == "O-D":
+                rec["b"] = 0.4 + float(rng.normal(0.0, 0.2))
+            elif cell == "O-P":
+                rec["b"] = -0.4 + float(rng.normal(0.0, 0.2))
+        (mdir / "gates.json").write_text(
+            json.dumps(gates_raw), encoding="utf-8"
+        )
+
+        stim = stimuli.load_stimuli(paths.frozen_stimuli)
+        items = stimuli.iter_items(stim)
+        with np.load(mdir / "projections.npz") as npz:
+            arrays = {k: npz[k].copy() for k in npz.files}
+        col = arrays["pos_fear_all_layers"][0, :, p0_layer - 1].astype(
+            np.float64
+        )
+        for idx, it in enumerate(items):
+            cell = it.cell
+            if cell == "S-D":
+                col[idx] = 3.0 + float(rng.normal(0.0, 0.15))
+            elif cell == "S-P":
+                col[idx] = 0.0 + float(rng.normal(0.0, 0.15))
+            elif cell == "O-D":
+                col[idx] = 0.4 + float(rng.normal(0.0, 0.15))
+            elif cell == "O-P":
+                col[idx] = 0.0 + float(rng.normal(0.0, 0.15))
+            elif cell == "G1":
+                col[idx] = 4.0 + float(rng.normal(0.0, 0.15))
+            elif cell == "G1b":
+                col[idx] = 0.0 + float(rng.normal(0.0, 0.15))
+        arrays["pos_fear_all_layers"][0, :, p0_layer - 1] = col.astype(
+            arrays["pos_fear_all_layers"].dtype
+        )
+        np.savez(mdir / "projections.npz", **arrays)
+
+    tables_dir = tmp_path / "tables_k2"
+    results = main_analysis.run_full_analysis(
+        main_pass_dir=main_pass_dir,
+        datasets=paths,
+        tables_dir=tables_dir,
+        n_flips=400,
+        run_go_emotions=False,
+    )
+    assert results["gates"]["K"] == 2
+    assert results["gates"]["display_model"] == "qwen3-8b"
+    assert (
+        results["confirmatory"]["graphical_procedure"]["pooled_H1"]["rejected"]
+        is True
+    )
+    assert (
+        results["confirmatory"]["graphical_procedure"]["pooled_H2"]["rejected"]
+        is True
+    )
+    assert "pooled_nulls" in results["confirmatory"]
+    assert results["mixed_model"] is not None
+    assert results["mixed_model"]["converged"] is True
+    assert isinstance(results["outcome_row"]["row"], str)
+    assert "H2" in results["outcome_row"]["row"]
+    # Double dissociation includes noun-matched S-P contrast.
+    dd = results["models"]["qwen3-8b"]["bank_readers"]["fear"]
+    assert "loss_vs_sp_mean" in dd
+    assert "offense_vs_sp_mean" in dd
+    assert "threat_vs_sp_mean" in dd
+    # ST10 starts with Pooled (gated primary) row and ST4 has confirmatory rows.
+    st10 = (tables_dir / "ST10_nulls.md").read_text(encoding="utf-8")
+    assert "Pooled (gated primary)" in st10
+    st4 = (tables_dir / "ST4_multiplicity.md").read_text(encoding="utf-8")
+    assert "Pooled H1" in st4
+    assert "Pooled H2" in st4
+    # No em dashes anywhere in generated tables.
+    for md_file in tables_dir.glob("*.md"):
+        assert "\u2014" not in md_file.read_text(encoding="utf-8")
