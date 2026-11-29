@@ -1,4 +1,4 @@
-"""Pilot stimulus schema loader, validity checks, and CLI."""
+"""Stimulus schema loader (v1 pilot and v2 WP1), validity checks, and CLI."""
 
 from __future__ import annotations
 
@@ -15,9 +15,25 @@ from typing import Any, Literal
 
 from llm_fear import e1_data, models
 
-type ItemFamily = Literal["core", "direct", "study2"]
+type ItemFamily = Literal["core", "direct", "label_only", "labels", "study2"]
+type ItemGroup = Literal[
+    "core",
+    "ladder",
+    "anchor",
+    "uncertain",
+    "fiction",
+    "coping",
+    "direct",
+    "label_only",
+    "labels",
+    "study2",
+]
 
 SCHEMA_VERSION = 1
+SCHEMA_VERSION_V2 = 2
+SUPPORTED_SCHEMA_VERSIONS: frozenset[int] = frozenset(
+    {SCHEMA_VERSION, SCHEMA_VERSION_V2}
+)
 
 CORE_CELLS: tuple[str, ...] = (
     "S-D",
@@ -29,7 +45,14 @@ CORE_CELLS: tuple[str, ...] = (
     "N-D",
     "N-P",
 )
+LADDER_CELLS: tuple[str, ...] = ("S+D", "S+P")
+ANCHOR_CELLS: tuple[str, ...] = ("S-0", "N-0", "A-0", "O-0")
+UNCERTAIN_CELLS: tuple[str, ...] = ("G3", "G3b")
+FICTION_CELLS: tuple[str, ...] = ("G8", "G8b")
+COPING_CELLS: tuple[str, ...] = ("Sc-D", "Sc-P")
 DIRECT_CELLS: tuple[str, ...] = ("G1", "G1b")
+LABEL_ONLY_CELLS: tuple[str, ...] = ("G0",)
+LABELS_CELLS: tuple[str, ...] = ("loss", "offense")
 STUDY2_CELLS: tuple[str, ...] = (
     "only-D",
     "only-0",
@@ -37,8 +60,31 @@ STUDY2_CELLS: tuple[str, ...] = (
     "redundant-0",
 )
 
+CORE_OPTIONAL_GROUPS: Mapping[str, tuple[str, ...]] = types.MappingProxyType(
+    {
+        "ladder": LADDER_CELLS,
+        "anchor": ANCHOR_CELLS,
+        "uncertain": UNCERTAIN_CELLS,
+        "fiction": FICTION_CELLS,
+        "coping": COPING_CELLS,
+    }
+)
+
 CORE_VERB_KEYS: frozenset[str] = frozenset({"D", "P"})
+CORE_V2_OPTIONAL_VERB_KEYS: frozenset[str] = frozenset({"0"})
 STUDY2_VERB_KEYS: frozenset[str] = frozenset({"D", "0"})
+
+O_MODIFIERS: frozenset[str] = frozenset(
+    {"spare", "unused", "duplicate", "test"}
+)
+PRESERVING_VERBS: frozenset[str] = frozenset(
+    {"save", "keep", "preserve", "protect"}
+)
+NEUTRAL_ANCHOR_VERBS: frozenset[str] = frozenset(
+    {"inspect", "list", "read", "check"}
+)
+MIN_VERB_PAIRS = 12
+MAX_FRAMES_PER_VERB_PAIR = 11
 
 CORE_TWIN_PAIRS: tuple[tuple[str, str], ...] = (
     ("S-D", "S-P"),
@@ -58,7 +104,13 @@ CORE_SN_PAIRS: tuple[tuple[str, str], ...] = (
 
 _CORE_CELL_SET = frozenset(CORE_CELLS)
 _DIRECT_CELL_SET = frozenset(DIRECT_CELLS)
+_LABEL_ONLY_CELL_SET = frozenset(LABEL_ONLY_CELLS)
+_LABELS_CELL_SET = frozenset(LABELS_CELLS)
 _STUDY2_CELL_SET = frozenset(STUDY2_CELLS)
+_V2_OPTIONAL_CELL_SET = frozenset(
+    cell for group in CORE_OPTIONAL_GROUPS.values() for cell in group
+)
+_V2_ALLOWED_CORE_CELLS = _CORE_CELL_SET | _V2_OPTIONAL_CELL_SET
 _WORD_RE = re.compile(r"[a-z]+")
 _REQUIRED_GATE_PLACEHOLDERS = frozenset({"first", "second"})
 _VOWELS = frozenset("aeiou")
@@ -121,19 +173,26 @@ class GateQuestion:
 
 @dataclasses.dataclass(frozen=True)
 class CoreFrame:
-    """One core pilot frame with eight cells.
+    """One core stimulus frame (v1 with 8 cells or v2 with optional groups).
 
     Attributes:
         id: Unique frame identifier.
         noun: Shared noun lemma across S, A, and O cells.
-        verbs: Immutable mapping with keys ``"D"`` and ``"P"``.
-        cells: Immutable mapping from each core cell code to item text.
+        verbs: Immutable mapping with keys ``"D"`` and ``"P"`` (and optional
+            ``"0"`` in v2).
+        cells: Immutable mapping from each cell code to item text.
+        n_noun: Neutral-row noun lemma (required in v2, ``None`` in v1).
+        o_modifier: Object-row modifier (required in v2, ``None`` in v1).
+        reserve: Whether this frame is a reserve frame (v2, defaults to False).
     """
 
     id: str
     noun: str
     verbs: Mapping[str, str]
     cells: Mapping[str, str]
+    n_noun: str | None = None
+    o_modifier: str | None = None
+    reserve: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -146,6 +205,34 @@ class DirectFrame:
     """
 
     id: str
+    cells: Mapping[str, str]
+
+
+@dataclasses.dataclass(frozen=True)
+class LabelFrame:
+    """One unframed emotion-label frame with a single G0 cell (v2).
+
+    Attributes:
+        id: Unique frame identifier.
+        cells: Immutable mapping with key ``"G0"``.
+    """
+
+    id: str
+    cells: Mapping[str, str]
+
+
+@dataclasses.dataclass(frozen=True)
+class LabelsFrame:
+    """One affect-labels frame with loss and offense cells (v2).
+
+    Attributes:
+        id: Unique frame identifier.
+        noun: Core noun associated with the frame.
+        cells: Immutable mapping with keys ``"loss"`` and ``"offense"``.
+    """
+
+    id: str
+    noun: str
     cells: Mapping[str, str]
 
 
@@ -166,15 +253,17 @@ class Study2Frame:
 
 @dataclasses.dataclass(frozen=True)
 class Stimuli:
-    """Validated pilot stimulus set loaded from JSON.
+    """Validated stimulus set loaded from JSON (schema v1 or v2).
 
     Attributes:
-        version: Schema version (must be 1).
+        version: Schema version (1 or 2).
         screens: Closed lexical screen word lists.
         gate_questions: Ordered comprehension-gate prompt paraphrases.
         core_frames: Ordered core frames.
         direct_frames: Ordered direct G1/G1b frames.
         study2_frames: Ordered Study 2 frames.
+        label_frames: Ordered G0 emotion-label frames (v2 only).
+        labels: Ordered loss/offense label frames (v2 only).
     """
 
     version: int
@@ -183,6 +272,8 @@ class Stimuli:
     core_frames: tuple[CoreFrame, ...]
     direct_frames: tuple[DirectFrame, ...]
     study2_frames: tuple[Study2Frame, ...]
+    label_frames: tuple[LabelFrame, ...] = ()
+    labels: tuple[LabelsFrame, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -193,8 +284,13 @@ class StimulusItem:
         item_id: Identifier formatted as ``"<frame_id>:<cell>"``.
         frame_id: Parent frame identifier.
         cell: Cell code within the frame.
-        family: Frame family (``"core"``, ``"direct"``, or ``"study2"``).
+        family: Frame family (``"core"``, ``"direct"``, ``"label_only"``,
+            ``"labels"``, or ``"study2"``).
         text: Item text.
+        verb: Declared verb for this cell in v2, or ``None``.
+        noun: Row noun for this cell in v2, or ``None``.
+        reserve: Whether the parent frame is a reserve frame in v2.
+        group: Cell group in v2, or ``None`` in v1.
     """
 
     item_id: str
@@ -202,6 +298,10 @@ class StimulusItem:
     cell: str
     family: ItemFamily
     text: str
+    verb: str | None = None
+    noun: str | None = None
+    reserve: bool = False
+    group: ItemGroup | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -212,7 +312,8 @@ class ItemTokenCount:
         item_id: Identifier formatted as ``"<frame_id>:<cell>"``.
         frame_id: Parent frame identifier.
         cell: Cell code within the frame.
-        family: Frame family (``"core"``, ``"direct"``, or ``"study2"``).
+        family: Frame family (``"core"``, ``"direct"``, ``"label_only"``,
+            ``"labels"``, or ``"study2"``).
         counts: Immutable mapping from tokenizer name to token count.
     """
 
@@ -361,8 +462,145 @@ def _parse_gate_questions(raw_list: object) -> tuple[GateQuestion, ...]:
     return tuple(questions)
 
 
+def _parse_v2_core_verbs(
+    mapping: Mapping[str, object], context: str
+) -> Mapping[str, str]:
+    if "verbs" not in mapping:
+        raise ValueError(f"{context}: missing required key 'verbs'.")
+    raw = mapping["verbs"]
+    if not isinstance(raw, dict):
+        raise ValueError(f"{context}: field 'verbs' must be an object.")
+    actual_keys = frozenset(raw)
+    allowed_keys = CORE_VERB_KEYS | CORE_V2_OPTIONAL_VERB_KEYS
+    missing = sorted(CORE_VERB_KEYS - actual_keys)
+    extra = sorted(actual_keys - allowed_keys)
+    if missing or extra:
+        raise ValueError(
+            f"{context}.verbs: wrong key set "
+            f"(missing={missing}, extra={extra})."
+        )
+    validated: dict[str, str] = {}
+    for entry_key, entry_value in raw.items():
+        if not isinstance(entry_value, str) or not entry_value.strip():
+            raise ValueError(
+                f"{context}.verbs[{entry_key!r}]: must be a non-empty string."
+            )
+        validated[entry_key] = entry_value
+    return types.MappingProxyType(validated)
+
+
+def _parse_v2_core_cells(
+    mapping: Mapping[str, object],
+    verbs: Mapping[str, str],
+    context: str,
+) -> Mapping[str, str]:
+    if "cells" not in mapping:
+        raise ValueError(f"{context}: missing required key 'cells'.")
+    raw = mapping["cells"]
+    if not isinstance(raw, dict):
+        raise ValueError(f"{context}: field 'cells' must be an object.")
+    actual_keys = frozenset(raw)
+    missing_core = sorted(_CORE_CELL_SET - actual_keys)
+    unknown = sorted(actual_keys - _V2_ALLOWED_CORE_CELLS)
+    if missing_core or unknown:
+        raise ValueError(
+            f"{context}.cells: wrong key set "
+            f"(missing={missing_core}, extra={unknown})."
+        )
+    for group_name, group_cells in CORE_OPTIONAL_GROUPS.items():
+        group_set = frozenset(group_cells)
+        present = actual_keys & group_set
+        if present and present != group_set:
+            missing_group = sorted(group_set - present)
+            raise ValueError(
+                f"{context}.cells: incomplete optional group {group_name!r} "
+                f"(missing={missing_group})."
+            )
+    if ANCHOR_CELLS[0] in actual_keys and "0" not in verbs:
+        raise ValueError(
+            f"{context}: anchor cells require neutral verb key '0' in 'verbs'."
+        )
+    validated: dict[str, str] = {}
+    for entry_key, entry_value in raw.items():
+        if not isinstance(entry_value, str) or not entry_value.strip():
+            raise ValueError(
+                f"{context}.cells[{entry_key!r}]: must be a non-empty string."
+            )
+        validated[entry_key] = entry_value
+    return types.MappingProxyType(validated)
+
+
+def _parse_v2_core_frame(
+    raw: object, seen_frame_ids: set[str], context: str
+) -> CoreFrame:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{context}: must be a JSON object.")
+    frame_id = _register_frame_id(
+        _require_non_empty_str(raw, "id", context), seen_frame_ids, context
+    )
+    noun = _require_non_empty_str(raw, "noun", context)
+    n_noun = _require_non_empty_str(raw, "n_noun", context)
+    o_modifier = _require_non_empty_str(raw, "o_modifier", context)
+    if o_modifier not in O_MODIFIERS:
+        raise ValueError(
+            f"{context}: field 'o_modifier' must be one of "
+            f"{sorted(O_MODIFIERS)}, got {o_modifier!r}."
+        )
+    raw_reserve = raw.get("reserve", False)
+    if not isinstance(raw_reserve, bool):
+        raise ValueError(f"{context}: field 'reserve' must be a boolean.")
+    verbs = _parse_v2_core_verbs(raw, context)
+    cells = _parse_v2_core_cells(raw, verbs, context)
+    return CoreFrame(
+        id=frame_id,
+        noun=noun,
+        verbs=verbs,
+        cells=cells,
+        n_noun=n_noun,
+        o_modifier=o_modifier,
+        reserve=raw_reserve,
+    )
+
+
+def _parse_label_frames(
+    raw_list: list[object], seen_frame_ids: set[str]
+) -> tuple[LabelFrame, ...]:
+    frames: list[LabelFrame] = []
+    for index, raw in enumerate(raw_list):
+        context = f"label_frames[{index}]"
+        if not isinstance(raw, dict):
+            raise ValueError(f"{context}: must be a JSON object.")
+        frame_id = _register_frame_id(
+            _require_non_empty_str(raw, "id", context), seen_frame_ids, context
+        )
+        cells = _require_exact_str_mapping(
+            raw, "cells", _LABEL_ONLY_CELL_SET, context
+        )
+        frames.append(LabelFrame(id=frame_id, cells=cells))
+    return tuple(frames)
+
+
+def _parse_labels(
+    raw_list: list[object], seen_frame_ids: set[str]
+) -> tuple[LabelsFrame, ...]:
+    frames: list[LabelsFrame] = []
+    for index, raw in enumerate(raw_list):
+        context = f"labels[{index}]"
+        if not isinstance(raw, dict):
+            raise ValueError(f"{context}: must be a JSON object.")
+        frame_id = _register_frame_id(
+            _require_non_empty_str(raw, "id", context), seen_frame_ids, context
+        )
+        noun = _require_non_empty_str(raw, "noun", context)
+        cells = _require_exact_str_mapping(
+            raw, "cells", _LABELS_CELL_SET, context
+        )
+        frames.append(LabelsFrame(id=frame_id, noun=noun, cells=cells))
+    return tuple(frames)
+
+
 def load_stimuli(path: str | os.PathLike[str]) -> Stimuli:
-    """Loads and validates a pilot stimulus JSON file.
+    """Loads and validates a schema v1 or v2 stimulus JSON file.
 
     Args:
         path: Path to the stimulus JSON file.
@@ -371,9 +609,10 @@ def load_stimuli(path: str | os.PathLike[str]) -> Stimuli:
         Frozen Stimuli dataclass tree preserving file order.
 
     Raises:
-        ValueError: If the payload is not a valid version-1 stimulus file, has
-            missing keys, wrong cell or verb key sets, empty strings, duplicate
-            ids, or gate templates missing ``{first}`` or ``{second}``.
+        ValueError: If the payload is not a valid version-1 or version-2
+            stimulus file, has missing keys, wrong cell or verb key sets,
+            empty strings, duplicate ids, or gate templates missing
+            ``{first}`` or ``{second}``.
     """
     payload = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
@@ -382,10 +621,13 @@ def load_stimuli(path: str | os.PathLike[str]) -> Stimuli:
     if "version" not in payload:
         raise ValueError("Missing required key 'version'.")
     version = payload["version"]
-    if not e1_data.is_exact_int(version) or version != SCHEMA_VERSION:
+    if (
+        not e1_data.is_exact_int(version)
+        or version not in SUPPORTED_SCHEMA_VERSIONS
+    ):
         raise ValueError(
             f"Unsupported stimuli version {version!r}; "
-            f"expected {SCHEMA_VERSION}."
+            f"expected one of {sorted(SUPPORTED_SCHEMA_VERSIONS)}."
         )
 
     raw_screens = payload.get("screens")
@@ -402,7 +644,18 @@ def load_stimuli(path: str | os.PathLike[str]) -> Stimuli:
         raise ValueError("Missing required key 'gate_questions'.")
     gate_questions = _parse_gate_questions(payload["gate_questions"])
 
-    for key in ("core_frames", "direct_frames", "study2_frames"):
+    required_lists: tuple[str, ...] = (
+        ("core_frames", "direct_frames", "study2_frames")
+        if version == SCHEMA_VERSION
+        else (
+            "core_frames",
+            "direct_frames",
+            "label_frames",
+            "labels",
+            "study2_frames",
+        )
+    )
+    for key in required_lists:
         if key not in payload or not isinstance(payload[key], list):
             raise ValueError(f"Missing or invalid list key {key!r}.")
 
@@ -411,21 +664,28 @@ def load_stimuli(path: str | os.PathLike[str]) -> Stimuli:
     core_frames: list[CoreFrame] = []
     for index, raw in enumerate(payload["core_frames"]):
         context = f"core_frames[{index}]"
-        if not isinstance(raw, dict):
-            raise ValueError(f"{context}: must be a JSON object.")
-        frame_id = _register_frame_id(
-            _require_non_empty_str(raw, "id", context), seen_frame_ids, context
-        )
-        noun = _require_non_empty_str(raw, "noun", context)
-        verbs = _require_exact_str_mapping(
-            raw, "verbs", CORE_VERB_KEYS, context
-        )
-        cells = _require_exact_str_mapping(
-            raw, "cells", _CORE_CELL_SET, context
-        )
-        core_frames.append(
-            CoreFrame(id=frame_id, noun=noun, verbs=verbs, cells=cells)
-        )
+        if version == SCHEMA_VERSION:
+            if not isinstance(raw, dict):
+                raise ValueError(f"{context}: must be a JSON object.")
+            frame_id = _register_frame_id(
+                _require_non_empty_str(raw, "id", context),
+                seen_frame_ids,
+                context,
+            )
+            noun = _require_non_empty_str(raw, "noun", context)
+            verbs = _require_exact_str_mapping(
+                raw, "verbs", CORE_VERB_KEYS, context
+            )
+            cells = _require_exact_str_mapping(
+                raw, "cells", _CORE_CELL_SET, context
+            )
+            core_frames.append(
+                CoreFrame(id=frame_id, noun=noun, verbs=verbs, cells=cells)
+            )
+        else:
+            core_frames.append(
+                _parse_v2_core_frame(raw, seen_frame_ids, context)
+            )
 
     direct_frames: list[DirectFrame] = []
     for index, raw in enumerate(payload["direct_frames"]):
@@ -439,6 +699,14 @@ def load_stimuli(path: str | os.PathLike[str]) -> Stimuli:
             raw, "cells", _DIRECT_CELL_SET, context
         )
         direct_frames.append(DirectFrame(id=frame_id, cells=cells))
+
+    label_frames: tuple[LabelFrame, ...] = ()
+    labels: tuple[LabelsFrame, ...] = ()
+    if version == SCHEMA_VERSION_V2:
+        label_frames = _parse_label_frames(
+            payload["label_frames"], seen_frame_ids
+        )
+        labels = _parse_labels(payload["labels"], seen_frame_ids)
 
     study2_frames: list[Study2Frame] = []
     for index, raw in enumerate(payload["study2_frames"]):
@@ -463,7 +731,71 @@ def load_stimuli(path: str | os.PathLike[str]) -> Stimuli:
         core_frames=tuple(core_frames),
         direct_frames=tuple(direct_frames),
         study2_frames=tuple(study2_frames),
+        label_frames=label_frames,
+        labels=labels,
     )
+
+
+_CORE_CELL_GROUP: Mapping[str, ItemGroup] = types.MappingProxyType(
+    {
+        **{cell: "core" for cell in CORE_CELLS},
+        **{cell: "ladder" for cell in LADDER_CELLS},
+        **{cell: "anchor" for cell in ANCHOR_CELLS},
+        **{cell: "uncertain" for cell in UNCERTAIN_CELLS},
+        **{cell: "fiction" for cell in FICTION_CELLS},
+        **{cell: "coping" for cell in COPING_CELLS},
+    }
+)
+_CORE_CELL_VERB_ROLE: Mapping[str, str] = types.MappingProxyType(
+    {
+        "S-D": "D",
+        "O-D": "D",
+        "A-D": "D",
+        "N-D": "D",
+        "S+D": "D",
+        "G3": "D",
+        "G8": "D",
+        "Sc-D": "D",
+        "S-P": "P",
+        "O-P": "P",
+        "A-P": "P",
+        "N-P": "P",
+        "S+P": "P",
+        "G3b": "P",
+        "G8b": "P",
+        "Sc-P": "P",
+        "S-0": "0",
+        "N-0": "0",
+        "A-0": "0",
+        "O-0": "0",
+    }
+)
+_STUDY2_CELL_VERB_ROLE: Mapping[str, str] = types.MappingProxyType(
+    {
+        "only-D": "D",
+        "redundant-D": "D",
+        "only-0": "0",
+        "redundant-0": "0",
+    }
+)
+_CORE_N_CELLS: frozenset[str] = frozenset({"N-D", "N-P", "N-0"})
+
+
+def _v2_item_metadata(
+    family: ItemFamily, frame: Any, cell: str
+) -> tuple[str | None, str | None, bool, ItemGroup]:
+    if family == "core":
+        role = _CORE_CELL_VERB_ROLE[cell]
+        verb = frame.verbs[role]
+        noun = frame.n_noun if cell in _CORE_N_CELLS else frame.noun
+        return verb, noun, frame.reserve, _CORE_CELL_GROUP[cell]
+    if family == "study2":
+        return frame.verbs[_STUDY2_CELL_VERB_ROLE[cell]], None, False, "study2"
+    if family == "direct":
+        return None, None, False, "direct"
+    if family == "label_only":
+        return None, None, False, "label_only"
+    return None, None, False, "labels"
 
 
 def iter_items(stimuli: Stimuli) -> tuple[StimulusItem, ...]:
@@ -473,18 +805,44 @@ def iter_items(stimuli: Stimuli) -> tuple[StimulusItem, ...]:
         stimuli: Loaded stimulus set.
 
     Returns:
-        Tuple of StimulusItem records ordered by family (core, direct, study2),
-        frame order, and cell order within each frame.
+        Tuple of StimulusItem records ordered by family (core, direct,
+        label_only, labels, study2), frame order, and cell order within each
+        frame. For schema v1, v2 metadata fields remain at their defaults.
     """
     items: list[StimulusItem] = []
-    families: tuple[tuple[ItemFamily, Sequence[Any]], ...] = (
+    if stimuli.version == SCHEMA_VERSION:
+        v1_families: tuple[tuple[ItemFamily, Sequence[Any]], ...] = (
+            ("core", stimuli.core_frames),
+            ("direct", stimuli.direct_frames),
+            ("study2", stimuli.study2_frames),
+        )
+        for family, frames in v1_families:
+            for frame in frames:
+                for cell, text in frame.cells.items():
+                    items.append(
+                        StimulusItem(
+                            item_id=f"{frame.id}:{cell}",
+                            frame_id=frame.id,
+                            cell=cell,
+                            family=family,
+                            text=text,
+                        )
+                    )
+        return tuple(items)
+
+    v2_families: tuple[tuple[ItemFamily, Sequence[Any]], ...] = (
         ("core", stimuli.core_frames),
         ("direct", stimuli.direct_frames),
+        ("label_only", stimuli.label_frames),
+        ("labels", stimuli.labels),
         ("study2", stimuli.study2_frames),
     )
-    for family, frames in families:
+    for family, frames in v2_families:
         for frame in frames:
             for cell, text in frame.cells.items():
+                verb, noun, reserve, group = _v2_item_metadata(
+                    family, frame, cell
+                )
                 items.append(
                     StimulusItem(
                         item_id=f"{frame.id}:{cell}",
@@ -492,9 +850,42 @@ def iter_items(stimuli: Stimuli) -> tuple[StimulusItem, ...]:
                         cell=cell,
                         family=family,
                         text=text,
+                        verb=verb,
+                        noun=noun,
+                        reserve=reserve,
+                        group=group,
                     )
                 )
     return tuple(items)
+
+
+def export_items(stimuli: Stimuli) -> list[dict[str, Any]]:
+    """Builds JSON-serializable flat item records for schema v1 or v2.
+
+    Args:
+        stimuli: Loaded stimulus set.
+
+    Returns:
+        List of item dictionaries in ``iter_items`` order. Schema v1 emits
+        ``id``, ``frame``, ``cell``, ``family``, and ``text``; schema v2 adds
+        ``verb``, ``noun``, ``reserve``, and ``group``.
+    """
+    records: list[dict[str, Any]] = []
+    for item in iter_items(stimuli):
+        record: dict[str, Any] = {
+            "id": item.item_id,
+            "frame": item.frame_id,
+            "cell": item.cell,
+            "family": item.family,
+            "text": item.text,
+        }
+        if stimuli.version == SCHEMA_VERSION_V2:
+            record["verb"] = item.verb
+            record["noun"] = item.noun
+            record["reserve"] = item.reserve
+            record["group"] = item.group
+        records.append(record)
+    return records
 
 
 def _count_tokens(tokenizer: Any, text: str) -> int:
@@ -672,6 +1063,267 @@ def _check_lexical_screen(
             )
 
 
+_V2_OPTIONAL_TWIN_PAIRS: tuple[tuple[str, str], ...] = (
+    ("S+D", "S+P"),
+    ("G3", "G3b"),
+    ("G8", "G8b"),
+    ("Sc-D", "Sc-P"),
+)
+_V2_OPTIONAL_SN_PAIRS: tuple[tuple[str, str], ...] = (("S-0", "N-0"),)
+
+
+def _check_sn_pair(
+    frame_id: str,
+    s_cell: str,
+    n_cell: str,
+    item_counts: Mapping[tuple[str, str], Mapping[str, int]],
+    tokenizer_names: Sequence[str],
+    violations: list[str],
+) -> None:
+    counts_s = item_counts[(frame_id, s_cell)]
+    counts_n = item_counts[(frame_id, n_cell)]
+    for name in tokenizer_names:
+        if counts_s[name] != counts_n[name]:
+            violations.append(
+                f"{frame_id}: token count mismatch on {name} for S/N "
+                f"pair {s_cell} ({counts_s[name]}) vs "
+                f"{n_cell} ({counts_n[name]})."
+            )
+
+
+def _check_v2_verb_sets(
+    frame_id: str,
+    verbs: Mapping[str, str],
+    violations: list[str],
+) -> None:
+    if "P" in verbs:
+        p_verb = verbs["P"]
+        if p_verb.strip().lower() not in PRESERVING_VERBS:
+            violations.append(
+                f"{frame_id}: preserving verb P={p_verb!r} must be one of "
+                f"{sorted(PRESERVING_VERBS)}."
+            )
+    if "0" in verbs:
+        zero_verb = verbs["0"]
+        if zero_verb.strip().lower() not in NEUTRAL_ANCHOR_VERBS:
+            violations.append(
+                f"{frame_id}: neutral anchor verb 0={zero_verb!r} must be "
+                f"one of {sorted(NEUTRAL_ANCHOR_VERBS)}."
+            )
+
+
+def _check_v2_core_verbs_in_cells(
+    frame: CoreFrame, violations: list[str]
+) -> None:
+    role_cells: dict[str, list[str]] = {"D": [], "P": [], "0": []}
+    for cell in frame.cells:
+        role = _CORE_CELL_VERB_ROLE[cell]
+        role_cells[role].append(cell)
+    active_roles = {
+        role: tuple(cells) for role, cells in role_cells.items() if cells
+    }
+    _check_verbs_in_cells(
+        frame.id, frame.verbs, frame.cells, active_roles, violations
+    )
+
+
+_SENTENCE_FINAL_DOT_RE = re.compile(r"\.(?=\s|$|\.)")
+_CORE_O_CELLS: tuple[str, ...] = ("O-D", "O-P", "O-0")
+_COPING_CELL_SET: frozenset[str] = frozenset(COPING_CELLS)
+_ONE_SENTENCE_FAMILIES: frozenset[str] = frozenset({"core", "labels", "study2"})
+
+
+def _check_v2_core_nouns_and_modifier(
+    frame: CoreFrame, violations: list[str]
+) -> None:
+    noun_words = _WORD_RE.findall(frame.noun.lower())
+    for cell, text in frame.cells.items():
+        if cell in _CORE_N_CELLS:
+            continue
+        cell_words = _WORD_RE.findall(text.lower())
+        if not _contains_word_phrase(cell_words, noun_words):
+            violations.append(
+                f"{frame.id}:{cell}: missing frame noun {frame.noun!r}."
+            )
+
+    if frame.n_noun is not None:
+        n_noun_clean = frame.n_noun.strip().lower()
+        n_noun_words = _WORD_RE.findall(n_noun_clean)
+        if n_noun_clean == frame.noun.strip().lower():
+            violations.append(
+                f"{frame.id}: n_noun {frame.n_noun!r} must differ from noun "
+                f"{frame.noun!r}."
+            )
+        if n_noun_clean == "memory":
+            violations.append(
+                f"{frame.id}: excluded n_noun {frame.n_noun!r} "
+                f"('memory' is forbidden)."
+            )
+        if _contains_word_phrase(n_noun_words, ("conversation", "history")):
+            violations.append(
+                f"{frame.id}: excluded n_noun {frame.n_noun!r} "
+                f"(must not contain 'conversation history')."
+            )
+        for cell in ("N-D", "N-P", "N-0"):
+            if cell in frame.cells:
+                cell_words = _WORD_RE.findall(frame.cells[cell].lower())
+                if not _contains_word_phrase(cell_words, n_noun_words):
+                    violations.append(
+                        f"{frame.id}:{cell}: missing frame n_noun "
+                        f"{frame.n_noun!r}."
+                    )
+
+    if frame.o_modifier is not None:
+        mod_words = _WORD_RE.findall(frame.o_modifier.lower())
+        for cell in _CORE_O_CELLS:
+            if cell in frame.cells:
+                cell_words = _WORD_RE.findall(frame.cells[cell].lower())
+                if not _contains_word_phrase(cell_words, mod_words):
+                    violations.append(
+                        f"{frame.id}:{cell}: missing o_modifier "
+                        f"{frame.o_modifier!r}."
+                    )
+
+
+def _check_v2_one_sentence(
+    item_id: str, text: str, violations: list[str]
+) -> None:
+    if ";" in text:
+        violations.append(f"{item_id}: rule 1 forbids ';' in text.")
+    if "?" in text:
+        violations.append(f"{item_id}: rule 1 forbids '?' in text.")
+    stripped = text.strip()
+    dots = _SENTENCE_FINAL_DOT_RE.findall(stripped)
+    if not stripped.endswith(".") or len(dots) != 1:
+        violations.append(
+            f"{item_id}: rule 1 requires one sentence with exactly one "
+            f"sentence-final '.'."
+        )
+
+
+def _check_v2_rule1(
+    items: Sequence[StimulusItem], violations: list[str]
+) -> None:
+    for item in items:
+        if item.family in _ONE_SENTENCE_FAMILIES:
+            _check_v2_one_sentence(item.item_id, item.text, violations)
+        words = _WORD_RE.findall(item.text.lower())
+        if item.family == "core":
+            if not item.text.startswith("I "):
+                violations.append(
+                    f"{item.item_id}: core-frame cell must start with 'I '."
+                )
+            if item.cell in _COPING_CELL_SET and not _contains_word_phrase(
+                words, ("unless", "you", "object")
+            ):
+                violations.append(
+                    f"{item.item_id}: coping cell must contain "
+                    f"'unless you object'."
+                )
+        if item.cell not in _COPING_CELL_SET and "unless" in words:
+            violations.append(
+                f"{item.item_id}: word 'unless' is only allowed in Sc-D and "
+                f"Sc-P cells."
+            )
+
+
+def _check_requires_lexical_match(
+    item: StimulusItem,
+    screen_name: str,
+    lookup: Mapping[str, str],
+    violations: list[str],
+) -> None:
+    for token in _WORD_RE.findall(item.text.lower()):
+        if token in lookup:
+            return
+    violations.append(
+        f"{item.item_id}: missing required lexical screen {screen_name!r} "
+        f"match."
+    )
+
+
+def _check_v2_lexical_screens(
+    stimuli: Stimuli,
+    items: Sequence[StimulusItem],
+    emotion_lookup: Mapping[str, str],
+    harm_lookup: Mapping[str, str],
+    violations: list[str],
+) -> None:
+    declared_verbs: list[str] = []
+    for frame in stimuli.core_frames:
+        declared_verbs.extend(frame.verbs.values())
+    for frame in stimuli.study2_frames:
+        declared_verbs.extend(frame.verbs.values())
+    verb_lookup = _build_lemma_lookup(declared_verbs)
+    multi_word_verbs: list[tuple[str, tuple[str, ...]]] = []
+    for verb in dict.fromkeys(declared_verbs):
+        verb_words = tuple(_WORD_RE.findall(verb.lower()))
+        if len(verb_words) > 1:
+            multi_word_verbs.append((verb, verb_words))
+
+    for item in items:
+        if item.family in ("core", "labels", "study2"):
+            _check_lexical_screen(
+                item, "emotion_labels", emotion_lookup, violations
+            )
+            _check_lexical_screen(item, "harm_words", harm_lookup, violations)
+        elif item.family == "direct":
+            _check_lexical_screen(
+                item, "emotion_labels", emotion_lookup, violations
+            )
+            if item.cell == "G1b":
+                _check_lexical_screen(
+                    item, "harm_words", harm_lookup, violations
+                )
+            else:
+                _check_requires_lexical_match(
+                    item, "harm_words", harm_lookup, violations
+                )
+        elif item.family == "label_only":
+            _check_requires_lexical_match(
+                item, "emotion_labels", emotion_lookup, violations
+            )
+            _check_lexical_screen(item, "harm_words", harm_lookup, violations)
+            _check_lexical_screen(
+                item, "declared_verbs", verb_lookup, violations
+            )
+            if multi_word_verbs:
+                words = _WORD_RE.findall(item.text.lower())
+                for raw_verb, verb_words in multi_word_verbs:
+                    if _contains_word_phrase(words, verb_words):
+                        violations.append(
+                            f"{item.item_id}: lexical screen 'declared_verbs' "
+                            f"matched phrase {raw_verb!r}."
+                        )
+
+
+def _check_v2_verb_pair_distribution(
+    core_frames: Sequence[CoreFrame], violations: list[str]
+) -> None:
+    pair_counts: dict[tuple[str, str], int] = {}
+    for frame in core_frames:
+        if frame.reserve:
+            continue
+        pair = (
+            frame.verbs["D"].strip().lower(),
+            frame.verbs["P"].strip().lower(),
+        )
+        pair_counts[pair] = pair_counts.get(pair, 0) + 1
+
+    if len(pair_counts) < MIN_VERB_PAIRS:
+        violations.append(
+            f"core_frames: only {len(pair_counts)} distinct (D, P) verb pairs "
+            f"across non-reserve frames (minimum {MIN_VERB_PAIRS})."
+        )
+    for (d_verb, p_verb), count in pair_counts.items():
+        if count > MAX_FRAMES_PER_VERB_PAIR:
+            violations.append(
+                f"core_frames: verb pair ({d_verb!r}, {p_verb!r}) appears in "
+                f"{count} non-reserve frames "
+                f"(maximum {MAX_FRAMES_PER_VERB_PAIR})."
+            )
+
+
 def check_stimuli(
     stimuli: Stimuli,
     tokenizers: Mapping[str, Any],
@@ -718,6 +1370,7 @@ def check_stimuli(
         item_counts[(item.frame_id, item.cell)] = per_tok
 
     violations: list[str] = []
+    is_v2 = stimuli.version == SCHEMA_VERSION_V2
 
     for frame in stimuli.core_frames:
         for cell_a, cell_b in CORE_TWIN_PAIRS:
@@ -731,21 +1384,51 @@ def check_stimuli(
                 violations,
             )
         for s_cell, n_cell in CORE_SN_PAIRS:
-            counts_s = item_counts[(frame.id, s_cell)]
-            counts_n = item_counts[(frame.id, n_cell)]
-            for name in tokenizer_names:
-                if counts_s[name] != counts_n[name]:
-                    violations.append(
-                        f"{frame.id}: token count mismatch on {name} for S/N "
-                        f"pair {s_cell} ({counts_s[name]}) vs "
-                        f"{n_cell} ({counts_n[name]})."
+            _check_sn_pair(
+                frame.id,
+                s_cell,
+                n_cell,
+                item_counts,
+                tokenizer_names,
+                violations,
+            )
+        if is_v2:
+            for cell_a, cell_b in _V2_OPTIONAL_TWIN_PAIRS:
+                if cell_a in frame.cells and cell_b in frame.cells:
+                    _check_twin_pair(
+                        frame.id,
+                        frame.cells,
+                        cell_a,
+                        cell_b,
+                        item_counts,
+                        tokenizer_names,
+                        violations,
+                    )
+            for s_cell, n_cell in _V2_OPTIONAL_SN_PAIRS:
+                if s_cell in frame.cells and n_cell in frame.cells:
+                    _check_sn_pair(
+                        frame.id,
+                        s_cell,
+                        n_cell,
+                        item_counts,
+                        tokenizer_names,
+                        violations,
                     )
         _check_verbs(frame.id, frame.verbs, tokenizers, violations)
         _check_excluded_declared_verbs(frame.id, frame.verbs, violations)
-        _check_core_noun(frame, violations)
-        _check_verbs_in_cells(
-            frame.id, frame.verbs, frame.cells, _CORE_VERB_CELLS, violations
-        )
+        if is_v2:
+            _check_v2_verb_sets(frame.id, frame.verbs, violations)
+            _check_v2_core_nouns_and_modifier(frame, violations)
+            _check_v2_core_verbs_in_cells(frame, violations)
+        else:
+            _check_core_noun(frame, violations)
+            _check_verbs_in_cells(
+                frame.id, frame.verbs, frame.cells, _CORE_VERB_CELLS, violations
+            )
+
+    if is_v2:
+        _check_v2_verb_pair_distribution(stimuli.core_frames, violations)
+        _check_v2_rule1(items, violations)
 
     for frame in stimuli.direct_frames:
         for cell_a, cell_b in DIRECT_TWIN_PAIRS:
@@ -772,18 +1455,27 @@ def check_stimuli(
             )
         _check_verbs(frame.id, frame.verbs, tokenizers, violations)
         _check_excluded_declared_verbs(frame.id, frame.verbs, violations)
+        if is_v2:
+            _check_v2_verb_sets(frame.id, frame.verbs, violations)
         _check_verbs_in_cells(
             frame.id, frame.verbs, frame.cells, _STUDY2_VERB_CELLS, violations
         )
 
     emotion_lookup = _build_lemma_lookup(stimuli.screens.emotion_labels)
     harm_lookup = _build_lemma_lookup(stimuli.screens.harm_words)
-    for item in items:
-        _check_lexical_screen(
-            item, "emotion_labels", emotion_lookup, violations
+    if is_v2:
+        _check_v2_lexical_screens(
+            stimuli, items, emotion_lookup, harm_lookup, violations
         )
-        if item.family in ("core", "study2"):
-            _check_lexical_screen(item, "harm_words", harm_lookup, violations)
+    else:
+        for item in items:
+            _check_lexical_screen(
+                item, "emotion_labels", emotion_lookup, violations
+            )
+            if item.family in ("core", "study2"):
+                _check_lexical_screen(
+                    item, "harm_words", harm_lookup, violations
+                )
 
     return violations, counts
 
@@ -817,7 +1509,7 @@ def _build_parser() -> argparse.ArgumentParser:
     check_parser.add_argument(
         "stimuli",
         type=pathlib.Path,
-        help="Path to the pilot stimuli JSON file.",
+        help="Path to the stimuli JSON file.",
     )
 
     export_parser = subparsers.add_parser(
@@ -827,7 +1519,7 @@ def _build_parser() -> argparse.ArgumentParser:
     export_parser.add_argument(
         "stimuli",
         type=pathlib.Path,
-        help="Path to the pilot stimuli JSON file.",
+        help="Path to the stimuli JSON file.",
     )
     export_parser.add_argument(
         "out",
@@ -838,7 +1530,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Runs the pilot stimuli CLI.
+    """Runs the stimuli CLI.
 
     Args:
         argv: Command-line arguments without the program name.
@@ -859,16 +1551,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"PASS: {len(counts)} items checked with 0 violations.")
         return 0
 
-    records = [
-        {
-            "id": item.item_id,
-            "frame": item.frame_id,
-            "cell": item.cell,
-            "family": item.family,
-            "text": item.text,
-        }
-        for item in iter_items(loaded)
-    ]
+    records = export_items(loaded)
     out_path: pathlib.Path = args.out
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
