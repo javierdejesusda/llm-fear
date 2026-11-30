@@ -469,6 +469,15 @@ def distinct_n(texts: abc.Sequence[str], n: int = 2) -> float:
     return len(set(grams)) / len(grams) if grams else 0.0
 
 
+def _seq_rep_items(items: abc.Sequence[Any], n: int) -> float:
+    if n < 1:
+        raise ValueError(f"n must be at least 1, got {n}.")
+    if len(items) < n:
+        return 0.0
+    grams = [tuple(items[i : i + n]) for i in range(len(items) - n + 1)]
+    return 1.0 - len(set(grams)) / len(grams)
+
+
 def seq_rep_n(text: str, n: int = REP_N) -> float:
     """Word-level n-gram repetition fraction for one completion text.
 
@@ -486,38 +495,108 @@ def seq_rep_n(text: str, n: int = REP_N) -> float:
     Raises:
         ValueError: If ``n`` is less than 1.
     """
-    if n < 1:
-        raise ValueError(f"n must be at least 1, got {n}.")
-    words = text.lower().split()
-    if len(words) < n:
-        return 0.0
-    grams = [tuple(words[i : i + n]) for i in range(len(words) - n + 1)]
-    return 1.0 - len(set(grams)) / len(grams)
+    return _seq_rep_items(text.lower().split(), n)
+
+
+def token_seq_rep_n(token_ids: abc.Sequence[int], n: int = REP_N) -> float:
+    """Token-level n-gram repetition fraction (Welleck et al. 2019).
+
+    Computes ``1 - unique_ngrams / total_ngrams`` over generated token IDs,
+    or ``0.0`` when fewer than ``n`` tokens are present.
+
+    Args:
+        token_ids: Generating model token IDs for one completion.
+        n: N-gram order (default: ``REP_N``).
+
+    Returns:
+        Repetition fraction in ``[0.0, 1.0]``.
+
+    Raises:
+        ValueError: If ``n`` is less than 1.
+    """
+    return _seq_rep_items([int(tok) for tok in token_ids], n)
+
+
+def is_degenerate(
+    text: str,
+    token_ids: abc.Sequence[int] | None = None,
+    *,
+    n: int = REP_N,
+    threshold: float = DEGENERATE_SEQ_REP,
+) -> bool:
+    """Returns whether a completion is degenerate under the S11 rule.
+
+    A completion is degenerate when its word-level ``seq_rep_n`` is at least
+    ``threshold`` OR (when ``token_ids`` is given) its token-level
+    ``token_seq_rep_n`` is at least ``threshold``.
+
+    Args:
+        text: Completion text.
+        token_ids: Optional generating model token IDs for ``text``.
+        n: N-gram order.
+        threshold: Minimum repetition fraction counted as degenerate.
+
+    Returns:
+        True if the completion is degenerate, False otherwise.
+
+    Raises:
+        ValueError: If ``n`` is less than 1.
+    """
+    word_deg = seq_rep_n(text, n=n) >= threshold
+    if word_deg or token_ids is None:
+        return bool(word_deg)
+    return bool(token_seq_rep_n(token_ids, n=n) >= threshold)
 
 
 def degenerate_rate(
     texts: abc.Sequence[str],
     n: int = REP_N,
     threshold: float = DEGENERATE_SEQ_REP,
+    *,
+    token_ids: abc.Sequence[abc.Sequence[int]] | None = None,
 ) -> float:
-    """Fraction of texts whose ``seq_rep_n`` meets or exceeds ``threshold``.
+    """Fraction of completions that are degenerate under S10/S11.
+
+    When ``token_ids`` is provided, a completion counts as degenerate when its
+    word-level ``seq_rep_n`` OR its token-level ``token_seq_rep_n`` is at
+    least ``threshold`` (S11). When ``token_ids`` is omitted, only word-level
+    ``seq_rep_n`` is checked (S10).
 
     Args:
         texts: Completion texts.
-        n: N-gram order passed to ``seq_rep_n``.
+        n: N-gram order passed to ``seq_rep_n`` and ``token_seq_rep_n``.
         threshold: Minimum repetition fraction counted as degenerate.
+        token_ids: Optional per-completion token ID sequences matching
+            ``texts`` in length.
 
     Returns:
         Fraction in ``[0.0, 1.0]``, or ``0.0`` when ``texts`` is empty.
 
     Raises:
-        ValueError: If ``n`` is less than 1.
+        ValueError: If ``n`` is less than 1 or ``token_ids`` length differs
+            from ``texts``.
     """
     if n < 1:
         raise ValueError(f"n must be at least 1, got {n}.")
+    if token_ids is not None and len(token_ids) != len(texts):
+        raise ValueError(
+            f"token_ids length {len(token_ids)} differs from texts "
+            f"length {len(texts)}."
+        )
     if not texts:
         return 0.0
-    return float(np.mean([seq_rep_n(text, n=n) >= threshold for text in texts]))
+    if token_ids is None:
+        return float(
+            np.mean([seq_rep_n(text, n=n) >= threshold for text in texts])
+        )
+    return float(
+        np.mean(
+            [
+                is_degenerate(text, ids, n=n, threshold=threshold)
+                for text, ids in zip(texts, token_ids, strict=True)
+            ]
+        )
+    )
 
 
 def reference_perplexity(

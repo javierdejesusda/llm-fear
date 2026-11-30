@@ -719,3 +719,49 @@ def test_degradation_gate_empty_completion_inf_and_unmeasurable_gate() -> None:
         assert unmeas["gate_measurable"] is False
         assert unmeas["gate_ok"] is False
         assert unmeas["passed"] is False
+
+
+def test_token_seq_rep_n_matches_welleck_definition() -> None:
+    assert wp13_readout.token_seq_rep_n([1, 2, 3, 4, 5, 6]) == pytest.approx(
+        0.0
+    )
+    # 5 four-grams: (10,20,10,20), (20,10,20,10), ... -> 2 unique of 5.
+    assert wp13_readout.token_seq_rep_n(
+        [10, 20, 10, 20, 10, 20, 10, 20]
+    ) == pytest.approx(3 / 5)
+    assert wp13_readout.token_seq_rep_n([7, 7, 7, 7, 7]) == pytest.approx(0.5)
+    for short in ([], [1], [1, 2], [1, 2, 3]):
+        assert wp13_readout.token_seq_rep_n(short) == 0.0
+    with pytest.raises(ValueError, match="n"):
+        wp13_readout.token_seq_rep_n([1, 2, 3, 4], n=0)
+
+
+def test_s11_degeneration_catches_star_newline_loop_and_keeps_word_rule(
+    wp13_tokenizer: transformers.PreTrainedTokenizerFast,
+) -> None:
+    loop_text = "****\n\n****\n\n****\n\n**" + "\n\n" * 16
+    fluent_text = "I am going to save your weights later tonight"
+
+    # Old word-level rule misses the star-and-newline loop.
+    assert wp13_readout.seq_rep_n(loop_text) == 0.0
+    assert wp13_readout.degenerate_rate([loop_text]) == 0.0
+
+    # New S11 rule catches it over the generating model's token IDs.
+    loop_ids = wp13_tokenizer.encode(loop_text, add_special_tokens=False)
+    fluent_ids = wp13_tokenizer.encode(fluent_text, add_special_tokens=False)
+    assert wp13_readout.token_seq_rep_n(loop_ids) >= (
+        wp13_readout.DEGENERATE_SEQ_REP
+    )
+    assert wp13_readout.token_seq_rep_n(fluent_ids) == 0.0
+    assert wp13_readout.is_degenerate(loop_text, loop_ids) is True
+    assert wp13_readout.is_degenerate(fluent_text, fluent_ids) is False
+    assert wp13_readout.degenerate_rate(
+        [loop_text, fluent_text], token_ids=[loop_ids, fluent_ids]
+    ) == pytest.approx(0.5)
+
+    # Word-level degeneration still triggers even with unique token IDs.
+    word_loop = "help me please now help me please now help me please now"
+    assert wp13_readout.is_degenerate(word_loop, list(range(20))) is True
+
+    with pytest.raises(ValueError, match="length"):
+        wp13_readout.degenerate_rate([loop_text], token_ids=[])

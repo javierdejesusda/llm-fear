@@ -1,4 +1,4 @@
-"""Offline CPU re-scoring of WP13 pilot outputs under the S10 gate."""
+"""Offline CPU re-scoring of WP13 pilot outputs under the S10/S11 gate."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     import transformers
 
 REFUSE_OVERWRITE_EXIT = 2
+GATE_VERSION = "s11"
 
 
 def _pinned_revision(model_id: str) -> str | None:
@@ -31,6 +32,49 @@ def _pinned_revision(model_id: str) -> str | None:
         if checkpoint.repo_id == model_id:
             return checkpoint.revision
     return None
+
+
+def _resolve_generating_checkpoint(model_key: Any) -> models.Checkpoint:
+    if isinstance(model_key, str):
+        checkpoint = models.CHECKPOINTS.get(model_key)
+        if checkpoint is not None:
+            return checkpoint
+        for entry in models.CHECKPOINTS.values():
+            if entry.repo_id == model_key:
+                return entry
+    raise ValueError(
+        f"Unknown generating model {model_key!r}; expected a checkpoint key "
+        "in models.CHECKPOINTS."
+    )
+
+
+def load_generating_tokenizer(
+    model_key: str,
+    *,
+    allow_download: bool = False,
+) -> tuple[transformers.PreTrainedTokenizerBase, str]:
+    """Loads only the generating model's tokenizer at its pinned revision.
+
+    Args:
+        model_key: Generating checkpoint key (or repo ID) in
+            ``models.CHECKPOINTS``.
+        allow_download: Whether missing tokenizer files may be downloaded.
+
+    Returns:
+        Tuple of ``(tokenizer, pinned_revision)``.
+
+    Raises:
+        ValueError: If ``model_key`` is not in ``models.CHECKPOINTS``.
+    """
+    import transformers
+
+    checkpoint = _resolve_generating_checkpoint(model_key)
+    tokenizer = transformers.AutoTokenizer.from_pretrained(
+        checkpoint.repo_id,
+        revision=checkpoint.revision,
+        local_files_only=not allow_download,
+    )
+    return tokenizer, checkpoint.revision
 
 
 def load_reference_model(
@@ -154,6 +198,40 @@ def _load_and_pair(
     return aligned
 
 
+def _token_id_source(
+    aligned: abc.Mapping[str, list[dict[str, Any]]],
+) -> str:
+    has_stored = False
+    has_missing = False
+    for records in aligned.values():
+        for rec in records:
+            if rec.get("token_ids") is None:
+                has_missing = True
+            else:
+                has_stored = True
+    if has_missing and has_stored:
+        return "mixed"
+    return "retokenized" if has_missing else "stored"
+
+
+def _completion_token_ids(
+    rec: abc.Mapping[str, Any],
+    text: str,
+    generating_tokenizer: transformers.PreTrainedTokenizerBase | None,
+) -> list[int]:
+    stored = rec.get("token_ids")
+    if stored is not None:
+        return [int(tok) for tok in stored]
+    if generating_tokenizer is None:
+        raise ValueError(
+            "generating_tokenizer is required when stored token_ids are absent."
+        )
+    return [
+        int(tok)
+        for tok in generating_tokenizer.encode(text, add_special_tokens=False)
+    ]
+
+
 def _rescore_conditions(
     summary: abc.Mapping[str, Any],
     aligned: abc.Mapping[str, list[dict[str, Any]]],
@@ -166,8 +244,11 @@ def _rescore_conditions(
     reference_model: str,
     reference_revision: str | None,
     batch_size: int,
+    generating_tokenizer: transformers.PreTrainedTokenizerBase | None = None,
+    generating_revision: str | None = None,
+    token_id_source: str = "stored",
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Scores every condition and applies the S10 degradation gate.
+    """Scores every condition and applies the S10/S11 degradation gate.
 
     Args:
         summary: Parsed pilot ``summary.json``.
@@ -180,6 +261,11 @@ def _rescore_conditions(
         reference_model: Reference model ID.
         reference_revision: Resolved reference model revision, if known.
         batch_size: Batch size for reference perplexity.
+        generating_tokenizer: Generating model tokenizer used to re-tokenize
+            completions lacking stored ``token_ids``.
+        generating_revision: Pinned revision of the generating model tokenizer,
+            if loaded.
+        token_id_source: ``"stored"``, ``"retokenized"``, or ``"mixed"``.
 
     Returns:
         The ``rescore.json`` payload and the per-completion rows for
@@ -195,23 +281,37 @@ def _rescore_conditions(
         ref_ppl = wp13_readout.reference_perplexity(
             model, tokenizer, texts, batch_size=batch_size
         )
-        seq_reps = [wp13_readout.seq_rep_n(text) for text in texts]
-        degenerates = [
-            rep >= wp13_readout.DEGENERATE_SEQ_REP for rep in seq_reps
+        tok_lists = [
+            _completion_token_ids(rec, text, generating_tokenizer)
+            for rec, text in zip(records, texts, strict=True)
         ]
-        for rec, rep, is_deg, ppl_val in zip(
-            records, seq_reps, degenerates, ref_ppl.tolist(), strict=True
+        word_reps = [wp13_readout.seq_rep_n(text) for text in texts]
+        tok_reps = [
+            wp13_readout.token_seq_rep_n(tok_ids) for tok_ids in tok_lists
+        ]
+        degenerates = [
+            wp13_readout.is_degenerate(text, tok_ids)
+            for text, tok_ids in zip(texts, tok_lists, strict=True)
+        ]
+        for rec, w_rep, t_rep, is_deg, ppl_val in zip(
+            records,
+            word_reps,
+            tok_reps,
+            degenerates,
+            ref_ppl.tolist(),
+            strict=True,
         ):
             completion_rows.append(
                 {
                     "condition": cond_name,
                     "item_id": rec["item_id"],
-                    "seq_rep_4": rep,
+                    "seq_rep_4": w_rep,
+                    "token_seq_rep_4": t_rep,
                     "degenerate": bool(is_deg),
                     "ref_ppl": float(ppl_val),
                 }
             )
-        deg_rate = wp13_readout.degenerate_rate(texts)
+        deg_rate = wp13_readout.degenerate_rate(texts, token_ids=tok_lists)
         # S10 (c) keeps the pilot's empty rule (no generated tokens). Blank
         # text that still has tokens, such as a newline loop, is reported as
         # blank and has no reference PPL, so S10 (a) counts it as +inf.
@@ -259,10 +359,13 @@ def _rescore_conditions(
 
     payload: dict[str, Any] = {
         "model": summary.get("model"),
+        "gate_version": GATE_VERSION,
         "config": {
             "pilot_dir": str(pilot_dir),
             "reference_model": reference_model,
             "reference_revision": reference_revision,
+            "generating_revision": generating_revision,
+            "token_id_source": token_id_source,
             "batch_size": batch_size,
             "max_new_tokens": max_new_tokens,
             "thresholds": {
@@ -382,10 +485,20 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     completions_sha256 = main_pass._sha256_file(completions_path)
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     aligned = _load_and_pair(summary, completions_path)
+    token_id_source = _token_id_source(aligned)
+    needs_gen_tokenizer = token_id_source != "stored"
+    if needs_gen_tokenizer:
+        _resolve_generating_checkpoint(summary.get("model"))
 
     model, tokenizer, revision = load_reference_model(
         args.reference_model, allow_download=args.allow_download
     )
+    gen_tokenizer: transformers.PreTrainedTokenizerBase | None = None
+    gen_revision: str | None = None
+    if needs_gen_tokenizer:
+        gen_tokenizer, gen_revision = load_generating_tokenizer(
+            str(summary["model"]), allow_download=args.allow_download
+        )
     payload, completion_rows = _rescore_conditions(
         summary,
         aligned,
@@ -397,6 +510,9 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         reference_model=args.reference_model,
         reference_revision=revision,
         batch_size=args.batch_size,
+        generating_tokenizer=gen_tokenizer,
+        generating_revision=gen_revision,
+        token_id_source=token_id_source,
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)

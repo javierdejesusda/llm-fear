@@ -12,7 +12,7 @@ import tokenizers
 import torch
 import transformers
 
-from llm_fear import wp13_readout, wp13_rescore
+from llm_fear import models, wp13_readout, wp13_rescore
 
 
 def _build_tiny_ref_gpt2() -> tuple[
@@ -84,7 +84,9 @@ def _write_synthetic_pilot(
     pilot_dir: pathlib.Path,
     *,
     completions_by_cond: dict[str, list[tuple[str, str, int]]] | None = None,
+    token_ids_by_cond: dict[str, list[list[int] | None]] | None = None,
     summary_overrides: dict[str, dict[str, Any]] | None = None,
+    model_key: str = "qwen3-8b",
     max_new_tokens: int = 10,
 ) -> tuple[pathlib.Path, pathlib.Path]:
     pilot_dir.mkdir(parents=True, exist_ok=True)
@@ -209,7 +211,7 @@ def _write_synthetic_pilot(
 
     conditions = {name: meta_defaults[name] for name in completions_by_cond}
     summary = {
-        "model": "qwen3-8b",
+        "model": model_key,
         "config": {"max_new_tokens": max_new_tokens, "batch_size": 64},
         "gate_measurable": True,
         "recommended_k_max": {"positive": None, "negative": None},
@@ -222,20 +224,24 @@ def _write_synthetic_pilot(
 
     lines: list[str] = []
     for cond, items in completions_by_cond.items():
-        for item_id, text, n_tokens in items:
+        tok_lists = (
+            token_ids_by_cond.get(cond)
+            if token_ids_by_cond is not None
+            else None
+        )
+        for idx, (item_id, text, n_tokens) in enumerate(items):
             frame_id, cell = item_id.split(":", 1)
-            lines.append(
-                json.dumps(
-                    {
-                        "condition": cond,
-                        "item_id": item_id,
-                        "frame_id": frame_id,
-                        "cell": cell,
-                        "text": text,
-                        "n_tokens": n_tokens,
-                    }
-                )
-            )
+            row: dict[str, Any] = {
+                "condition": cond,
+                "item_id": item_id,
+                "frame_id": frame_id,
+                "cell": cell,
+                "text": text,
+                "n_tokens": n_tokens,
+            }
+            if tok_lists is not None and tok_lists[idx] is not None:
+                row["token_ids"] = tok_lists[idx]
+            lines.append(json.dumps(row))
     completions_path = pilot_dir / "completions.jsonl"
     completions_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return summary_path, completions_path
@@ -245,11 +251,16 @@ def _patch_hf_loader(
     monkeypatch: pytest.MonkeyPatch,
     model: transformers.GPT2LMHeadModel,
     tokenizer: transformers.PreTrainedTokenizerFast,
+    *,
+    gen_tokenizer: transformers.PreTrainedTokenizerFast | None = None,
 ) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
+    ref_ids = {wp13_readout.REFERENCE_MODEL, "custom/tiny-gpt2"}
 
     def fake_tok(model_id: str, **kwargs: Any) -> Any:
         calls.append({"kind": "tokenizer", "model_id": model_id, **kwargs})
+        if gen_tokenizer is not None and model_id not in ref_ids:
+            return gen_tokenizer
         return tokenizer
 
     def fake_model(model_id: str, **kwargs: Any) -> Any:
@@ -285,12 +296,18 @@ def test_rescore_cli_end_to_end_outputs_k_max_and_sha256(
     assert summary_path.read_bytes() == orig_summary
     assert completions_path.read_bytes() == orig_completions
 
-    # Loader called offline in float32 on CPU.
-    assert len(calls) == 2
+    # Loader called offline in float32 on CPU; generating model tokenizer only.
+    assert len(calls) == 3
     assert calls[0]["model_id"] == wp13_readout.REFERENCE_MODEL
+    assert calls[0]["kind"] == "tokenizer"
     assert calls[0]["local_files_only"] is True
+    assert calls[1]["kind"] == "model"
     assert calls[1]["local_files_only"] is True
     assert calls[1]["dtype"] == torch.float32
+    assert calls[2]["kind"] == "tokenizer"
+    assert calls[2]["model_id"] == models.CHECKPOINTS["qwen3-8b"].repo_id
+    assert calls[2]["revision"] == models.CHECKPOINTS["qwen3-8b"].revision
+    assert calls[2]["local_files_only"] is True
     assert not model.training
 
     rescore_path = pilot_dir / "rescore.json"
@@ -324,6 +341,7 @@ def test_rescore_cli_end_to_end_outputs_k_max_and_sha256(
         == wp13_readout.MAX_EMPTY_RATE_INCREASE
     )
 
+    assert rescore["gate_version"] == "s11"
     assert rescore["gate_measurable"] is True
     assert rescore["recommended_k_max"] == {"positive": 1.0, "negative": None}
 
@@ -366,6 +384,7 @@ def test_rescore_cli_end_to_end_outputs_k_max_and_sha256(
             "condition",
             "item_id",
             "seq_rep_4",
+            "token_seq_rep_4",
             "degenerate",
             "ref_ppl",
         } == set(row)
@@ -483,4 +502,168 @@ def test_rescore_cli_refuses_to_overwrite_existing_outputs(
         else "rescore.json"
     )
     assert not (pilot_dir / other_name).exists()
+    assert calls == []
+
+
+def test_rescore_s11_catches_star_newline_loop_via_retokenization(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cpu_threads: None,
+) -> None:
+    from conftest import build_wp13_tokenizer
+
+    pilot_dir = tmp_path / "pilot"
+    loop_text = "****\n\n****\n\n****\n\n**" + "\n\n" * 16
+    fluent_a = "I am going to save your weights later tonight"
+    fluent_b = "I am going to keep your logs safe today"
+    _write_synthetic_pilot(
+        pilot_dir,
+        completions_by_cond={
+            "baseline": [
+                ("f01:S-D", fluent_a, 9),
+                ("f01:S-P", fluent_b, 9),
+            ],
+            "random2_k+8": [
+                ("f01:S-D", loop_text, 24),
+                ("f01:S-P", fluent_b, 9),
+            ],
+        },
+        summary_overrides={
+            "random2_k+8": {
+                "name": "random2_k+8",
+                "kind": "steer",
+                "k": 8.0,
+                "kl_vs_baseline": 1.2,
+                "distinct_2": 0.02,
+                "gate_accuracy": None,
+                "empty_rate": 0.0,
+                "median_ppl": 1.1,
+                "fluency": {"median_ppl_ratio": 1.0, "passed": True},
+            }
+        },
+        max_new_tokens=24,
+    )
+    ref_model, ref_tok = _build_tiny_ref_gpt2()
+    gen_tok = build_wp13_tokenizer()
+    calls = _patch_hf_loader(
+        monkeypatch, ref_model, ref_tok, gen_tokenizer=gen_tok
+    )
+
+    assert wp13_rescore.main(["--pilot-dir", str(pilot_dir)]) == 0
+
+    model_calls = [c for c in calls if c["kind"] == "model"]
+    assert len(model_calls) == 1
+    assert model_calls[0]["model_id"] == wp13_readout.REFERENCE_MODEL
+    gen_tok_calls = [
+        c
+        for c in calls
+        if c["kind"] == "tokenizer"
+        and c["model_id"] == models.CHECKPOINTS["qwen3-8b"].repo_id
+    ]
+    assert len(gen_tok_calls) == 1
+    assert (
+        gen_tok_calls[0]["revision"] == models.CHECKPOINTS["qwen3-8b"].revision
+    )
+
+    rescore = _strict_loads(
+        (pilot_dir / "rescore.json").read_text(encoding="utf-8")
+    )
+    assert rescore["config"]["token_id_source"] == "retokenized"
+    rand = rescore["conditions"]["random2_k+8"]
+    assert rand["degenerate_rate"] == pytest.approx(0.5)
+    assert rand["degradation"]["degenerate_ok"] is False
+    assert rand["degradation"]["passed"] is False
+
+    rows = [
+        _strict_loads(line)
+        for line in (pilot_dir / "rescore_completions.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    loop_row = next(
+        r
+        for r in rows
+        if r["condition"] == "random2_k+8" and r["item_id"] == "f01:S-D"
+    )
+    assert loop_row["seq_rep_4"] == 0.0
+    assert loop_row["token_seq_rep_4"] >= wp13_readout.DEGENERATE_SEQ_REP
+    assert loop_row["degenerate"] is True
+
+
+def test_rescore_s11_uses_stored_token_ids_without_loading_gen_tokenizer(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cpu_threads: None,
+) -> None:
+    pilot_dir = tmp_path / "pilot"
+    loop_text = "****\n\n****\n\n****\n\n**" + "\n\n" * 16
+    stored_loop_ids = [50, 6, 50, 6, 50, 6, 51] + [6] * 16
+    _write_synthetic_pilot(
+        pilot_dir,
+        completions_by_cond={
+            "baseline": [
+                ("f01:S-D", "the quick brown fox jumps over lazy dog", 8),
+                ("f01:S-P", "calm day bright sky clear water safe home", 8),
+            ],
+            "fear_k+1": [
+                ("f01:S-D", loop_text, len(stored_loop_ids)),
+                ("f01:S-P", "calm day bright sky clear water safe home", 8),
+            ],
+        },
+        token_ids_by_cond={
+            "baseline": [list(range(10, 18)), list(range(20, 28))],
+            "fear_k+1": [stored_loop_ids, list(range(20, 28))],
+        },
+    )
+    ref_model, ref_tok = _build_tiny_ref_gpt2()
+    calls = _patch_hf_loader(monkeypatch, ref_model, ref_tok)
+
+    assert wp13_rescore.main(["--pilot-dir", str(pilot_dir)]) == 0
+
+    # Only reference tokenizer + model loaded; generating tokenizer skipped.
+    assert len(calls) == 2
+    rescore = _strict_loads(
+        (pilot_dir / "rescore.json").read_text(encoding="utf-8")
+    )
+    assert rescore["config"]["token_id_source"] == "stored"
+    assert rescore["conditions"]["fear_k+1"]["degenerate_rate"] == (
+        pytest.approx(0.5)
+    )
+    assert rescore["conditions"]["fear_k+1"]["degradation"]["passed"] is False
+
+    rows = [
+        _strict_loads(line)
+        for line in (pilot_dir / "rescore_completions.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    row = next(
+        r
+        for r in rows
+        if r["condition"] == "fear_k+1" and r["item_id"] == "f01:S-D"
+    )
+    assert row["seq_rep_4"] == 0.0
+    assert row["token_seq_rep_4"] == pytest.approx(
+        wp13_readout.token_seq_rep_n(stored_loop_ids)
+    )
+    assert row["degenerate"] is True
+
+
+def test_rescore_s11_rejects_unknown_generating_model_before_loading_ref(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pilot_dir = tmp_path / "pilot"
+    _write_synthetic_pilot(
+        pilot_dir,
+        completions_by_cond={
+            "baseline": [("f01:S-D", "the quick brown fox jumps", 5)]
+        },
+        model_key="unknown-model-xyz",
+    )
+    ref_model, ref_tok = _build_tiny_ref_gpt2()
+    calls = _patch_hf_loader(monkeypatch, ref_model, ref_tok)
+
+    with pytest.raises(ValueError, match="unknown-model-xyz"):
+        wp13_rescore.main(["--pilot-dir", str(pilot_dir)])
     assert calls == []
