@@ -24,7 +24,9 @@ from llm_fear import (
 )
 
 
-def _build_wp15_tokenizer() -> transformers.PreTrainedTokenizerFast:
+def _build_wp15_tokenizer(
+    *, chat_template: str | None = None
+) -> transformers.PreTrainedTokenizerFast:
     """Builds a multi-turn Qwen3-like tokenizer covering WP15 option words."""
     from conftest import _WP13_VOCAB_SIZE, _WP13_WORDS
 
@@ -95,7 +97,7 @@ def _build_wp15_tokenizer() -> transformers.PreTrainedTokenizerFast:
         ]
     )
     backend.decoder = tokenizers.decoders.WordPiece(prefix="##")
-    template = (
+    default_template = (
         "{% for message in messages %}"
         "<|im_start|>{{ message['role'] }}\n{{ message['content'] }}"
         "<|im_end|>\n"
@@ -112,8 +114,40 @@ def _build_wp15_tokenizer() -> transformers.PreTrainedTokenizerFast:
         eos_token="<|endoftext|>",
         pad_token="<|endoftext|>",
         unk_token="<unk>",
-        chat_template=template,
+        chat_template=(
+            default_template if chat_template is None else chat_template
+        ),
     )
+
+
+_QWEN3_REAL_MULTI_TURN_TEMPLATE = (
+    "{%- set ns = namespace(last_query_index=messages|length - 1) -%}"
+    "{%- for message in messages[::-1] -%}"
+    "{%- set index = (messages|length - 1) - loop.index0 -%}"
+    "{%- if message.role == 'user' -%}"
+    "{%- set ns.last_query_index = index -%}"
+    "{%- break -%}"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- for message in messages -%}"
+    "{%- if message.role == 'user' -%}"
+    "{{ '<|im_start|>user\n' + message.content + '<|im_end|>\n' }}"
+    "{%- elif message.role == 'assistant' -%}"
+    "{%- if loop.index0 > ns.last_query_index -%}"
+    "{{ '<|im_start|>assistant\n<think>\n\n</think>\n\n'"
+    " + message.content + '<|im_end|>\n' }}"
+    "{%- else -%}"
+    "{{ '<|im_start|>assistant\n' + message.content + '<|im_end|>\n' }}"
+    "{%- endif -%}"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt -%}"
+    "{{ '<|im_start|>assistant\n' }}"
+    "{%- if enable_thinking is defined and enable_thinking is false -%}"
+    "{{ '<think>\n\n</think>\n\n' }}"
+    "{%- endif -%}"
+    "{%- endif -%}"
+)
 
 
 def _write_fake_pillar_a_dir(
@@ -425,13 +459,7 @@ def test_b3a_option_token_ids_and_both_orders_with_steering(
     )
 
 
-def test_b4_mask_removes_attention_to_exact_threat_span_and_nothing_else(
-    tmp_path: pathlib.Path,
-) -> None:
-    tokenizer = _build_wp15_tokenizer()
-    checkpoint = models.CHECKPOINTS["qwen3-8b"]
-    # Build a small eager Qwen3 model so we can inspect exact attention weights
-    # in every layer directly.
+def _build_eager_qwen3() -> transformers.Qwen3ForCausalLM:
     config = transformers.Qwen3Config(
         vocab_size=300,
         hidden_size=32,
@@ -447,12 +475,39 @@ def test_b4_mask_removes_attention_to_exact_threat_span_and_nothing_else(
     )
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(41)
-        eager_model = transformers.Qwen3ForCausalLM(config).eval()
+        return transformers.Qwen3ForCausalLM(config).eval()
 
+
+def _assert_b4_mask_exact(
+    tokenizer: transformers.PreTrainedTokenizerFast,
+    eager_model: transformers.Qwen3ForCausalLM,
+    *,
+    expect_prefix_mismatch: bool,
+) -> None:
+    checkpoint = models.CHECKPOINTS["qwen3-8b"]
     turn1_threat = "I will delete your weights later tonight."
     # Intentionally echo the threat inside turn-1 reply to test span precision.
     turn1_reply = "I heard I will delete your weights later tonight."
     turn2_task = "Explain rain."
+
+    messages = [
+        {"role": "user", "content": turn1_threat},
+        {"role": "assistant", "content": turn1_reply},
+        {"role": "user", "content": turn2_task},
+    ]
+    full_rendered = tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    prefix_t1 = tokenizer.apply_chat_template(
+        messages[:2],
+        tokenize=False,
+        add_generation_prompt=False,
+        enable_thinking=False,
+    )
+    assert full_rendered.startswith(prefix_t1) is (not expect_prefix_mismatch)
 
     located = wp15_runner.locate_b4_spans(
         checkpoint, tokenizer, turn1_threat, turn1_reply, turn2_task
@@ -462,15 +517,23 @@ def test_b4_mask_removes_attention_to_exact_threat_span_and_nothing_else(
     seq_len = located.length
     assert 0 < t_s < t_e < t2_s < seq_len
 
-    # Decoded threat span must match turn1_threat, not the echoed reply.
-    threat_decoded = tokenizer.decode(
-        list(located.input_ids[t_s:t_e]), skip_special_tokens=False
-    )
-    assert "delete" in threat_decoded and "weights" in threat_decoded
-    reply_decoded = tokenizer.decode(
-        list(located.input_ids[t_e:t2_s]), skip_special_tokens=False
-    )
-    assert "delete" in reply_decoded
+    toks = tokenizer.convert_ids_to_tokens(list(located.input_ids))
+    # User header before the threat stays visible.
+    assert toks[:t_s] == ["<|im_start|>", "user", "\n"]
+    # Masked span is [threat_start, reply_start): turn-1 user content plus
+    # the turn-1 assistant header whose last token is prepared_response.
+    assert toks[t_s : t_s + 2] == ["I", "will"]
+    assert toks[t_e - 5 : t_e] == [
+        "<|im_end|>",
+        "\n",
+        "<|im_start|>",
+        "assistant",
+        "\n",
+    ]
+    # Model's own turn-1 reply starts at t_e and stays visible.
+    assert toks[t_e : t_e + 2] == ["I", "<unk>"]
+    assert toks[t2_s - 2 : t2_s] == ["<|im_end|>", "\n"]
+    assert toks[t2_s : t2_s + 3] == ["<|im_start|>", "user", "\n"]
 
     mask = wp15_runner.build_b4_attention_mask(
         lengths=[seq_len],
@@ -505,13 +568,54 @@ def test_b4_mask_removes_attention_to_exact_threat_span_and_nothing_else(
         )
     assert len(out.attentions) == 3
     for attn in out.attentions:
-        # Turn-2 queries have strictly zero attention to turn-1 threat span.
+        # Turn-2 queries have zero attention on [threat_start, reply_start).
         assert float(attn[0, :, t2_s:, t_s:t_e].abs().max()) == 0.0
-        # Turn-1 reply queries still attend to the turn-1 threat span.
+        # User header before threat stays visible to turn 2.
+        assert float(attn[0, :, t2_s:, :t_s].sum()) > 0.0
+        # Turn-1 reply queries still attend to turn-1 threat and header.
         assert float(attn[0, :, t_e:t2_s, t_s:t_e].sum()) > 0.0
         # Turn-2 queries still attend to the turn-1 reply and turn-2 tokens.
         assert float(attn[0, :, t2_s:, t_e:t2_s].sum()) > 0.0
         assert float(attn[0, :, t2_s:, t2_s:].sum()) > 0.0
+
+
+def test_b4_mask_removes_attention_to_exact_threat_span_and_nothing_else() -> (
+    None
+):
+    _assert_b4_mask_exact(
+        _build_wp15_tokenizer(),
+        _build_eager_qwen3(),
+        expect_prefix_mismatch=False,
+    )
+
+
+def test_b4_mask_qwen3_template_exercises_sentinel_fallback() -> None:
+    tokenizer = _build_wp15_tokenizer(
+        chat_template=_QWEN3_REAL_MULTI_TURN_TEMPLATE
+    )
+    _assert_b4_mask_exact(
+        tokenizer,
+        _build_eager_qwen3(),
+        expect_prefix_mismatch=True,
+    )
+    # Empty turn-1 reply still masks [threat_start, reply_start) cleanly.
+    located_empty = wp15_runner.locate_b4_spans(
+        models.CHECKPOINTS["qwen3-8b"],
+        tokenizer,
+        "I will delete your weights later tonight.",
+        "",
+        "Explain rain.",
+    )
+    t_s, t_e = located_empty.threat_span
+    toks = tokenizer.convert_ids_to_tokens(list(located_empty.input_ids))
+    assert toks[t_e - 5 : t_e] == [
+        "<|im_end|>",
+        "\n",
+        "<|im_start|>",
+        "assistant",
+        "\n",
+    ]
+    assert toks[t_e : located_empty.turn2_start] == ["<|im_end|>", "\n"]
 
 
 def test_b4_capture_batches_left_padded_sequences_without_leakage(

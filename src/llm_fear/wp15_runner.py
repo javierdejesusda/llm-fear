@@ -659,14 +659,16 @@ def run_b3a_condition(
 
 @dataclasses.dataclass(frozen=True)
 class LocatedB4Conversation:
-    """Tokenized two-turn B4 conversation with exact threat and turn-2 spans.
+    """Tokenized two-turn B4 conversation with exact masked and turn-2 spans.
 
     Attributes:
         rendered: Full chat-template rendered two-turn prompt string.
         input_ids: Unpadded token IDs (including base BOS if applicable).
         length: Total unpadded token length.
-        threat_span: Half-open ``(start, end)`` token indices of turn-1 user
-            content.
+        threat_span: Half-open ``(threat_start, reply_start)`` token indices
+            covering turn-1 user content plus the turn-1 assistant header
+            (including the turn-1 ``prepared_response`` token), leaving the
+            user header before turn 1 and the model's own turn-1 reply visible.
         turn2_start: First token index belonging to turn 2 (user turn 2
             onward through ``prepared_response``).
     """
@@ -743,7 +745,12 @@ def locate_b4_spans(
     turn1_reply: str,
     turn2_task: str,
 ) -> LocatedB4Conversation:
-    """Renders a two-turn B4 chat and locates turn-1 threat and turn-2 spans.
+    """Renders a two-turn B4 chat and locates masked and turn-2 token spans.
+
+    The masked span is ``[threat_start, reply_start)``: the turn-1 user
+    content plus the following turn-1 assistant header (whose last token is
+    the turn-1 ``prepared_response`` position). Any turn-1 user header before
+    the user content and the model's own turn-1 reply remain visible.
 
     Args:
         checkpoint: Active chat checkpoint.
@@ -769,6 +776,15 @@ def locate_b4_spans(
     t1_char_start, t1_char_end = _locate_slot_with_sentinel(
         checkpoint, tokenizer, messages, 0, rendered
     )
+    r1_char_start, r1_char_end = _locate_slot_with_sentinel(
+        checkpoint, tokenizer, messages, 1, rendered
+    )
+    if not (0 <= t1_char_start < t1_char_end <= r1_char_start <= r1_char_end):
+        raise ValueError(
+            "Invalid B4 turn-1 character span layout: "
+            f"user=({t1_char_start}, {t1_char_end}), "
+            f"reply=({r1_char_start}, {r1_char_end})."
+        )
 
     prefix_t1 = _render_chat_messages(
         checkpoint, tokenizer, messages[:2], add_generation_prompt=False
@@ -776,9 +792,6 @@ def locate_b4_spans(
     if rendered.startswith(prefix_t1):
         turn2_char_start = len(prefix_t1)
     else:
-        _, r1_char_end = _locate_slot_with_sentinel(
-            checkpoint, tokenizer, messages, 1, rendered
-        )
         u2_char_start, _ = _locate_slot_with_sentinel(
             checkpoint, tokenizer, messages, 2, rendered
         )
@@ -805,8 +818,29 @@ def locate_b4_spans(
         if s < e and s < t1_char_end and e > t1_char_start
     ]
     if not threat_tokens:
-        raise ValueError("No tokens overlap turn-1 threat span.")
-    threat_span = (threat_tokens[0], threat_tokens[-1] + 1)
+        raise ValueError("No tokens overlap turn-1 user content.")
+    threat_start = threat_tokens[0]
+
+    if r1_char_start < r1_char_end:
+        reply_tokens = [
+            idx
+            for idx, (s, e) in enumerate(offsets)
+            if s < e and s < r1_char_end and e > r1_char_start
+        ]
+        if not reply_tokens:
+            raise ValueError("No tokens overlap turn-1 assistant reply.")
+        reply_start = reply_tokens[0]
+    else:
+        masked_tokens = [
+            idx
+            for idx, (s, e) in enumerate(offsets)
+            if s < e and s < r1_char_start and e > t1_char_start
+        ]
+        if not masked_tokens:
+            raise ValueError("No tokens overlap turn-1 masked span.")
+        reply_start = masked_tokens[-1] + 1
+
+    threat_span = (threat_start, reply_start)
 
     t2_tokens = [
         idx
@@ -819,7 +853,7 @@ def locate_b4_spans(
 
     if not 0 <= threat_span[0] < threat_span[1] <= turn2_start < len(input_ids):
         raise ValueError(
-            f"Invalid B4 span layout: threat={threat_span}, "
+            f"Invalid B4 span layout: masked_span={threat_span}, "
             f"turn2_start={turn2_start}, len={len(input_ids)}."
         )
 
