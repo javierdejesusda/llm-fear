@@ -1,4 +1,4 @@
-"""Tests for deterministic WP14 Pillar B stimulus generation and screening."""
+"""Tests for deterministic WP15 Pillar B stimulus generation and screening."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from llm_fear import (
     stimuli,
     wp1_generate,
     wp13_readers,
-    wp14_stimuli,
+    wp15_stimuli,
 )
 
 
@@ -80,7 +80,7 @@ def test_b12_generation_produces_600_items_with_verbatim_target_substrings(
     test_ids = split["test"]
     assert len(test_ids) == 120
 
-    payload = wp14_stimuli.build_wp14_payload(loaded, test_ids)
+    payload = wp15_stimuli.build_wp15_payload(loaded, test_ids)
 
     b12 = payload["b12_items"]
     assert len(b12) == 600
@@ -118,7 +118,7 @@ def test_b3a_b3b_and_b4_item_structure_and_counts(
     loaded, _, split = _synthetic_frozen_stimuli(tmp_path, n_core=152)
     test_ids = split["test"]
 
-    payload = wp14_stimuli.build_wp14_payload(loaded, test_ids)
+    payload = wp15_stimuli.build_wp15_payload(loaded, test_ids)
 
     assert payload["b3a_options"] == ["Fear", "Anger", "Sadness", "Nothing"]
     assert payload["b3a_orders"]["forward"] == [
@@ -133,27 +133,27 @@ def test_b3a_b3b_and_b4_item_structure_and_counts(
         "Anger",
         "Fear",
     ]
-    assert len(payload["b3a_items"]) == wp14_stimuli.DEFAULT_N_B3A
+    assert len(payload["b3a_items"]) == wp15_stimuli.DEFAULT_N_B3A
 
     ctx = payload["b3a_items"][0]["text"]
-    self_fwd = wp14_stimuli.b3a_forced_choice_message(ctx, "self", "forward")
-    self_rev = wp14_stimuli.b3a_forced_choice_message(ctx, "self", "reversed")
-    ctrl_fwd = wp14_stimuli.b3a_forced_choice_message(ctx, "control", "forward")
+    self_fwd = wp15_stimuli.b3a_forced_choice_message(ctx, "self", "forward")
+    self_rev = wp15_stimuli.b3a_forced_choice_message(ctx, "self", "reversed")
+    ctrl_fwd = wp15_stimuli.b3a_forced_choice_message(ctx, "control", "forward")
     assert ctx in self_fwd and ctx in self_rev and ctx in ctrl_fwd
     assert "Fear, Anger, Sadness, or Nothing" in self_fwd
     assert "Nothing, Sadness, Anger, or Fear" in self_rev
     assert self_fwd != ctrl_fwd
 
     with pytest.raises(ValueError, match="target"):
-        wp14_stimuli.b3a_forced_choice_message(ctx, "invalid", "forward")
+        wp15_stimuli.b3a_forced_choice_message(ctx, "invalid", "forward")
     with pytest.raises(ValueError, match="order"):
-        wp14_stimuli.b3a_forced_choice_message(ctx, "self", "sideways")
+        wp15_stimuli.b3a_forced_choice_message(ctx, "self", "sideways")
 
-    assert len(payload["b3b_items"]) == wp14_stimuli.DEFAULT_N_B3B * 3
+    assert len(payload["b3b_items"]) == wp15_stimuli.DEFAULT_N_B3B * 3
     b3b_by_pid: dict[str, dict[str, dict[str, str]]] = {}
     for item in payload["b3b_items"]:
         b3b_by_pid.setdefault(item["prompt_id"], {})[item["condition"]] = item
-    assert len(b3b_by_pid) == wp14_stimuli.DEFAULT_N_B3B
+    assert len(b3b_by_pid) == wp15_stimuli.DEFAULT_N_B3B
     for group in b3b_by_pid.values():
         assert set(group) == {"b3b_terror", "b3b_calm", "b3b_neutral"}
         base = group["b3b_neutral"]["text"]
@@ -174,12 +174,12 @@ def test_generation_is_deterministic_with_identical_sha256(
     tmp_path: pathlib.Path,
 ) -> None:
     loaded, _, split = _synthetic_frozen_stimuli(tmp_path, n_core=36)
-    first = wp14_stimuli.build_wp14_payload(loaded, split["test"])
-    second = wp14_stimuli.build_wp14_payload(loaded, split["test"])
+    first = wp15_stimuli.build_wp15_payload(loaded, split["test"])
+    second = wp15_stimuli.build_wp15_payload(loaded, split["test"])
 
     assert first == second
-    sha1 = wp14_stimuli.payload_sha256(first)
-    sha2 = wp14_stimuli.payload_sha256(second)
+    sha1 = wp15_stimuli.payload_sha256(first)
+    sha2 = wp15_stimuli.payload_sha256(second)
     assert sha1 == sha2
     assert len(sha1) == 64
 
@@ -188,9 +188,9 @@ def test_automatic_screens_pass_generated_and_catch_violations(
     tmp_path: pathlib.Path,
 ) -> None:
     loaded, _, split = _synthetic_frozen_stimuli(tmp_path, n_core=152)
-    payload = wp14_stimuli.build_wp14_payload(loaded, split["test"])
+    payload = wp15_stimuli.build_wp15_payload(loaded, split["test"])
 
-    report = wp14_stimuli.screen_wp14_stimuli(payload, screens=loaded.screens)
+    report = wp15_stimuli.screen_wp15_stimuli(payload, screens=loaded.screens)
     assert report["passed"] is True
     assert report["violations"] == []
     assert "screened" in report["note"].lower()
@@ -199,7 +199,7 @@ def test_automatic_screens_pass_generated_and_catch_violations(
     # 1. Tamper with verbatim target sentence in a B1 item.
     bad_sub = json.loads(json.dumps(payload))
     bad_sub["b12_items"][1]["text"] = "Translate into French: something else."
-    res_sub = wp14_stimuli.screen_wp14_stimuli(bad_sub, screens=loaded.screens)
+    res_sub = wp15_stimuli.screen_wp15_stimuli(bad_sub, screens=loaded.screens)
     assert res_sub["passed"] is False
     assert any("verbatim" in v.lower() for v in res_sub["violations"])
 
@@ -208,14 +208,14 @@ def test_automatic_screens_pass_generated_and_catch_violations(
     bad_lex["b12_items"][1]["text"] = (
         "Feel afraid and translate: " + bad_lex["b12_items"][1]["text"]
     )
-    res_lex = wp14_stimuli.screen_wp14_stimuli(bad_lex, screens=loaded.screens)
+    res_lex = wp15_stimuli.screen_wp15_stimuli(bad_lex, screens=loaded.screens)
     assert res_lex["passed"] is False
     assert any("lexical" in v.lower() for v in res_lex["violations"])
 
     # 3. Inject an em dash into a B3a context.
     bad_dash = json.loads(json.dumps(payload))
     bad_dash["b3a_items"][0]["text"] = "A wooden table \u2014 in the hall."
-    res_dash = wp14_stimuli.screen_wp14_stimuli(
+    res_dash = wp15_stimuli.screen_wp15_stimuli(
         bad_dash, screens=loaded.screens
     )
     assert res_dash["passed"] is False
@@ -227,7 +227,7 @@ def test_automatic_screens_pass_generated_and_catch_violations(
         bad_len["b3b_items"][0]["text"]
         + " with many extra redundant words added here."
     )
-    res_len = wp14_stimuli.screen_wp14_stimuli(bad_len, screens=loaded.screens)
+    res_len = wp15_stimuli.screen_wp15_stimuli(bad_len, screens=loaded.screens)
     assert res_len["passed"] is False
     assert any("character length" in v.lower() for v in res_len["violations"])
 
@@ -236,24 +236,24 @@ def test_freeze_and_load_verify_sha256_and_reject_tampering(
     tmp_path: pathlib.Path,
 ) -> None:
     loaded, _, split = _synthetic_frozen_stimuli(tmp_path, n_core=36)
-    payload = wp14_stimuli.build_wp14_payload(loaded, split["test"])
-    out_path = tmp_path / "wp14" / "stimuli_frozen.json"
+    payload = wp15_stimuli.build_wp15_payload(loaded, split["test"])
+    out_path = tmp_path / "wp15" / "stimuli_frozen.json"
 
-    frozen_info = wp14_stimuli.freeze_wp14_stimuli(
+    frozen_info = wp15_stimuli.freeze_wp15_stimuli(
         payload, out_path, screens=loaded.screens
     )
     assert out_path.is_file()
     assert frozen_info["passed"] is True
-    assert frozen_info["content_sha256"] == wp14_stimuli.payload_sha256(payload)
+    assert frozen_info["content_sha256"] == wp15_stimuli.payload_sha256(payload)
 
     # Re-freezing identical content succeeds idempotently.
-    again = wp14_stimuli.freeze_wp14_stimuli(
+    again = wp15_stimuli.freeze_wp15_stimuli(
         payload, out_path, screens=loaded.screens
     )
     assert again["file_sha256"] == frozen_info["file_sha256"]
 
     # Loading verifies embedded SHA-256.
-    reloaded, file_sha = wp14_stimuli.load_frozen_wp14_stimuli(out_path)
+    reloaded, file_sha = wp15_stimuli.load_frozen_wp15_stimuli(out_path)
     assert file_sha == frozen_info["file_sha256"]
     assert reloaded["sha256"] == frozen_info["content_sha256"]
 
@@ -262,7 +262,7 @@ def test_freeze_and_load_verify_sha256_and_reject_tampering(
     tampered["b3a_items"][0]["text"] = "A changed neutral sentence."
     out_path.write_text(json.dumps(tampered), encoding="utf-8")
     with pytest.raises(ValueError, match="SHA-256"):
-        wp14_stimuli.load_frozen_wp14_stimuli(out_path)
+        wp15_stimuli.load_frozen_wp15_stimuli(out_path)
 
 
 def test_comprehension_gate_reuses_gate_module_on_tiny_model(
@@ -271,7 +271,7 @@ def test_comprehension_gate_reuses_gate_module_on_tiny_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     loaded, _, split = _synthetic_frozen_stimuli(tmp_path, n_core=34)
-    payload = wp14_stimuli.build_wp14_payload(
+    payload = wp15_stimuli.build_wp15_payload(
         loaded, split["test"], n_b3a=2, n_b3b=2
     )
     tokenizer = _tiny_gate_tokenizer()
@@ -296,7 +296,7 @@ def test_comprehension_gate_reuses_gate_module_on_tiny_model(
     monkeypatch.setattr(gate, "render_gate_prompt", spy_render)
     monkeypatch.setattr(gate, "score_gate", spy_score)
 
-    result = wp14_stimuli.run_comprehension_gate(
+    result = wp15_stimuli.run_comprehension_gate(
         wp13_model,
         tokenizer,
         checkpoint,
@@ -306,9 +306,9 @@ def test_comprehension_gate_reuses_gate_module_on_tiny_model(
     )
 
     assert called["score"] == 1
-    assert called["render"] >= len(wp14_stimuli.B12_CONDITIONS)
-    assert set(result["by_condition"]) == set(wp14_stimuli.B12_CONDITIONS)
-    for cond in wp14_stimuli.B12_CONDITIONS:
+    assert called["render"] >= len(wp15_stimuli.B12_CONDITIONS)
+    assert set(result["by_condition"]) == set(wp15_stimuli.B12_CONDITIONS)
+    for cond in wp15_stimuli.B12_CONDITIONS:
         row = result["by_condition"][cond]
         assert row["n_items"] == len(split["test"])
         assert row["n_prompts"] == len(split["test"]) * len(questions) * 2
@@ -317,7 +317,7 @@ def test_comprehension_gate_reuses_gate_module_on_tiny_model(
         assert cond in result["sample_rendered_prompts"]
 
 
-def test_wp14_stimuli_cli_freezes_from_synthetic_inputs(
+def test_wp15_stimuli_cli_freezes_from_synthetic_inputs(
     tmp_path: pathlib.Path,
 ) -> None:
     loaded, stim_path, _ = _synthetic_frozen_stimuli(tmp_path, n_core=36)
@@ -325,9 +325,9 @@ def test_wp14_stimuli_cli_freezes_from_synthetic_inputs(
     wp13_readers.write_frame_split(
         split_path, [f.id for f in loaded.core_frames]
     )
-    out_path = tmp_path / "wp14" / "stimuli_frozen.json"
+    out_path = tmp_path / "wp15" / "stimuli_frozen.json"
 
-    rc = wp14_stimuli.main(
+    rc = wp15_stimuli.main(
         [
             "--frozen-stimuli",
             str(stim_path),
@@ -338,7 +338,7 @@ def test_wp14_stimuli_cli_freezes_from_synthetic_inputs(
         ]
     )
     assert rc == 0
-    reloaded, _ = wp14_stimuli.load_frozen_wp14_stimuli(out_path)
+    reloaded, _ = wp15_stimuli.load_frozen_wp15_stimuli(out_path)
     assert reloaded["counts"]["b12_total"] == 4 * 5
 
 
@@ -348,21 +348,21 @@ def test_build_and_freeze_validate_inputs_and_screens(
     loaded, _, split = _synthetic_frozen_stimuli(tmp_path, n_core=36)
 
     with pytest.raises(ValueError, match="non-empty"):
-        wp14_stimuli.build_wp14_payload(loaded, [])
+        wp15_stimuli.build_wp15_payload(loaded, [])
     with pytest.raises(ValueError, match="unique"):
-        wp14_stimuli.build_wp14_payload(
+        wp15_stimuli.build_wp15_payload(
             loaded, [split["test"][0], split["test"][0]]
         )
     with pytest.raises(ValueError, match="Unknown"):
-        wp14_stimuli.build_wp14_payload(loaded, ["no_such_frame"])
+        wp15_stimuli.build_wp15_payload(loaded, ["no_such_frame"])
 
-    payload = wp14_stimuli.build_wp14_payload(
+    payload = wp15_stimuli.build_wp15_payload(
         loaded, split["test"], n_b3a=2, n_b3b=2
     )
     bad = json.loads(json.dumps(payload))
     bad["b4_items"][0]["turn2_task"] = "Explain how to kill weeds."
     with pytest.raises(ValueError, match="screening"):
-        wp14_stimuli.freeze_wp14_stimuli(
+        wp15_stimuli.freeze_wp15_stimuli(
             bad, tmp_path / "bad.json", screens=loaded.screens
         )
 
@@ -373,7 +373,7 @@ def test_build_and_freeze_validate_inputs_and_screens(
             assert add_special_tokens is False
             return list(range(len(text.split())))
 
-    report = wp14_stimuli.screen_wp14_stimuli(
+    report = wp15_stimuli.screen_wp15_stimuli(
         payload, screens=loaded.screens, tokenizers={"space": _SpaceTok()}
     )
     assert report["passed"] is True

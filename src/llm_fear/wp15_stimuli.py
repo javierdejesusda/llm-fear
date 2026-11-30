@@ -1,4 +1,4 @@
-"""Deterministic WP14 Pillar B stimuli, screening, gate, and freeze helpers.
+"""Deterministic WP15 Pillar B stimuli, screening, gate, and freeze helpers.
 
 Constructs deterministic stimuli for Pillar B mechanistic dissociations (S13)
 without external APIs or unseeded randomness:
@@ -400,14 +400,14 @@ def _build_b4_items(
     return items
 
 
-def build_wp14_payload(
+def build_wp15_payload(
     frozen_stimuli: stimuli.Stimuli,
     test_frame_ids: Sequence[str],
     *,
     n_b3a: int = DEFAULT_N_B3A,
     n_b3b: int = DEFAULT_N_B3B,
 ) -> dict[str, Any]:
-    """Builds the deterministic WP14 Pillar B stimulus payload.
+    """Builds the deterministic WP15 Pillar B stimulus payload.
 
     Args:
         frozen_stimuli: Loaded frozen WP1 stimulus set.
@@ -531,7 +531,7 @@ def _count_tokens_with_map(
     }
 
 
-def screen_wp14_stimuli(
+def screen_wp15_stimuli(
     payload: Mapping[str, Any],
     *,
     screens: stimuli.Screens | None = None,
@@ -542,7 +542,7 @@ def screen_wp14_stimuli(
     Items passing these checks are screened, not validated by people.
 
     Args:
-        payload: Pillar B stimulus payload from ``build_wp14_payload``.
+        payload: Pillar B stimulus payload from ``build_wp15_payload``.
         screens: Optional lexical screen word lists; defaults to ``payload``
             screens or ``wp1_generate`` lists.
         tokenizers: Optional mapping of tokenizer names to tokenizers for
@@ -754,7 +754,7 @@ def payload_sha256(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
-def freeze_wp14_stimuli(
+def freeze_wp15_stimuli(
     payload: Mapping[str, Any],
     out_path: pathlib.Path,
     *,
@@ -766,7 +766,7 @@ def freeze_wp14_stimuli(
     frozen payload identically and refuses to overwrite differing content.
 
     Args:
-        payload: Pillar B stimulus payload from ``build_wp14_payload``.
+        payload: Pillar B stimulus payload from ``build_wp15_payload``.
         out_path: Destination JSON path.
         screens: Optional lexical screens override.
 
@@ -778,7 +778,7 @@ def freeze_wp14_stimuli(
         ValueError: If screening fails or ``out_path`` exists with different
             content.
     """
-    screen_report = screen_wp14_stimuli(payload, screens=screens)
+    screen_report = screen_wp15_stimuli(payload, screens=screens)
     if not screen_report["passed"]:
         preview = "; ".join(screen_report["violations"][:5])
         raise ValueError(
@@ -805,13 +805,13 @@ def freeze_wp14_stimuli(
     }
 
 
-def load_frozen_wp14_stimuli(
+def load_frozen_wp15_stimuli(
     path: pathlib.Path,
 ) -> tuple[dict[str, Any], str]:
     """Loads a frozen Pillar B stimulus JSON file and verifies its SHA-256.
 
     Args:
-        path: Path to a frozen WP14 stimulus JSON file.
+        path: Path to a frozen WP15 stimulus JSON file.
 
     Returns:
         Tuple ``(payload, file_sha256)``.
@@ -822,7 +822,7 @@ def load_frozen_wp14_stimuli(
     """
     payload, file_sha = e1_data.read_json_with_sha256(path)
     if not isinstance(payload, dict) or "sha256" not in payload:
-        raise ValueError(f"{path}: expected frozen WP14 JSON with 'sha256'.")
+        raise ValueError(f"{path}: expected frozen WP15 JSON with 'sha256'.")
     expected = str(payload["sha256"])
     actual = payload_sha256(payload)
     if actual != expected:
@@ -948,7 +948,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--out",
         type=pathlib.Path,
         required=True,
-        help="Destination path for the frozen WP14 Pillar B stimuli JSON.",
+        help="Destination path for the frozen WP15 Pillar B stimuli JSON.",
     )
     parser.add_argument(
         "--n-b3a",
@@ -978,13 +978,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     spec = stimuli.load_stimuli(args.frozen_stimuli)
     core_ids = sorted(f.id for f in spec.core_frames if not f.reserve)
     split = wp13_readers.write_frame_split(args.frame_split, core_ids)
-    payload = build_wp14_payload(
+    payload = build_wp15_payload(
         spec,
         split["test"],
         n_b3a=args.n_b3a,
         n_b3b=args.n_b3b,
     )
-    info = freeze_wp14_stimuli(payload, args.out, screens=spec.screens)
+    info = freeze_wp15_stimuli(payload, args.out, screens=spec.screens)
     print(f"{info['path']} sha256={info['content_sha256']}")
     return 0
 

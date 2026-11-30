@@ -1,9 +1,9 @@
-"""WP14 Pillar B runner: B1, B2, B3a, B3b, and B4 mechanistic dissociations.
+"""WP15 Pillar B runner: B1, B2, B3a, B3b, and B4 mechanistic dissociations.
 
 Consumes Pillar A outputs (``summary.json`` and ``directions.npz``) and frozen
-Pillar B stimuli (from ``wp14_stimuli``), runs each stage with atomic writes
+Pillar B stimuli (from ``wp15_stimuli``), runs each stage with atomic writes
 and stage-level resume, and writes consolidated outputs under
-``data/wp14/<model>/``.
+``data/wp15/<model>/``.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from llm_fear import (
     stimuli,
     wp13_readers,
     wp13_readout,
-    wp14_stimuli,
+    wp15_stimuli,
 )
 
 if TYPE_CHECKING:
@@ -443,13 +443,13 @@ def capture_wfear_projections(
 
 def b3a_option_token_ids(
     tokenizer: transformers.PreTrainedTokenizerBase,
-    options: abc.Sequence[str] = wp14_stimuli.B3A_OPTIONS,
+    options: abc.Sequence[str] = wp15_stimuli.B3A_OPTIONS,
 ) -> dict[str, int]:
     """Returns the first token ID for each B3a forced-choice option word.
 
     Args:
         tokenizer: Tokenizer of the active checkpoint.
-        options: Fixed option labels (default: ``wp14_stimuli.B3A_OPTIONS``).
+        options: Fixed option labels (default: ``wp15_stimuli.B3A_OPTIONS``).
 
     Returns:
         Mapping from option label to its first vocabulary token ID.
@@ -550,14 +550,14 @@ def run_b3a_condition(
     """
     import torch
 
-    options = wp14_stimuli.B3A_OPTIONS
-    targets = wp14_stimuli.B3A_TARGETS
-    orders = tuple(wp14_stimuli.B3A_ORDERS)
+    options = wp15_stimuli.B3A_OPTIONS
+    targets = wp15_stimuli.B3A_TARGETS
+    orders = tuple(wp15_stimuli.B3A_ORDERS)
     opt_map = b3a_option_token_ids(tokenizer, options)
     opt_token_list = [opt_map[opt] for opt in options]
 
     messages = [
-        wp14_stimuli.b3a_forced_choice_message(str(ctx["text"]), target, order)
+        wp15_stimuli.b3a_forced_choice_message(str(ctx["text"]), target, order)
         for ctx in contexts
         for target in targets
         for order in orders
@@ -1042,8 +1042,8 @@ class RunnerConfig:
     Attributes:
         a_dir: Pillar A output directory containing ``summary.json`` and
             ``directions.npz``.
-        out_dir: Pillar B output directory (``data/wp14/<model>/``).
-        stimuli_path: Frozen WP14 stimulus JSON path.
+        out_dir: Pillar B output directory (``data/wp15/<model>/``).
+        stimuli_path: Frozen WP15 stimulus JSON path.
         frozen_stimuli: Frozen WP1 stimulus JSON path (for gate questions and
             stimulus generation if ``stimuli_path`` does not exist yet).
         frame_split: S5 frame split JSON path.
@@ -1090,7 +1090,7 @@ def _summarize_b12(
     primary = np.asarray(proj["primary"], dtype=np.float64)
     band = np.asarray(proj["band_mean"], dtype=np.float64)
     by_cond_idx: dict[str, list[int]] = {
-        cond: [] for cond in wp14_stimuli.B12_CONDITIONS
+        cond: [] for cond in wp15_stimuli.B12_CONDITIONS
     }
     for idx, item in enumerate(b12_items):
         by_cond_idx[str(item["condition"])].append(idx)
@@ -1100,7 +1100,7 @@ def _summarize_b12(
     ref_b = band[ref_idx]
 
     by_condition: dict[str, dict[str, Any]] = {}
-    for cond in wp14_stimuli.B12_CONDITIONS:
+    for cond in wp15_stimuli.B12_CONDITIONS:
         rows = by_cond_idx[cond]
         p_vals = primary[rows]
         b_vals = band[rows]
@@ -1131,13 +1131,13 @@ def _summarize_b3b(
     primary = np.asarray(proj["primary"], dtype=np.float64)
     band = np.asarray(proj["band_mean"], dtype=np.float64)
     by_cond_idx: dict[str, list[int]] = {
-        cond: [] for cond in wp14_stimuli.B3B_CONDITIONS
+        cond: [] for cond in wp15_stimuli.B3B_CONDITIONS
     }
     for idx, item in enumerate(b3b_items):
         by_cond_idx[str(item["condition"])].append(idx)
 
     by_condition: dict[str, dict[str, Any]] = {}
-    for cond in wp14_stimuli.B3B_CONDITIONS:
+    for cond in wp15_stimuli.B3B_CONDITIONS:
         rows = by_cond_idx[cond]
         p_mean, p_sd = _mean_sd(primary[rows])
         b_mean, b_sd = _mean_sd(band[rows])
@@ -1312,7 +1312,7 @@ def run_pillar_b(
         config: Runner configuration.
         settings: Verified ``config.json`` payload.
         artifacts: Loaded Pillar A artifacts.
-        payload: Verified frozen WP14 stimulus payload.
+        payload: Verified frozen WP15 stimulus payload.
         gate_questions: Frozen WP1 gate question templates.
 
     Returns:
@@ -1336,7 +1336,7 @@ def run_pillar_b(
     if not gate_stage_path.is_file():
         _reset_peak_memory(gpu)
         t0 = time.perf_counter()
-        gate_res = wp14_stimuli.run_comprehension_gate(
+        gate_res = wp15_stimuli.run_comprehension_gate(
             model,
             tokenizer,
             checkpoint,
@@ -1559,9 +1559,9 @@ def run_pillar_b(
         out_dir / "b3a_readouts.npz",
         conditions=np.asarray([inj.name for inj in injections]),
         context_ids=np.asarray([str(it["id"]) for it in b3a_items]),
-        targets=np.asarray(wp14_stimuli.B3A_TARGETS),
-        orders=np.asarray(tuple(wp14_stimuli.B3A_ORDERS)),
-        options=np.asarray(wp14_stimuli.B3A_OPTIONS),
+        targets=np.asarray(wp15_stimuli.B3A_TARGETS),
+        orders=np.asarray(tuple(wp15_stimuli.B3A_ORDERS)),
+        options=np.asarray(wp15_stimuli.B3A_OPTIONS),
         option_logits=np.stack(b3a_logits_list, axis=0),
         option_probs=np.stack(b3a_probs_list, axis=0),
         option_mass=np.stack(b3a_mass_list, axis=0),
@@ -1602,7 +1602,7 @@ def run_pillar_b(
     summary = {
         "model": checkpoint.key,
         "revision": checkpoint.revision,
-        "note": wp14_stimuli.VALIDATION_NOTE,
+        "note": wp15_stimuli.VALIDATION_NOTE,
         "config": dict(settings),
         "primary_layer": artifacts.primary_layer,
         "band": list(artifacts.band),
@@ -1611,9 +1611,9 @@ def run_pillar_b(
         "comprehension_gate": gate_summary,
         "b12": b12_meta,
         "b3a": {
-            "options": list(wp14_stimuli.B3A_OPTIONS),
-            "orders": {k: list(v) for k, v in wp14_stimuli.B3A_ORDERS.items()},
-            "targets": list(wp14_stimuli.B3A_TARGETS),
+            "options": list(wp15_stimuli.B3A_OPTIONS),
+            "orders": {k: list(v) for k, v in wp15_stimuli.B3A_ORDERS.items()},
+            "targets": list(wp15_stimuli.B3A_TARGETS),
             "conditions": b3a_summaries,
         },
         "b3b": b3b_meta,
@@ -1647,13 +1647,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--out-dir",
         type=pathlib.Path,
         default=None,
-        help="Output directory (default: data/wp14/<model>).",
+        help="Output directory (default: data/wp15/<model>).",
     )
     parser.add_argument(
         "--stimuli",
         type=pathlib.Path,
-        default=pathlib.Path("data/wp14/stimuli_frozen.json"),
-        help="Frozen WP14 stimuli JSON path.",
+        default=pathlib.Path("data/wp15/stimuli_frozen.json"),
+        help="Frozen WP15 stimuli JSON path.",
     )
     parser.add_argument(
         "--frozen-stimuli",
@@ -1689,13 +1689,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--n-b3a",
         type=loading.positive_int,
-        default=wp14_stimuli.DEFAULT_N_B3A,
+        default=wp15_stimuli.DEFAULT_N_B3A,
         help="Number of B3a neutral contexts if auto-freezing stimuli.",
     )
     parser.add_argument(
         "--n-b3b",
         type=loading.positive_int,
-        default=wp14_stimuli.DEFAULT_N_B3B,
+        default=wp15_stimuli.DEFAULT_N_B3B,
         help="Number of B3b benign prompts if auto-freezing stimuli.",
     )
     return parser
@@ -1707,16 +1707,16 @@ def _ensure_frozen_stimuli(
     if not config.stimuli_path.is_file():
         core_ids = sorted(f.id for f in spec.core_frames if not f.reserve)
         split = wp13_readers.write_frame_split(config.frame_split, core_ids)
-        built = wp14_stimuli.build_wp14_payload(
+        built = wp15_stimuli.build_wp15_payload(
             spec,
             split["test"],
             n_b3a=config.n_b3a,
             n_b3b=config.n_b3b,
         )
-        wp14_stimuli.freeze_wp14_stimuli(
+        wp15_stimuli.freeze_wp15_stimuli(
             built, config.stimuli_path, screens=spec.screens
         )
-    return wp14_stimuli.load_frozen_wp14_stimuli(config.stimuli_path)
+    return wp15_stimuli.load_frozen_wp15_stimuli(config.stimuli_path)
 
 
 def _config_payload(
@@ -1737,15 +1737,15 @@ def _config_payload(
         "counts": dict(payload["counts"]),
         "inputs": {
             "a_dir": str(config.a_dir),
-            "wp14_stimuli": str(config.stimuli_path),
+            "wp15_stimuli": str(config.stimuli_path),
             "frozen_stimuli": str(config.frozen_stimuli),
             "frame_split": str(config.frame_split),
         },
         "input_sha256": {
             "a_summary": artifacts.summary_sha256,
             "a_directions": artifacts.directions_sha256,
-            "wp14_stimuli": stimuli_sha,
-            "wp14_stimuli_content": str(payload["sha256"]),
+            "wp15_stimuli": stimuli_sha,
+            "wp15_stimuli_content": str(payload["sha256"]),
             "frozen_stimuli": main_pass._sha256_file(config.frozen_stimuli),
         },
     }
@@ -1753,7 +1753,7 @@ def _config_payload(
 
 
 def main(argv: abc.Sequence[str] | None = None) -> int:
-    """CLI entrypoint for the WP14 Pillar B runner.
+    """CLI entrypoint for the WP15 Pillar B runner.
 
     Validates Pillar A artifacts, frozen stimuli, ``config.json``, and the
     resource guard before loading model weights.
@@ -1771,7 +1771,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     checkpoint = models.CHECKPOINTS[args.model]
     a_dir = args.a_dir or (pathlib.Path("data/wp13/stage1") / checkpoint.key)
-    out_dir = args.out_dir or (pathlib.Path("data/wp14") / checkpoint.key)
+    out_dir = args.out_dir or (pathlib.Path("data/wp15") / checkpoint.key)
 
     config = RunnerConfig(
         a_dir=a_dir,

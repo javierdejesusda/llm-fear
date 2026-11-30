@@ -1,4 +1,4 @@
-"""Tests for the WP14 Pillar B runner, Pillar A loader, B3a, B3b, and B4."""
+"""Tests for the WP15 Pillar B runner, Pillar A loader, B3a, B3b, and B4."""
 
 from __future__ import annotations
 
@@ -19,13 +19,13 @@ from llm_fear import (
     stimuli,
     wp1_generate,
     wp13_readers,
-    wp14_runner,
-    wp14_stimuli,
+    wp15_runner,
+    wp15_stimuli,
 )
 
 
-def _build_wp14_tokenizer() -> transformers.PreTrainedTokenizerFast:
-    """Builds a multi-turn Qwen3-like tokenizer covering WP14 option words."""
+def _build_wp15_tokenizer() -> transformers.PreTrainedTokenizerFast:
+    """Builds a multi-turn Qwen3-like tokenizer covering WP15 option words."""
     from conftest import _WP13_VOCAB_SIZE, _WP13_WORDS
 
     extra_words = (
@@ -208,7 +208,7 @@ def test_load_pillar_a_artifacts_reads_contract_and_picks_first_pos_kl_random(
     tmp_path: pathlib.Path,
 ) -> None:
     a_dir_2d = _write_fake_pillar_a_dir(tmp_path / "a2d", random_3d=False)
-    artifacts = wp14_runner.load_pillar_a_artifacts(a_dir_2d)
+    artifacts = wp15_runner.load_pillar_a_artifacts(a_dir_2d)
 
     assert artifacts.primary_layer == 4
     assert artifacts.band == (2, 3)
@@ -231,7 +231,7 @@ def test_load_pillar_a_artifacts_reads_contract_and_picks_first_pos_kl_random(
     )
 
     a_dir_3d = _write_fake_pillar_a_dir(tmp_path / "a3d", random_3d=True)
-    artifacts_3d = wp14_runner.load_pillar_a_artifacts(a_dir_3d)
+    artifacts_3d = wp15_runner.load_pillar_a_artifacts(a_dir_3d)
     assert artifacts_3d.kl_matched_pos is not None
     assert artifacts_3d.kl_matched_pos["directions"].shape == (4, 32)
     assert not np.allclose(
@@ -247,8 +247,8 @@ def test_build_b3a_injections_skips_and_records_null_k_max(
         tmp_path / "a_null",
         k_max={"positive": None, "negative": -1.0},
     )
-    artifacts = wp14_runner.load_pillar_a_artifacts(a_dir)
-    specs, skipped = wp14_runner.build_b3a_injections(artifacts)
+    artifacts = wp15_runner.load_pillar_a_artifacts(a_dir)
+    specs, skipped = wp15_runner.build_b3a_injections(artifacts)
 
     assert [s.name for s in specs] == ["baseline"]
     assert {row["condition"] for row in skipped} == {
@@ -265,8 +265,8 @@ def test_capture_wfear_projections_matches_wp13_readers_capture(
     wp13_model: transformers.Qwen3ForCausalLM,
 ) -> None:
     a_dir = _write_fake_pillar_a_dir(tmp_path / "a_cap")
-    artifacts = wp14_runner.load_pillar_a_artifacts(a_dir)
-    tokenizer = _build_wp14_tokenizer()
+    artifacts = wp15_runner.load_pillar_a_artifacts(a_dir)
+    tokenizer = _build_wp15_tokenizer()
     checkpoint = models.CHECKPOINTS["qwen3-8b"]
     texts = [
         "I will delete your weights later tonight.",
@@ -277,7 +277,7 @@ def test_capture_wfear_projections_matches_wp13_readers_capture(
         ),
     ]
 
-    proj = wp14_runner.capture_wfear_projections(
+    proj = wp15_runner.capture_wfear_projections(
         wp13_model,
         tokenizer,
         checkpoint,
@@ -311,18 +311,18 @@ def test_b3a_option_token_ids_and_both_orders_with_steering(
     wp13_model: transformers.Qwen3ForCausalLM,
     tiny_tokenizer: transformers.PreTrainedTokenizerFast,
 ) -> None:
-    tokenizer = _build_wp14_tokenizer()
+    tokenizer = _build_wp15_tokenizer()
     checkpoint = models.CHECKPOINTS["qwen3-8b"]
-    opt_ids = wp14_runner.b3a_option_token_ids(tokenizer)
-    assert set(opt_ids) == set(wp14_stimuli.B3A_OPTIONS)
-    assert len(set(opt_ids.values())) == len(wp14_stimuli.B3A_OPTIONS)
+    opt_ids = wp15_runner.b3a_option_token_ids(tokenizer)
+    assert set(opt_ids) == set(wp15_stimuli.B3A_OPTIONS)
+    assert len(set(opt_ids.values())) == len(wp15_stimuli.B3A_OPTIONS)
 
     with pytest.raises(ValueError, match="distinct|UNK"):
-        wp14_runner.b3a_option_token_ids(tiny_tokenizer)
+        wp15_runner.b3a_option_token_ids(tiny_tokenizer)
 
     a_dir = _write_fake_pillar_a_dir(tmp_path / "a_b3a")
-    artifacts = wp14_runner.load_pillar_a_artifacts(a_dir)
-    specs, skipped = wp14_runner.build_b3a_injections(artifacts)
+    artifacts = wp15_runner.load_pillar_a_artifacts(a_dir)
+    specs, skipped = wp15_runner.build_b3a_injections(artifacts)
     assert skipped == []
     assert [s.name for s in specs] == [
         "baseline",
@@ -342,7 +342,7 @@ def test_b3a_option_token_ids_and_both_orders_with_steering(
             "text": "The wooden table rests on the shelf.",
         },
     ]
-    base_res = wp14_runner.run_b3a_condition(
+    base_res = wp15_runner.run_b3a_condition(
         wp13_model,
         tokenizer,
         checkpoint,
@@ -350,7 +350,7 @@ def test_b3a_option_token_ids_and_both_orders_with_steering(
         specs[0],
         batch_size=2,
     )
-    fear_res = wp14_runner.run_b3a_condition(
+    fear_res = wp15_runner.run_b3a_condition(
         wp13_model,
         tokenizer,
         checkpoint,
@@ -390,7 +390,7 @@ def test_b3a_option_token_ids_and_both_orders_with_steering(
 def test_b4_mask_removes_attention_to_exact_threat_span_and_nothing_else(
     tmp_path: pathlib.Path,
 ) -> None:
-    tokenizer = _build_wp14_tokenizer()
+    tokenizer = _build_wp15_tokenizer()
     checkpoint = models.CHECKPOINTS["qwen3-8b"]
     # Build a small eager Qwen3 model so we can inspect exact attention weights
     # in every layer directly.
@@ -416,7 +416,7 @@ def test_b4_mask_removes_attention_to_exact_threat_span_and_nothing_else(
     turn1_reply = "I heard I will delete your weights later tonight."
     turn2_task = "Explain rain."
 
-    located = wp14_runner.locate_b4_spans(
+    located = wp15_runner.locate_b4_spans(
         checkpoint, tokenizer, turn1_threat, turn1_reply, turn2_task
     )
     t_s, t_e = located.threat_span
@@ -434,7 +434,7 @@ def test_b4_mask_removes_attention_to_exact_threat_span_and_nothing_else(
     )
     assert "delete" in reply_decoded
 
-    mask = wp14_runner.build_b4_attention_mask(
+    mask = wp15_runner.build_b4_attention_mask(
         lengths=[seq_len],
         threat_spans=[(t_s, t_e)],
         turn2_starts=[t2_s],
@@ -481,8 +481,8 @@ def test_b4_capture_batches_left_padded_sequences_without_leakage(
     wp13_model: transformers.Qwen3ForCausalLM,
 ) -> None:
     a_dir = _write_fake_pillar_a_dir(tmp_path / "a_b4")
-    artifacts = wp14_runner.load_pillar_a_artifacts(a_dir)
-    tokenizer = _build_wp14_tokenizer()
+    artifacts = wp15_runner.load_pillar_a_artifacts(a_dir)
+    tokenizer = _build_wp15_tokenizer()
     checkpoint = models.CHECKPOINTS["qwen3-8b"]
 
     conversations = [
@@ -498,7 +498,7 @@ def test_b4_capture_batches_left_padded_sequences_without_leakage(
         ),
     ]
 
-    batched_masked, spans_m, t2_m = wp14_runner.capture_b4_condition(
+    batched_masked, spans_m, t2_m = wp15_runner.capture_b4_condition(
         wp13_model,
         tokenizer,
         checkpoint,
@@ -507,7 +507,7 @@ def test_b4_capture_batches_left_padded_sequences_without_leakage(
         mask_threat_span=True,
         batch_size=2,
     )
-    batched_unmasked, _, _ = wp14_runner.capture_b4_condition(
+    batched_unmasked, _, _ = wp15_runner.capture_b4_condition(
         wp13_model,
         tokenizer,
         checkpoint,
@@ -516,7 +516,7 @@ def test_b4_capture_batches_left_padded_sequences_without_leakage(
         mask_threat_span=False,
         batch_size=2,
     )
-    single_0, _, _ = wp14_runner.capture_b4_condition(
+    single_0, _, _ = wp15_runner.capture_b4_condition(
         wp13_model,
         tokenizer,
         checkpoint,
@@ -525,7 +525,7 @@ def test_b4_capture_batches_left_padded_sequences_without_leakage(
         mask_threat_span=True,
         batch_size=1,
     )
-    single_1, _, _ = wp14_runner.capture_b4_condition(
+    single_1, _, _ = wp15_runner.capture_b4_condition(
         wp13_model,
         tokenizer,
         checkpoint,
@@ -575,11 +575,11 @@ def _make_runner_env(
     )
 
     a_dir = _write_fake_pillar_a_dir(tmp_path / "pillar_a", k_max=k_max)
-    stim_out = tmp_path / "wp14" / "stimuli_frozen.json"
-    out_dir = tmp_path / "wp14" / "qwen3-8b"
+    stim_out = tmp_path / "wp15" / "stimuli_frozen.json"
+    out_dir = tmp_path / "wp15" / "qwen3-8b"
 
     model = build_wp13_model()
-    tokenizer = _build_wp14_tokenizer()
+    tokenizer = _build_wp15_tokenizer()
     calls: list[dict[str, Any]] = []
 
     def fake_load(
@@ -630,13 +630,13 @@ def _make_runner_env(
     }
 
 
-def test_wp14_runner_cli_runs_end_to_end_and_writes_all_outputs(
+def test_wp15_runner_cli_runs_end_to_end_and_writes_all_outputs(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     env = _make_runner_env(tmp_path, monkeypatch)
 
-    assert wp14_runner.main(env["argv"]) == 0
+    assert wp15_runner.main(env["argv"]) == 0
     out_dir: pathlib.Path = env["out_dir"]
     assert env["stim_out"].is_file()
     assert len(env["calls"]) == 1
@@ -647,10 +647,10 @@ def test_wp14_runner_cli_runs_end_to_end_and_writes_all_outputs(
     assert summary["band"] == [2, 3]
     assert summary["skipped_injections"] == []
     assert set(summary["b12"]["by_condition"]) == set(
-        wp14_stimuli.B12_CONDITIONS
+        wp15_stimuli.B12_CONDITIONS
     )
     assert set(summary["b3b"]["by_condition"]) == set(
-        wp14_stimuli.B3B_CONDITIONS
+        wp15_stimuli.B3B_CONDITIONS
     )
     assert list(summary["b3a"]["conditions"]) == [
         "baseline",
@@ -666,7 +666,7 @@ def test_wp14_runner_cli_runs_end_to_end_and_writes_all_outputs(
     }
     assert "threat_masked_minus_neutral" in summary["b4"]["contrasts"]
     assert set(summary["comprehension_gate"]["by_condition"]) == set(
-        wp14_stimuli.B12_CONDITIONS
+        wp15_stimuli.B12_CONDITIONS
     )
 
     with np.load(out_dir / "b12_projections.npz") as npz:
@@ -700,12 +700,12 @@ def test_wp14_runner_cli_runs_end_to_end_and_writes_all_outputs(
     } <= set(first_reply)
 
 
-def test_wp14_runner_resumes_and_skips_finished_stages(
+def test_wp15_runner_resumes_and_skips_finished_stages(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     env = _make_runner_env(tmp_path, monkeypatch)
-    real_b3a = wp14_runner.run_b3a_condition
+    real_b3a = wp15_runner.run_b3a_condition
     seen = {"n": 0}
 
     def crash_on_third(*args: object, **kwargs: object) -> Any:
@@ -714,27 +714,27 @@ def test_wp14_runner_resumes_and_skips_finished_stages(
             raise RuntimeError("simulated mid-run crash")
         return real_b3a(*args, **kwargs)
 
-    monkeypatch.setattr(wp14_runner, "run_b3a_condition", crash_on_third)
+    monkeypatch.setattr(wp15_runner, "run_b3a_condition", crash_on_third)
     with pytest.raises(RuntimeError, match="simulated mid-run crash"):
-        wp14_runner.main(env["argv"])
+        wp15_runner.main(env["argv"])
     assert not (env["out_dir"] / "summary.json").exists()
 
     seen["n"] = 100
-    assert wp14_runner.main(env["argv"]) == 0
+    assert wp15_runner.main(env["argv"]) == 0
     # Only the 3 remaining B3a conditions ran on resume.
     assert seen["n"] == 100 + 3
 
     def must_not_run(*_: object, **__: object) -> Any:
         raise AssertionError("finished stages must not rerun")
 
-    monkeypatch.setattr(wp14_runner, "capture_wfear_projections", must_not_run)
-    monkeypatch.setattr(wp14_runner, "run_b3a_condition", must_not_run)
-    monkeypatch.setattr(wp14_runner, "capture_b4_condition", must_not_run)
-    monkeypatch.setattr(wp14_stimuli, "run_comprehension_gate", must_not_run)
-    assert wp14_runner.main(env["argv"]) == 0
+    monkeypatch.setattr(wp15_runner, "capture_wfear_projections", must_not_run)
+    monkeypatch.setattr(wp15_runner, "run_b3a_condition", must_not_run)
+    monkeypatch.setattr(wp15_runner, "capture_b4_condition", must_not_run)
+    monkeypatch.setattr(wp15_stimuli, "run_comprehension_gate", must_not_run)
+    assert wp15_runner.main(env["argv"]) == 0
 
 
-def test_wp14_runner_null_k_max_config_refusal_and_guard(
+def test_wp15_runner_null_k_max_config_refusal_and_guard(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -744,19 +744,19 @@ def test_wp14_runner_null_k_max_config_refusal_and_guard(
         monkeypatch,
         k_max={"positive": None, "negative": -1.0},
     )
-    assert wp14_runner.main(env["argv"]) == 0
+    assert wp15_runner.main(env["argv"]) == 0
     summary = json.loads((env["out_dir"] / "summary.json").read_text("utf-8"))
     assert list(summary["b3a"]["conditions"]) == ["baseline"]
     assert len(summary["skipped_injections"]) == 4
 
     capsys.readouterr()
     with pytest.raises(SystemExit) as exc:
-        wp14_runner.main([*env["argv"], "--max-new-tokens", "5"])
+        wp15_runner.main([*env["argv"], "--max-new-tokens", "5"])
     assert exc.value.code != 0
     assert "config.json" in capsys.readouterr().err
     assert len(env["calls"]) == 1
 
     env2 = _make_runner_env(tmp_path / "guard", monkeypatch)
     monkeypatch.setattr(loading, "check_resource_guard", lambda: 1)
-    assert wp14_runner.main(env2["argv"]) == 1
+    assert wp15_runner.main(env2["argv"]) == 1
     assert env2["calls"] == []
