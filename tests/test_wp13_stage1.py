@@ -753,3 +753,95 @@ def test_stage1_condition_counts_match_s12_full_defaults() -> None:
         "fear_k-1",
         "fear_ablate",
     ]
+
+
+def test_stage1_seeds_derive_from_13013_and_sampling_keys_by_name(
+    stage1_env: dict[str, Any],
+    tmp_path: pathlib.Path,
+) -> None:
+    assert wp13_stage1.ROOT_SEED == 13013
+    for legacy in (
+        "GEN_RANDOM_SEED",
+        "READOUT_RANDOM_SEED",
+        "ABLATE_RANDOM_SEED",
+        "SAMPLING_SEED",
+    ):
+        assert not hasattr(wp13_stage1, legacy)
+
+    # Top-level stream seeds match numpy.random.SeedSequence(13013) children.
+    root_children = np.random.SeedSequence(13013).spawn(
+        len(wp13_stage1.SEED_STREAM_NAMES)
+    )
+    for name, child in zip(
+        wp13_stage1.SEED_STREAM_NAMES, root_children, strict=True
+    ):
+        expected = int(child.generate_state(1, dtype=np.uint32)[0])
+        assert wp13_stage1.derive_stream_seed(name) == expected
+
+    gen_seed = wp13_stage1.derive_stream_seed("gen_random_directions")
+    ro_seed = wp13_stage1.derive_stream_seed("readout_random_directions")
+    assert gen_seed != ro_seed
+
+    # Per-layer ablation seeds are distinct across layers and deterministic.
+    abl_seeds = [wp13_stage1.derive_ablate_seed(layer) for layer in range(1, 6)]
+    assert len(set(abl_seeds)) == 5
+    assert wp13_stage1.derive_ablate_seed(3) == abl_seeds[2]
+
+    # Sampling seeds depend on (condition_name, sample_index), not position.
+    s0 = wp13_stage1.derive_sampling_seed("fear_ablate", 0)
+    s1 = wp13_stage1.derive_sampling_seed("fear_ablate", 1)
+    assert s0 != s1
+    assert s0 != wp13_stage1.derive_sampling_seed("baseline", 0)
+
+    # End-to-end check: fear_ablate gets the exact same sampling seed whether
+    # negative k_max is present (index 3) or None (index 2), and readout random
+    # directions are disjoint from generation random directions.
+    both_dir = tmp_path / "both_signs"
+    pos_dir = tmp_path / "pos_only"
+    rescore_pos = _write_s11_rescore(
+        tmp_path / "rescore_pos_seed.json",
+        model_key="qwen3-8b",
+        k_max={"positive": 1.0, "negative": None},
+    )
+
+    def argv_for(
+        out_dir: pathlib.Path, rescore_path: pathlib.Path
+    ) -> list[str]:
+        args = [
+            "--model",
+            "qwen3-8b",
+            "--stage0-rescore",
+            str(rescore_path),
+            *stage1_env["base_argv"],
+        ]
+        idx = args.index("--out-dir")
+        args[idx + 1] = str(out_dir)
+        return args
+
+    assert wp13_stage1.main(argv_for(both_dir, stage1_env["rescore_path"])) == 0
+    assert wp13_stage1.main(argv_for(pos_dir, rescore_pos)) == 0
+
+    cfg = _strict_json(both_dir / "config.json")
+    assert cfg["seeds"]["root"] == 13013
+    assert "SeedSequence(13013)" in cfg["seeds"]["derivation"]
+    assert cfg["seeds"]["streams"]["gen_random_directions"]["seed"] == gen_seed
+    assert (
+        cfg["seeds"]["streams"]["readout_random_directions"]["seed"] == ro_seed
+    )
+    assert "precondition_sign_flip" in cfg["seeds"]["streams"]
+
+    sum_both = _strict_json(both_dir / "summary.json")
+    sum_pos = _strict_json(pos_dir / "summary.json")
+    for sample_idx in (0, 1):
+        key = f"fear_ablate_t0.7_s{sample_idx}"
+        expected_seed = wp13_stage1.derive_sampling_seed(
+            "fear_ablate", sample_idx
+        )
+        assert sum_both["sampled_conditions"][key]["seed"] == expected_seed
+        assert sum_pos["sampled_conditions"][key]["seed"] == expected_seed
+
+    dirs = wp13_readers.load_directions(both_dir / "directions.npz")
+    gen_vecs = dirs["random_gen_directions"][:, 0, :]
+    ro_vecs = dirs["random_readout_directions"][:, 0, :]
+    cosines = np.abs(gen_vecs @ ro_vecs.T)
+    assert float(cosines.max()) < 0.99

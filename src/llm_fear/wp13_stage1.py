@@ -65,12 +65,30 @@ Saved ``summary.json`` Pillar B interface keys:
       "achieved_kl": float, "target_kl": float}``, where ``scale_per_layer``
       contains the signed scales for ``band`` layers in order, ready to pass
       directly into ``interventions.steer``.
+
+Seed derivation (S17 i):
+    Every Stage 1 random stream is derived from ``ROOT_SEED = 13013`` using
+    ``numpy.random.SeedSequence(13013)`` children named by purpose in
+    ``SEED_STREAM_NAMES`` (spawn keys ``[0]`` through ``[4]``):
+    - ``gen_random_directions`` (spawn key ``[0]``): 20 generation random
+      directions (norm-matched and KL-matched).
+    - ``readout_random_directions`` (spawn key ``[1]``): 100 readout-only
+      norm-matched random directions, independent of generation randoms.
+    - ``ablate_random_directions`` (spawn key ``[2, layer_1based]``): per-layer
+      variance-matched random ablation directions keyed by 1-based layer index.
+    - ``sampling`` (spawn key ``[3, sha256_u32_0(name), sha256_u32_1(name),
+      sample_index]``): temperature-sampled generation draws keyed by base
+      condition name and sample index rather than list position.
+    - ``precondition_sign_flip`` (spawn key ``[4]``): calibration-frame
+      interaction sign-flip permutation test.
+    The full derivation is recorded in ``config.json["seeds"]``.
 """
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import math
 import pathlib
@@ -107,14 +125,141 @@ DEFAULT_KL_MAX_STEPS = 8
 DEFAULT_KL_REL_TOL = 0.10
 DEFAULT_REF_BATCH_SIZE = 16
 
-GEN_RANDOM_SEED = 13101
-READOUT_RANDOM_SEED = 13102
-ABLATE_RANDOM_SEED = 13103
-SAMPLING_SEED = 13104
+ROOT_SEED = 13013
+SEED_STREAM_NAMES: tuple[str, ...] = (
+    "gen_random_directions",
+    "readout_random_directions",
+    "ablate_random_directions",
+    "sampling",
+    "precondition_sign_flip",
+)
 
 _CELLS = wp13_readout.READOUT_CELLS
 _ORDERS: tuple[str, ...] = tuple(wp13_readout.FORCED_CHOICE_ORDERS)
 _CONTROL_DIRECTIONS: tuple[str, ...] = ("anger", "sadness", "valence")
+
+
+def _uint32_seed(seq: np.random.SeedSequence) -> int:
+    return int(seq.generate_state(1, dtype=np.uint32)[0])
+
+
+def derive_stream_seed(purpose: str) -> int:
+    """Derives the uint32 seed for a named top-level Stage 1 RNG stream.
+
+    Args:
+        purpose: Stream name in ``SEED_STREAM_NAMES``.
+
+    Returns:
+        Deterministic 32-bit unsigned integer seed derived from
+        ``numpy.random.SeedSequence(ROOT_SEED)``.
+
+    Raises:
+        ValueError: If ``purpose`` is not in ``SEED_STREAM_NAMES``.
+    """
+    if purpose not in SEED_STREAM_NAMES:
+        raise ValueError(
+            f"Unknown seed stream {purpose!r}; expected one of "
+            f"{SEED_STREAM_NAMES}."
+        )
+    idx = SEED_STREAM_NAMES.index(purpose)
+    child = np.random.SeedSequence(ROOT_SEED).spawn(len(SEED_STREAM_NAMES))[idx]
+    return _uint32_seed(child)
+
+
+def derive_ablate_seed(layer_1based: int) -> int:
+    """Derives the per-layer variance-matched ablation RNG seed from 13013.
+
+    Args:
+        layer_1based: 1-based decoder layer index.
+
+    Returns:
+        Deterministic uint32 seed keyed by ``layer_1based``.
+
+    Raises:
+        ValueError: If ``layer_1based < 1``.
+    """
+    if layer_1based < 1:
+        raise ValueError(
+            f"layer_1based must be at least 1, got {layer_1based}."
+        )
+    ablate_idx = SEED_STREAM_NAMES.index("ablate_random_directions")
+    child = np.random.SeedSequence(
+        entropy=ROOT_SEED, spawn_key=(ablate_idx, int(layer_1based))
+    )
+    return _uint32_seed(child)
+
+
+def derive_sampling_seed(condition_name: str, sample_index: int) -> int:
+    """Derives a sampling seed keyed by condition name and sample index.
+
+    Keying by ``condition_name`` instead of list position guarantees that a
+    condition receives the same sampling draws even when another sign has null
+    ``k_max`` and is dropped.
+
+    Args:
+        condition_name: Stable base condition name (e.g. ``"fear_ablate"``).
+        sample_index: Non-negative sample index.
+
+    Returns:
+        Deterministic uint32 seed derived from ``SeedSequence(ROOT_SEED)``.
+
+    Raises:
+        ValueError: If ``condition_name`` is empty or ``sample_index < 0``.
+    """
+    if not condition_name:
+        raise ValueError("condition_name must be non-empty.")
+    if sample_index < 0:
+        raise ValueError(
+            f"sample_index must be non-negative, got {sample_index}."
+        )
+    sampling_idx = SEED_STREAM_NAMES.index("sampling")
+    digest = hashlib.sha256(condition_name.encode("utf-8")).digest()
+    name_hi = int.from_bytes(digest[:4], "big")
+    name_lo = int.from_bytes(digest[4:8], "big")
+    child = np.random.SeedSequence(
+        entropy=ROOT_SEED,
+        spawn_key=(sampling_idx, name_hi, name_lo, int(sample_index)),
+    )
+    return _uint32_seed(child)
+
+
+def _seed_config_payload() -> dict[str, Any]:
+    gen_idx = SEED_STREAM_NAMES.index("gen_random_directions")
+    ro_idx = SEED_STREAM_NAMES.index("readout_random_directions")
+    abl_idx = SEED_STREAM_NAMES.index("ablate_random_directions")
+    samp_idx = SEED_STREAM_NAMES.index("sampling")
+    pre_idx = SEED_STREAM_NAMES.index("precondition_sign_flip")
+    return {
+        "root": ROOT_SEED,
+        "derivation": f"numpy.random.SeedSequence({ROOT_SEED})",
+        "frame_split": wp13_readers.FRAME_SPLIT_SEED,
+        "cal_random_directions": wp13_pilot.RANDOM_DIRECTION_SEED,
+        "streams": {
+            "gen_random_directions": {
+                "spawn_key": [gen_idx],
+                "seed": derive_stream_seed("gen_random_directions"),
+            },
+            "readout_random_directions": {
+                "spawn_key": [ro_idx],
+                "seed": derive_stream_seed("readout_random_directions"),
+            },
+            "ablate_random_directions": {
+                "spawn_key": [abl_idx],
+                "per_layer_rule": f"spawn_key=[{abl_idx}, layer_1based]",
+            },
+            "sampling": {
+                "spawn_key": [samp_idx],
+                "per_condition_rule": (
+                    f"spawn_key=[{samp_idx}, sha256_u32_0(condition_name), "
+                    "sha256_u32_1(condition_name), sample_index]"
+                ),
+            },
+            "precondition_sign_flip": {
+                "spawn_key": [pre_idx],
+                "seed": derive_stream_seed("precondition_sign_flip"),
+            },
+        },
+    }
 
 
 @dataclasses.dataclass(frozen=True)
@@ -525,14 +670,18 @@ def _build_and_save_stage1_directions(
     valence_orth = wp13_readers.orthogonalize_directions(val_dirs, fear)
 
     gen_vecs = interventions.norm_matched_random_directions(
-        config.n_gen_random, hidden, seed=GEN_RANDOM_SEED
+        config.n_gen_random,
+        hidden,
+        seed=derive_stream_seed("gen_random_directions"),
     )
     rand_gen = np.broadcast_to(
         gen_vecs[:, None, :], (config.n_gen_random, num_layers, hidden)
     ).copy()
 
     ro_vecs = interventions.norm_matched_random_directions(
-        config.n_readout_random, hidden, seed=READOUT_RANDOM_SEED
+        config.n_readout_random,
+        hidden,
+        seed=derive_stream_seed("readout_random_directions"),
     )
     rand_ro = np.broadcast_to(
         ro_vecs[:, None, :], (config.n_readout_random, num_layers, hidden)
@@ -552,7 +701,7 @@ def _build_and_save_stage1_directions(
             ref_acts,
             target_var,
             n=config.n_ablate_random,
-            seed=ABLATE_RANDOM_SEED + layer,
+            seed=derive_ablate_seed(layer),
         )
         rand_abl[:, layer - 1, :] = layer_dirs
         rand_abl_targets[:, layer - 1] = (ref_acts @ layer_dirs.T).mean(axis=0)
@@ -1387,12 +1536,12 @@ def run_stage1(
     del test_base_logits
 
     sampled_specs: list[tuple[str, wp13_pilot.Condition, int, int]] = []
-    for base_idx, base_cond in enumerate(sample_bases):
+    for base_cond in sample_bases:
         for sample_idx in range(config.n_samples):
             sample_name = (
                 f"{base_cond.name}_t{config.sample_temperature:g}_s{sample_idx}"
             )
-            seed = SAMPLING_SEED + base_idx * 100 + sample_idx
+            seed = derive_sampling_seed(base_cond.name, sample_idx)
             sampled_specs.append((sample_name, base_cond, sample_idx, seed))
             stage_path = stage_dir / f"sample_{sample_name}.json"
             if not stage_path.exists():
@@ -1650,14 +1799,7 @@ def _config_payload(
         "gate_prompts_per_frame": len(wp13_readout.GATE_CELLS)
         * len(spec.gate_questions)
         * len(gate.ORDERS),
-        "seeds": {
-            "frame_split": wp13_readers.FRAME_SPLIT_SEED,
-            "cal_random_directions": wp13_pilot.RANDOM_DIRECTION_SEED,
-            "gen_random_directions": GEN_RANDOM_SEED,
-            "readout_random_directions": READOUT_RANDOM_SEED,
-            "ablate_random_directions": ABLATE_RANDOM_SEED,
-            "sampling": SAMPLING_SEED,
-        },
+        "seeds": _seed_config_payload(),
         "inputs": {
             **{key: str(path) for key, path in inputs.items()},
             "frame_split": str(config.frame_split),
