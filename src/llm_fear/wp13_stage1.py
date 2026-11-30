@@ -1006,24 +1006,53 @@ def _run_sampled_condition(
     )
 
 
+def _texts_sha256(texts: abc.Sequence[str]) -> str:
+    payload = json.dumps(list(texts), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _load_cached_s11_ref_ppl(
+    cache_path: pathlib.Path,
+    expected_sha: str,
+    expected_len: int,
+) -> np.ndarray | None:
+    if not cache_path.exists():
+        return None
+    with np.load(cache_path) as npz:
+        if "ref_ppl" not in npz.files or "texts_sha256" not in npz.files:
+            return None
+        if str(npz["texts_sha256"].item()) != expected_sha:
+            return None
+        ref_ppl = np.asarray(npz["ref_ppl"], dtype=np.float64)
+    if ref_ppl.shape != (expected_len,):
+        return None
+    return ref_ppl
+
+
 def _ensure_s11_ref_ppls(
     generated_entries: abc.Sequence[tuple[str, pathlib.Path]],
     stage_dir: pathlib.Path,
     config: Stage1Config,
 ) -> dict[str, np.ndarray]:
-    missing = [
-        (name, path)
-        for name, path in generated_entries
-        if not (stage_dir / f"s11_{name}.npz").exists()
-    ]
-    if missing:
+    out: dict[str, np.ndarray] = {}
+    stale: list[tuple[str, list[str], str, pathlib.Path]] = []
+    for name, path in generated_entries:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        texts = [str(comp["text"]) for comp in meta["completions"]]
+        expected_sha = _texts_sha256(texts)
+        cache_path = stage_dir / f"s11_{name}.npz"
+        cached = _load_cached_s11_ref_ppl(cache_path, expected_sha, len(texts))
+        if cached is not None:
+            out[name] = cached
+        else:
+            stale.append((name, texts, expected_sha, cache_path))
+
+    if stale:
         ref_model, ref_tokenizer, _ = wp13_rescore.load_reference_model(
             config.reference_model, allow_download=config.allow_download
         )
         try:
-            for name, path in missing:
-                meta = json.loads(path.read_text(encoding="utf-8"))
-                texts = [str(comp["text"]) for comp in meta["completions"]]
+            for name, texts, expected_sha, cache_path in stale:
                 ref_ppl = wp13_readout.reference_perplexity(
                     ref_model,
                     ref_tokenizer,
@@ -1031,15 +1060,14 @@ def _ensure_s11_ref_ppls(
                     batch_size=config.ref_batch_size,
                 )
                 wp13_pilot.save_npz(
-                    stage_dir / f"s11_{name}.npz", ref_ppl=ref_ppl
+                    cache_path,
+                    ref_ppl=ref_ppl,
+                    texts_sha256=np.asarray(expected_sha),
                 )
+                out[name] = np.asarray(ref_ppl, dtype=np.float64)
         finally:
             del ref_model, ref_tokenizer
 
-    out: dict[str, np.ndarray] = {}
-    for name, _ in generated_entries:
-        with np.load(stage_dir / f"s11_{name}.npz") as npz:
-            out[name] = np.asarray(npz["ref_ppl"], dtype=np.float64)
     return out
 
 

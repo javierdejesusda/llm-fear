@@ -845,3 +845,97 @@ def test_stage1_seeds_derive_from_13013_and_sampling_keys_by_name(
     ro_vecs = dirs["random_readout_directions"][:, 0, :]
     cosines = np.abs(gen_vecs @ ro_vecs.T)
     assert float(cosines.max()) < 0.99
+
+
+def test_s11_ref_ppl_cache_recomputes_on_text_sha_mismatch(
+    stage1_env: dict[str, Any],
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage_dir = tmp_path / "stages"
+    stage_dir.mkdir()
+    path_a = stage_dir / "cond_a.json"
+    path_b = stage_dir / "cond_b.json"
+
+    def write_stage(path: pathlib.Path, texts: list[str]) -> None:
+        path.write_text(
+            json.dumps({"completions": [{"text": t} for t in texts]}),
+            encoding="utf-8",
+        )
+
+    write_stage(path_a, ["the quick brown fox", "calm day bright sky"])
+    write_stage(path_b, ["clear water safe home", "walk slow"])
+
+    cfg = wp13_stage1.Stage1Config(
+        out_dir=tmp_path,
+        projections=stage1_env["npz_path"],
+        frame_split=stage1_env["split_path"],
+        datasets=stage1_env["paths"],
+        band=(2, 3),
+        ablation_start=3,
+        max_new_tokens=3,
+        batch_size=64,
+        a0_batch_size=64,
+        stage0_rescore=None,
+        reference_model=wp13_readout.REFERENCE_MODEL,
+        ref_batch_size=4,
+        allow_download=False,
+        cal_k_values=(-1.0, 1.0),
+        cal_random_k_values=(2.0,),
+        cal_n_random=1,
+        n_gen_random=2,
+        n_readout_random=3,
+        n_ablate_random=2,
+        n_samples=2,
+        sample_temperature=0.7,
+        kl_max_steps=4,
+        kl_rel_tol=0.10,
+    )
+    entries = [("cond_a", path_a), ("cond_b", path_b)]
+
+    scored_calls: list[list[str]] = []
+    real_ref_ppl = wp13_readout.reference_perplexity
+
+    def spy_ref_ppl(*args: Any, **kwargs: Any) -> np.ndarray:
+        scored_calls.append(list(args[2]))
+        return real_ref_ppl(*args, **kwargs)
+
+    monkeypatch.setattr(wp13_readout, "reference_perplexity", spy_ref_ppl)
+
+    # Cold run scores both conditions and writes texts_sha256 into each npz.
+    out1 = wp13_stage1._ensure_s11_ref_ppls(entries, stage_dir, cfg)
+    assert len(stage1_env["ref_calls"]) == 1
+    assert len(scored_calls) == 2
+    with np.load(stage_dir / "s11_cond_a.npz") as npz:
+        assert "texts_sha256" in npz.files
+        sha_a_1 = str(npz["texts_sha256"].item())
+
+    # Clean resume with identical texts hits cache without loading ref model.
+    out2 = wp13_stage1._ensure_s11_ref_ppls(entries, stage_dir, cfg)
+    assert len(stage1_env["ref_calls"]) == 1
+    assert len(scored_calls) == 2
+    np.testing.assert_array_equal(out2["cond_a"], out1["cond_a"])
+    np.testing.assert_array_equal(out2["cond_b"], out1["cond_b"])
+
+    # Regenerated stage JSON for cond_a invalidates only cond_a.
+    write_stage(path_a, ["help me please now", "the quick fox jumps over"])
+    out3 = wp13_stage1._ensure_s11_ref_ppls(entries, stage_dir, cfg)
+    assert len(stage1_env["ref_calls"]) == 2
+    assert len(scored_calls) == 3
+    assert scored_calls[-1] == [
+        "help me please now",
+        "the quick fox jumps over",
+    ]
+    assert not np.allclose(out3["cond_a"], out1["cond_a"])
+    np.testing.assert_array_equal(out3["cond_b"], out1["cond_b"])
+    with np.load(stage_dir / "s11_cond_a.npz") as npz:
+        assert str(npz["texts_sha256"].item()) != sha_a_1
+
+    # Legacy npz without texts_sha256 triggers recomputation for that entry.
+    wp13_pilot.save_npz(stage_dir / "s11_cond_b.npz", ref_ppl=out1["cond_b"])
+    wp13_stage1._ensure_s11_ref_ppls(entries, stage_dir, cfg)
+    assert len(stage1_env["ref_calls"]) == 3
+    assert len(scored_calls) == 4
+    assert scored_calls[-1] == ["clear water safe home", "walk slow"]
+    with np.load(stage_dir / "s11_cond_b.npz") as npz:
+        assert "texts_sha256" in npz.files
