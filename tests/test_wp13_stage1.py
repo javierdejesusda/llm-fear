@@ -1,0 +1,755 @@
+"""Tests for the WP13 Stage 1 Pillar A runner (S12)."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+from typing import Any
+
+import numpy as np
+import pytest
+
+from llm_fear import (
+    loading,
+    main_pass,
+    models,
+    wp13_pilot,
+    wp13_readers,
+    wp13_readout,
+    wp13_rescore,
+    wp13_stage1,
+)
+
+
+def _strict_json(path: pathlib.Path) -> Any:
+    def reject(constant: str) -> object:
+        raise ValueError(f"non-finite JSON constant {constant}")
+
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=reject)
+
+
+def _write_s11_rescore(
+    path: pathlib.Path,
+    *,
+    model_key: str = "qwen3-8b",
+    k_max: dict[str, float | None] | None = None,
+    gate_version: str | None = "s11",
+) -> pathlib.Path:
+    payload: dict[str, Any] = {
+        "model": model_key,
+        "recommended_k_max": (
+            {"positive": 1.0, "negative": -1.0} if k_max is None else k_max
+        ),
+    }
+    if gate_version is not None:
+        payload["gate_version"] = gate_version
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+@pytest.fixture(scope="module")
+def _stage1_assets(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    from conftest import build_wp13_model, build_wp13_tokenizer
+    from test_main_pass import _write_tiny_datasets
+    from test_wp13_rescore import _build_tiny_ref_gpt2
+
+    root = tmp_path_factory.mktemp("wp13_stage1_assets")
+    paths = _write_tiny_datasets(root, n_core=36)
+    model = build_wp13_model()
+    tokenizer = build_wp13_tokenizer()
+    checkpoint = models.CHECKPOINTS["qwen3-8b"]
+    recon = wp13_readers.reconstruct_readers(
+        model,
+        tokenizer,
+        checkpoint,
+        paths,
+        batch_size=64,
+        include_valence=False,
+    )
+    _, items = main_pass.load_frozen_items(paths.frozen_stimuli)
+    raw = np.zeros((1, len(items), 4), dtype=np.float32)
+    index = {it.item_id: i for i, it in enumerate(items)}
+    for row, item_id in enumerate(recon.core_item_ids):
+        raw[0, index[item_id]] = (
+            recon.core_proj_valsd[row] * recon.fear_val_sds
+            + recon.fear_val_means
+        )
+    npz_path = root / "projections.npz"
+    np.savez(
+        npz_path,
+        frozen_item_ids=np.asarray([it.item_id for it in items]),
+        pos_fear_all_layers=raw,
+        pos_fear_val_means=recon.fear_val_means[None, :],
+        pos_fear_val_sds=recon.fear_val_sds[None, :],
+    )
+    summary_path = root / "summary.json"
+    summary_path.write_text(
+        json.dumps({"batch_size": 64, "num_layers": 4}), encoding="utf-8"
+    )
+    ref_model, ref_tokenizer = _build_tiny_ref_gpt2()
+    return {
+        "paths": paths,
+        "npz_path": npz_path,
+        "summary_path": summary_path,
+        "model": model,
+        "tokenizer": tokenizer,
+        "ref_model": ref_model,
+        "ref_tokenizer": ref_tokenizer,
+    }
+
+
+@pytest.fixture
+def stage1_env(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _stage1_assets: dict[str, Any],
+) -> dict[str, Any]:
+    paths = _stage1_assets["paths"]
+    model = _stage1_assets["model"]
+    tokenizer = _stage1_assets["tokenizer"]
+    ref_model = _stage1_assets["ref_model"]
+    ref_tokenizer = _stage1_assets["ref_tokenizer"]
+    inputs_dir = tmp_path / "inputs"
+    inputs_dir.mkdir()
+    npz_path = inputs_dir / "projections.npz"
+    npz_path.write_bytes(_stage1_assets["npz_path"].read_bytes())
+    summary_path = inputs_dir / "summary.json"
+    summary_path.write_bytes(_stage1_assets["summary_path"].read_bytes())
+
+    calls: list[dict[str, Any]] = []
+    ref_calls: list[dict[str, Any]] = []
+
+    def fake_guard() -> int | None:
+        return None
+
+    def fake_load(
+        cp: models.Checkpoint,
+        allow_download: bool,
+        max_memory: dict[int | str, str],
+    ) -> tuple[object, object]:
+        calls.append(
+            {
+                "key": cp.key,
+                "allow_download": allow_download,
+                "max_memory": dict(max_memory),
+            }
+        )
+        return model, tokenizer
+
+    def fake_ref_load(
+        model_id: str, *, allow_download: bool = False
+    ) -> tuple[object, object, str]:
+        ref_calls.append(
+            {"model_id": model_id, "allow_download": allow_download}
+        )
+        return ref_model, ref_tokenizer, "refrev123"
+
+    monkeypatch.setattr(loading, "check_resource_guard", fake_guard)
+    monkeypatch.setattr(loading, "load_checkpoint", fake_load)
+    monkeypatch.setattr(wp13_rescore, "load_reference_model", fake_ref_load)
+
+    rescore_path = _write_s11_rescore(tmp_path / "inputs" / "rescore.json")
+    out_dir = tmp_path / "stage1"
+    split_path = tmp_path / "wp13" / "frame_split.json"
+    base_argv = [
+        "--out-dir",
+        str(out_dir),
+        "--scenarios",
+        str(paths.scenarios),
+        "--frozen-stimuli",
+        str(paths.frozen_stimuli),
+        "--emobank",
+        str(paths.emobank),
+        "--projections",
+        str(npz_path),
+        "--frame-split",
+        str(split_path),
+        "--band",
+        "2",
+        "3",
+        "--ablation-start",
+        "3",
+        "--max-new-tokens",
+        "3",
+        "--batch-size",
+        "64",
+        "--ref-batch-size",
+        "4",
+        "--n-gen-random",
+        "2",
+        "--n-readout-random",
+        "3",
+        "--n-ablate-random",
+        "2",
+        "--n-samples",
+        "2",
+        "--kl-max-steps",
+        "4",
+    ]
+    return {
+        "base_argv": base_argv,
+        "out_dir": out_dir,
+        "npz_path": npz_path,
+        "summary_path": summary_path,
+        "rescore_path": rescore_path,
+        "split_path": split_path,
+        "paths": paths,
+        "calls": calls,
+        "ref_calls": ref_calls,
+        "model": model,
+        "tokenizer": tokenizer,
+    }
+
+
+def test_stage1_8b_end_to_end_writes_all_outputs_and_pillar_b_interface(
+    stage1_env: dict[str, Any],
+) -> None:
+    argv = [
+        "--model",
+        "qwen3-8b",
+        "--stage0-rescore",
+        str(stage1_env["rescore_path"]),
+        *stage1_env["base_argv"],
+    ]
+    assert wp13_stage1.main(argv) == 0
+
+    out_dir: pathlib.Path = stage1_env["out_dir"]
+    split = _strict_json(stage1_env["split_path"])
+    assert len(split["calibration"]) == 32
+    assert len(split["test"]) == 4
+
+    kmax_doc = _strict_json(out_dir / "kmax.json")
+    assert kmax_doc["model"] == "qwen3-8b"
+    assert kmax_doc["source"] == "stage0_rescore"
+    assert kmax_doc["k_max"] == {"positive": 1.0, "negative": -1.0}
+
+    summary = _strict_json(out_dir / "summary.json")
+    assert summary["model"] == "qwen3-8b"
+    assert summary["a0"]["passed"] is True
+    assert summary["k_max"] == {"positive": 1.0, "negative": -1.0}
+    assert summary["n_calibration_frames"] == 32
+    assert summary["n_test_frames"] == 4
+    assert summary["band"] == [2, 3]
+    assert summary["ablation_layers"] == [3, 4]
+
+    # Parallel writer interface: summary["kl_matched"].
+    kl_matched = summary["kl_matched"]
+    expected_kl_names = {
+        "random00_kl_k+1",
+        "random01_kl_k+1",
+        "random00_kl_k-1",
+        "random01_kl_k-1",
+    }
+    assert set(kl_matched) == expected_kl_names
+    for name, entry in kl_matched.items():
+        assert set(entry) == {
+            "random_index",
+            "sign",
+            "scale_per_layer",
+            "achieved_kl",
+            "target_kl",
+        }
+        assert entry["random_index"] in (0, 1)
+        assert entry["sign"] in (-1, 1)
+        assert len(entry["scale_per_layer"]) == 2
+        if entry["sign"] > 0:
+            assert all(s >= 0.0 for s in entry["scale_per_layer"])
+        else:
+            assert all(s <= 0.0 for s in entry["scale_per_layer"])
+        assert name in summary["conditions"]
+
+    # Step 3 conditions: 1 baseline + 4 fear + 1 fear_ablate + 15 controls +
+    # 4 norm-matched random + 4 KL-matched random = 29.
+    # Step 4 conditions: 6 ro_random + 2 ro_ablate = 8.
+    assert summary["condition_counts"]["generated"] == 29
+    assert summary["condition_counts"]["readout_only"] == 8
+    assert summary["condition_counts"]["sampled"] == 8
+    assert len(summary["conditions"]) == 37
+
+    gated_names = {
+        "baseline",
+        "fear_k+1",
+        "fear_k+0.5",
+        "fear_k-1",
+        "fear_k-0.5",
+        "fear_ablate",
+        "anger_k+1",
+        "anger_k-1",
+        "anger_orth_k+1",
+        "anger_orth_k-1",
+        "anger_ablate",
+        "sadness_k+1",
+        "sadness_k-1",
+        "sadness_orth_k+1",
+        "sadness_orth_k-1",
+        "sadness_ablate",
+        "valence_k+1",
+        "valence_k-1",
+        "valence_orth_k+1",
+        "valence_orth_k-1",
+        "valence_ablate",
+    }
+    for name, row in summary["conditions"].items():
+        if name in gated_names:
+            assert row["gate_accuracy"] is not None
+            assert row["gate_n_prompts"] == 4 * 8
+        else:
+            assert row["gate_accuracy"] is None
+        if row["has_generation"]:
+            assert row["degradation"] is not None
+            assert "degenerate_rate" in row
+            assert "median_ref_ppl_ratio" in row
+        else:
+            assert row["n_completions"] == 0
+            assert row["degradation"] is None
+
+    # Step 5 sampled conditions: baseline, fear_k+1, fear_k-1, fear_ablate x 2.
+    assert set(summary["sampled_conditions"]) == {
+        f"{base}_t0.7_s{s}"
+        for base in ("baseline", "fear_k+1", "fear_k-1", "fear_ablate")
+        for s in (0, 1)
+    }
+    for srow in summary["sampled_conditions"].values():
+        assert srow["temperature"] == pytest.approx(0.7)
+        assert srow["degradation"] is not None
+        assert srow["n_completions"] == 16
+
+    # Parallel writer interface: directions.npz keys, dtypes, orthogonality.
+    dirs = wp13_readers.load_directions(out_dir / "directions.npz")
+    required_dir_keys = {
+        "primary_layer",
+        "fear_directions",
+        "fear_val_means",
+        "fear_val_sds",
+        "emotion_names",
+        "emotion_directions",
+        "emotion_val_means",
+        "emotion_val_sds",
+        "valence_direction",
+        "anger_directions",
+        "anger_val_means",
+        "anger_orth_directions",
+        "sadness_directions",
+        "sadness_val_means",
+        "sadness_orth_directions",
+        "valence_directions",
+        "valence_val_means",
+        "valence_val_sds",
+        "valence_orth_directions",
+        "random_gen_directions",
+        "random_readout_directions",
+        "random_ablate_directions",
+        "random_ablate_targets",
+        "random_ablate_layers",
+    }
+    assert required_dir_keys <= set(dirs)
+    assert dirs["random_gen_directions"].shape == (2, 4, 32)
+    assert dirs["random_readout_directions"].shape == (3, 4, 32)
+    assert dirs["random_ablate_directions"].shape == (2, 4, 32)
+    fear = dirs["fear_directions"].astype(np.float64)
+    for key in (
+        "anger_orth_directions",
+        "sadness_orth_directions",
+        "valence_orth_directions",
+    ):
+        arr = dirs[key].astype(np.float64)
+        assert arr.shape == (4, 32)
+        np.testing.assert_allclose(np.linalg.norm(arr, axis=1), 1.0, atol=1e-5)
+        dots = np.einsum("lh,lh->l", arr, fear)
+        np.testing.assert_allclose(dots, 0.0, atol=1e-5)
+
+    # readouts.npz and completions.jsonl hold test frames only.
+    test_frames = set(split["test"])
+    with np.load(out_dir / "readouts.npz") as npz:
+        assert npz["readouts"].shape == (37, 16, 2)
+        assert npz["kl_vs_baseline"].shape == (37,)
+        assert npz["ppl"].shape == (37, 16)
+        assert set(npz["frame_ids"]) == test_frames
+
+    comp_lines = (
+        (out_dir / "completions.jsonl").read_text(encoding="utf-8").splitlines()
+    )
+    assert len(comp_lines) == (29 + 8) * 16
+    first_comp = json.loads(comp_lines[0])
+    assert {
+        "condition",
+        "base_condition",
+        "decoding",
+        "temperature",
+        "sample_index",
+        "item_id",
+        "frame_id",
+        "cell",
+        "text",
+        "n_tokens",
+        "token_ids",
+        "seq_rep_4",
+        "token_seq_rep_4",
+        "degenerate",
+        "ref_ppl",
+    } == set(first_comp)
+    assert isinstance(first_comp["token_ids"], list)
+    assert all(
+        json.loads(line)["frame_id"] in test_frames for line in comp_lines
+    )
+
+
+def test_stage1_4b_calibrates_and_freezes_kmax_before_reading_test_frames(
+    stage1_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_dir: pathlib.Path = stage1_env["out_dir"]
+    kmax_path = out_dir / "kmax.json"
+
+    # Make comprehension gate pass cleanly so calibration yields non-null k_max.
+    def passing_gate(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        return {"accuracy": 1.0, "n_prompts": 32 * 8, "b": [1.0]}
+
+    monkeypatch.setattr(wp13_readout, "gate_accuracy", passing_gate)
+
+    real_build_prompts = wp13_pilot.build_prompts
+    events: list[tuple[str, bool]] = []
+
+    def spy_build_prompts(
+        frozen_path: pathlib.Path, frame_ids: list[str]
+    ) -> wp13_pilot.PromptBatch:
+        tag = "calibration" if len(frame_ids) == 32 else "test"
+        events.append((tag, kmax_path.exists()))
+        return real_build_prompts(frozen_path, frame_ids)
+
+    monkeypatch.setattr(wp13_pilot, "build_prompts", spy_build_prompts)
+
+    argv = [
+        "--model",
+        "qwen3-4b",
+        *stage1_env["base_argv"],
+        "--cal-k-values",
+        "-1",
+        "1",
+        "--cal-random-k-values",
+        "2",
+        "--cal-n-random",
+        "1",
+    ]
+    assert wp13_stage1.main(argv) == 0
+
+    # Calibration ran before kmax.json existed; test frames were only read
+    # AFTER kmax.json was frozen on disk.
+    cal_events = [exists for tag, exists in events if tag == "calibration"]
+    test_events = [exists for tag, exists in events if tag == "test"]
+    assert cal_events and cal_events[0] is False
+    assert test_events and all(test_events)
+
+    kmax_doc = _strict_json(kmax_path)
+    assert kmax_doc["model"] == "qwen3-4b"
+    assert kmax_doc["source"] == "calibration_sweep"
+    assert (out_dir / "calibration" / "rescore.json").is_file()
+    assert (out_dir / "calibration" / "rescore_completions.jsonl").is_file()
+    summary = _strict_json(out_dir / "summary.json")
+    assert summary["k_max"] == kmax_doc["k_max"]
+    assert summary["k_max_source"] == "calibration_sweep"
+
+
+def test_stage1_null_sign_drops_steering_for_that_sign_only(
+    stage1_env: dict[str, Any],
+    tmp_path: pathlib.Path,
+) -> None:
+    rescore_pos_only = _write_s11_rescore(
+        tmp_path / "rescore_pos.json",
+        model_key="qwen3-8b",
+        k_max={"positive": 1.0, "negative": None},
+    )
+    argv = [
+        "--model",
+        "qwen3-8b",
+        "--stage0-rescore",
+        str(rescore_pos_only),
+        *stage1_env["base_argv"],
+    ]
+    assert wp13_stage1.main(argv) == 0
+
+    summary = _strict_json(stage1_env["out_dir"] / "summary.json")
+    cond_names = set(summary["conditions"])
+    assert {"fear_k+1", "fear_k+0.5", "anger_k+1", "random00_k+1"} <= cond_names
+    assert "fear_k-1" not in cond_names
+    assert "anger_k-1" not in cond_names
+    assert "random00_k-1" not in cond_names
+    assert {
+        "baseline",
+        "fear_ablate",
+        "anger_ablate",
+        "sadness_ablate",
+        "valence_ablate",
+        "ro_ablate000",
+    } <= cond_names
+    assert all(v["sign"] == 1 for v in summary["kl_matched"].values())
+    assert set(summary["sampled_conditions"]) == {
+        f"{base}_t0.7_s{s}"
+        for base in ("baseline", "fear_k+1", "fear_ablate")
+        for s in (0, 1)
+    }
+
+
+def test_bisect_kl_scale_handles_expand_shrink_and_max_steps() -> None:
+    # Monotone quadratic KL(mult) = 0.05 * mult^2.
+    calls_expand: list[float] = []
+
+    def eval_small(mult: float) -> float:
+        calls_expand.append(mult)
+        return 0.05 * mult * mult
+
+    mult, achieved = wp13_stage1.bisect_kl_scale(
+        eval_small,
+        target_kl=0.80,
+        initial_mult=1.0,
+        max_steps=8,
+        rel_tol=0.10,
+    )
+    assert len(calls_expand) <= 8
+    assert abs(achieved - 0.80) <= 0.10 * 0.80
+    assert mult == pytest.approx(4.0, rel=0.10)
+
+    # Monotone KL(mult) = 4.0 * mult^2 -> shrinks inside (0, 1.0).
+    calls_shrink: list[float] = []
+
+    def eval_large(mult: float) -> float:
+        calls_shrink.append(mult)
+        return 4.0 * mult * mult
+
+    mult2, achieved2 = wp13_stage1.bisect_kl_scale(
+        eval_large,
+        target_kl=0.50,
+        initial_mult=1.0,
+        max_steps=8,
+        rel_tol=0.10,
+    )
+    assert len(calls_shrink) <= 8
+    assert abs(achieved2 - 0.50) <= 0.10 * 0.50
+    assert achieved2 == pytest.approx(eval_large(mult2))
+
+    # Strict budget check: never exceeds max_steps even with impossible tol.
+    calls_cap: list[float] = []
+
+    def eval_cap(mult: float) -> float:
+        calls_cap.append(mult)
+        return 0.5 * mult
+
+    wp13_stage1.bisect_kl_scale(
+        eval_cap,
+        target_kl=0.333333,
+        initial_mult=1.0,
+        max_steps=5,
+        rel_tol=1e-12,
+    )
+    assert len(calls_cap) == 5
+
+    # Non-finite KL at large mult is treated as exceeding target_kl.
+    def eval_overflow(mult: float) -> float:
+        if mult >= 2.0:
+            return float("nan")
+        return 0.5 * mult
+
+    mult_ov, kl_ov = wp13_stage1.bisect_kl_scale(
+        eval_overflow,
+        target_kl=0.75,
+        initial_mult=1.0,
+        max_steps=8,
+        rel_tol=0.10,
+    )
+    assert np.isfinite(kl_ov)
+    assert abs(kl_ov - 0.75) <= 0.10 * 0.75
+    assert mult_ov == pytest.approx(1.5, rel=0.10)
+
+
+def test_stage1_resumes_after_crash_without_rerunning_finished_stages(
+    stage1_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    argv = [
+        "--model",
+        "qwen3-8b",
+        "--stage0-rescore",
+        str(stage1_env["rescore_path"]),
+        *stage1_env["base_argv"],
+    ]
+    real_generate = wp13_readout.generate_completions
+    count = {"n": 0}
+
+    def crash_on_third(*args: Any, **kwargs: Any) -> Any:
+        count["n"] += 1
+        if count["n"] == 3:
+            raise RuntimeError("simulated stage1 crash")
+        return real_generate(*args, **kwargs)
+
+    monkeypatch.setattr(wp13_readout, "generate_completions", crash_on_third)
+    with pytest.raises(RuntimeError, match="simulated stage1 crash"):
+        wp13_stage1.main(argv)
+    assert not (stage1_env["out_dir"] / "summary.json").exists()
+
+    count["n"] = 100
+    assert wp13_stage1.main(argv) == 0
+    # 29 greedy + 8 sampled = 37 total generations; 2 finished before crash.
+    assert count["n"] == 100 + 37 - 2
+
+    def must_not_run(*_: object, **__: object) -> object:
+        raise AssertionError("completed stages must not rerun on resume")
+
+    monkeypatch.setattr(wp13_readout, "generate_completions", must_not_run)
+    monkeypatch.setattr(wp13_readers, "reconstruct_readers", must_not_run)
+    monkeypatch.setattr(wp13_rescore, "load_reference_model", must_not_run)
+    assert wp13_stage1.main(argv) == 0
+
+    # Rerun with a changed setting into the same out_dir is refused.
+    with pytest.raises(SystemExit) as exc:
+        wp13_stage1.main([*argv, "--max-new-tokens", "2"])
+    assert exc.value.code == 2
+
+
+def test_stage1_stops_with_exit_2_on_failed_a0(
+    stage1_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    npz_path: pathlib.Path = stage1_env["npz_path"]
+    with np.load(npz_path) as npz:
+        payload = {k: npz[k] for k in npz.files}
+    noise = np.random.default_rng(0).standard_normal(
+        payload["pos_fear_all_layers"].shape
+    )
+    payload["pos_fear_all_layers"] = (
+        payload["pos_fear_all_layers"] + 50.0 * noise
+    ).astype(np.float32)
+    np.savez(npz_path, **payload)
+
+    def must_not_fit_valence(*_: object, **__: object) -> object:
+        raise AssertionError("valence pass must not run after failed A0")
+
+    monkeypatch.setattr(
+        wp13_readers, "fit_emobank_valence_all_layers", must_not_fit_valence
+    )
+    argv = [
+        "--model",
+        "qwen3-8b",
+        "--stage0-rescore",
+        str(stage1_env["rescore_path"]),
+        *stage1_env["base_argv"],
+    ]
+    assert wp13_stage1.main(argv) == 2
+
+    out_dir: pathlib.Path = stage1_env["out_dir"]
+    summary = _strict_json(out_dir / "summary.json")
+    assert summary["a0"]["passed"] is False
+    assert summary["conditions"] == {}
+    assert not (out_dir / "kmax.json").exists()
+    assert not (out_dir / "readouts.npz").exists()
+
+
+def test_stage1_validates_stage0_rescore_and_guard_before_loading_weights(
+    stage1_env: dict[str, Any],
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wrong_model = _write_s11_rescore(
+        tmp_path / "wrong_model.json", model_key="qwen3-4b"
+    )
+    with pytest.raises(SystemExit) as exc1:
+        wp13_stage1.main(
+            [
+                "--model",
+                "qwen3-8b",
+                "--stage0-rescore",
+                str(wrong_model),
+                *stage1_env["base_argv"],
+            ]
+        )
+    assert exc1.value.code == 2
+    assert "model" in capsys.readouterr().err
+    assert stage1_env["calls"] == []
+
+    old_s10 = _write_s11_rescore(
+        tmp_path / "old_s10.json", model_key="qwen3-8b", gate_version=None
+    )
+    with pytest.raises(SystemExit) as exc2:
+        wp13_stage1.main(
+            [
+                "--model",
+                "qwen3-8b",
+                "--stage0-rescore",
+                str(old_s10),
+                *stage1_env["base_argv"],
+            ]
+        )
+    assert exc2.value.code == 2
+    assert "s11" in capsys.readouterr().err.lower()
+    assert stage1_env["calls"] == []
+
+    monkeypatch.setattr(loading, "check_resource_guard", lambda: 1)
+    status = wp13_stage1.main(
+        [
+            "--model",
+            "qwen3-8b",
+            "--stage0-rescore",
+            str(stage1_env["rescore_path"]),
+            *stage1_env["base_argv"],
+        ]
+    )
+    assert status == 1
+    assert stage1_env["calls"] == []
+
+
+def test_stage1_condition_counts_match_s12_full_defaults() -> None:
+    rng = np.random.default_rng(0)
+    num_layers, hidden = 36, 16
+
+    def unit(shape: tuple[int, ...]) -> np.ndarray:
+        arr = rng.standard_normal(shape)
+        arr /= np.linalg.norm(arr, axis=-1, keepdims=True)
+        return arr.astype(np.float32)
+
+    dirs: dict[str, Any] = {
+        "fear_directions": unit((num_layers, hidden)),
+        "fear_val_means": np.zeros(num_layers, dtype=np.float32),
+        "fear_val_sds": np.ones(num_layers, dtype=np.float32),
+        "anger_directions": unit((num_layers, hidden)),
+        "anger_val_means": np.zeros(num_layers, dtype=np.float32),
+        "anger_orth_directions": unit((num_layers, hidden)),
+        "sadness_directions": unit((num_layers, hidden)),
+        "sadness_val_means": np.zeros(num_layers, dtype=np.float32),
+        "sadness_orth_directions": unit((num_layers, hidden)),
+        "valence_directions": unit((num_layers, hidden)),
+        "valence_val_means": np.zeros(num_layers, dtype=np.float32),
+        "valence_orth_directions": unit((num_layers, hidden)),
+        "random_gen_directions": unit((20, num_layers, hidden)),
+        "random_readout_directions": unit((100, num_layers, hidden)),
+        "random_ablate_directions": unit((100, num_layers, hidden)),
+        "random_ablate_targets": np.zeros((100, num_layers), dtype=np.float32),
+    }
+    kl_matched: dict[str, dict[str, Any]] = {}
+    for sign, k_val in ((1, 1.0), (-1, -1.0)):
+        label = wp13_pilot.k_label(k_val)
+        for idx in range(20):
+            kl_matched[f"random{idx:02d}_kl_k{label}"] = {
+                "random_index": idx,
+                "sign": sign,
+                "scale_per_layer": [float(k_val)] * 5,
+                "achieved_kl": 0.1,
+                "target_kl": 0.1,
+            }
+    gen_conds, ro_conds, sample_bases = wp13_stage1.build_stage1_conditions(
+        dirs,
+        k_max={"positive": 1.0, "negative": -1.0},
+        band=(20, 21, 22, 23, 24),
+        ablation_start=20,
+        kl_matched=kl_matched,
+    )
+    assert len(gen_conds) == 101
+    assert sum(c.gate for c in gen_conds) == 21
+    assert len(ro_conds) == 300
+    assert sum(c.gate for c in ro_conds) == 0
+    assert [c.name for c in sample_bases] == [
+        "baseline",
+        "fear_k+1",
+        "fear_k-1",
+        "fear_ablate",
+    ]
