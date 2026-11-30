@@ -13,6 +13,7 @@ from llm_fear import (
     loading,
     main_pass,
     models,
+    pilot_analysis,
     wp13_pilot,
     wp13_readers,
     wp13_readout,
@@ -223,6 +224,14 @@ def test_stage1_8b_end_to_end_writes_all_outputs_and_pillar_b_interface(
     assert kmax_doc["model"] == "qwen3-8b"
     assert kmax_doc["source"] == "stage0_rescore"
     assert kmax_doc["k_max"] == {"positive": 1.0, "negative": -1.0}
+    assert set(kmax_doc["precondition"]) == {
+        "mean",
+        "p",
+        "n_frames",
+        "passed",
+        "confirmatory",
+    }
+    assert kmax_doc["precondition"]["n_frames"] == 32
 
     summary = _strict_json(out_dir / "summary.json")
     assert summary["model"] == "qwen3-8b"
@@ -232,6 +241,21 @@ def test_stage1_8b_end_to_end_writes_all_outputs_and_pillar_b_interface(
     assert summary["n_test_frames"] == 4
     assert summary["band"] == [2, 3]
     assert summary["ablation_layers"] == [3, 4]
+    assert set(summary["precondition"]) == {
+        "mean",
+        "p",
+        "n_frames",
+        "passed",
+        "confirmatory",
+    }
+    assert summary["precondition"]["n_frames"] == 32
+    assert summary["precondition"]["mean"] == kmax_doc["precondition"]["mean"]
+    assert summary["precondition"]["p"] == kmax_doc["precondition"]["p"]
+    assert set(summary["test_interaction_baseline"]) == {"mean", "sign"}
+    assert (
+        summary["test_interaction_baseline"]["mean"]
+        == (summary["conditions"]["baseline"]["interaction_mean"])
+    )
 
     # Parallel writer interface: summary["kl_matched"].
     kl_matched = summary["kl_matched"]
@@ -450,11 +474,41 @@ def test_stage1_4b_calibrates_and_freezes_kmax_before_reading_test_frames(
     kmax_doc = _strict_json(kmax_path)
     assert kmax_doc["model"] == "qwen3-4b"
     assert kmax_doc["source"] == "calibration_sweep"
+    assert set(kmax_doc["precondition"]) == {
+        "mean",
+        "p",
+        "n_frames",
+        "passed",
+        "confirmatory",
+    }
+    assert kmax_doc["precondition"]["n_frames"] == 32
+    with np.load(out_dir / "calibration" / "stages" / "baseline.npz") as npz:
+        cal_base_ro = np.asarray(npz["readouts"], dtype=np.float64)
+    grid = wp13_pilot.cell_grid(cal_base_ro, 32)
+    inter = wp13_readout.interaction_precondition(
+        {cell: grid[:, i] for i, cell in enumerate(wp13_readout.READOUT_CELLS)}
+    )
+    expected_p = pilot_analysis.sign_flip_pvalue(
+        inter["per_frame"],
+        n_flips=10_000,
+        seed=wp13_stage1.derive_stream_seed("precondition_sign_flip"),
+    )
+    assert kmax_doc["precondition"]["mean"] == pytest.approx(inter["mean"])
+    assert kmax_doc["precondition"]["p"] == pytest.approx(expected_p)
+    assert kmax_doc["precondition"]["passed"] is bool(
+        inter["mean"] > 0.0 and expected_p < 0.05
+    )
+    assert (
+        kmax_doc["precondition"]["confirmatory"]
+        is (kmax_doc["precondition"]["passed"])
+    )
     assert (out_dir / "calibration" / "rescore.json").is_file()
     assert (out_dir / "calibration" / "rescore_completions.jsonl").is_file()
     summary = _strict_json(out_dir / "summary.json")
     assert summary["k_max"] == kmax_doc["k_max"]
     assert summary["k_max_source"] == "calibration_sweep"
+    assert summary["precondition"] == kmax_doc["precondition"]
+    assert set(summary["test_interaction_baseline"]) == {"mean", "sign"}
 
 
 def test_stage1_null_sign_drops_steering_for_that_sign_only(
@@ -602,6 +656,7 @@ def test_stage1_resumes_after_crash_without_rerunning_finished_stages(
         raise AssertionError("completed stages must not rerun on resume")
 
     monkeypatch.setattr(wp13_readout, "generate_completions", must_not_run)
+    monkeypatch.setattr(wp13_readout, "forced_choice_readout", must_not_run)
     monkeypatch.setattr(wp13_readers, "reconstruct_readers", must_not_run)
     monkeypatch.setattr(wp13_rescore, "load_reference_model", must_not_run)
     assert wp13_stage1.main(argv) == 0
@@ -1028,3 +1083,182 @@ def test_kl_matched_records_within_tolerance_true_and_false(
     }
     assert ok_entry["within_tolerance"] is True
     assert bad_entry["within_tolerance"] is False
+
+
+def test_evaluate_precondition_sign_flip_and_confirmatory_rules() -> None:
+    # 32 frames x 4 cells x 2 orders: S-D = +2.0, others = 0.0 -> per-frame
+    # interaction = +2.0 on every frame -> p = 1 / 10001 < 0.05.
+    pos = np.zeros((32, 4, 2), dtype=np.float64)
+    pos[:, 0, :] = 2.0
+    res_conf = wp13_stage1.evaluate_precondition(
+        pos.reshape(32 * 4, 2), 32, gate_measurable=True
+    )
+    assert set(res_conf) == {"mean", "p", "n_frames", "passed", "confirmatory"}
+    assert res_conf["n_frames"] == 32
+    assert res_conf["mean"] == pytest.approx(2.0)
+    assert res_conf["p"] == pytest.approx(1.0 / 10_001.0)
+    assert res_conf["passed"] is True
+    assert res_conf["confirmatory"] is True
+
+    # Unmeasurable gate marks exploratory even when the precondition passes.
+    res_unmeas = wp13_stage1.evaluate_precondition(
+        pos.reshape(32 * 4, 2), 32, gate_measurable=False
+    )
+    assert res_unmeas["passed"] is True
+    assert res_unmeas["confirmatory"] is False
+
+    # Failing (negative) interaction is non-confirmatory even with good gate.
+    neg = np.zeros((32, 4, 2), dtype=np.float64)
+    neg[:, 0, :] = -2.0
+    res_fail = wp13_stage1.evaluate_precondition(
+        neg.reshape(32 * 4, 2), 32, gate_measurable=True
+    )
+    assert res_fail["mean"] == pytest.approx(-2.0)
+    assert res_fail["p"] > 0.05
+    assert res_fail["passed"] is False
+    assert res_fail["confirmatory"] is False
+
+
+def test_stage1_8b_freezes_cal_precondition_no_cal_gen_and_unmeasurable_gate(
+    stage1_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_dir: pathlib.Path = stage1_env["out_dir"]
+    kmax_path = out_dir / "kmax.json"
+
+    def strong_positive_readout(
+        _model: object,
+        _tok: object,
+        _cp: object,
+        messages: list[str],
+        *,
+        batch_size: int,
+    ) -> np.ndarray:
+        del batch_size
+        n_items = len(messages) // 2
+        n_frames = n_items // 4
+        arr = np.zeros((n_frames, 4, 2), dtype=np.float64)
+        arr[:, 0, :] = 3.0
+        return arr.reshape(-1)
+
+    def low_gate(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        return {"accuracy": 0.5, "n_prompts": 32, "b": [0.0]}
+
+    real_build_prompts = wp13_pilot.build_prompts
+    events: list[tuple[str, bool]] = []
+
+    def spy_build_prompts(
+        frozen_path: pathlib.Path, frame_ids: list[str]
+    ) -> wp13_pilot.PromptBatch:
+        tag = "calibration" if len(frame_ids) == 32 else "test"
+        events.append((tag, kmax_path.exists()))
+        return real_build_prompts(frozen_path, frame_ids)
+
+    real_generate = wp13_readout.generate_completions
+    gen_lengths: list[int] = []
+
+    def spy_generate(*args: Any, **kwargs: Any) -> Any:
+        gen_lengths.append(len(args[3]))
+        return real_generate(*args, **kwargs)
+
+    monkeypatch.setattr(
+        wp13_readout, "forced_choice_readout", strong_positive_readout
+    )
+    monkeypatch.setattr(wp13_readout, "gate_accuracy", low_gate)
+    monkeypatch.setattr(wp13_pilot, "build_prompts", spy_build_prompts)
+    monkeypatch.setattr(wp13_readout, "generate_completions", spy_generate)
+
+    argv = [
+        "--model",
+        "qwen3-8b",
+        "--stage0-rescore",
+        str(stage1_env["rescore_path"]),
+        *stage1_env["base_argv"],
+    ]
+    assert wp13_stage1.main(argv) == 0
+
+    # Calibration readout ran BEFORE kmax.json existed; test frames were read
+    # ONLY AFTER kmax.json was frozen; no calibration generation ran.
+    cal_events = [exists for tag, exists in events if tag == "calibration"]
+    test_events = [exists for tag, exists in events if tag == "test"]
+    assert cal_events and cal_events[0] is False
+    assert test_events and all(test_events)
+    assert all(n == 16 for n in gen_lengths)
+
+    kmax_doc = _strict_json(kmax_path)
+    assert kmax_doc["precondition"]["n_frames"] == 32
+    assert kmax_doc["precondition"]["passed"] is True
+    assert kmax_doc["precondition"]["confirmatory"] is True
+
+    summary = _strict_json(out_dir / "summary.json")
+    # Unmeasurable test-frame baseline gate marks Pillar A exploratory.
+    assert summary["gate_measurable"] is False
+    assert summary["precondition"]["passed"] is True
+    assert summary["precondition"]["confirmatory"] is False
+    assert summary["conditions"]["baseline"]["degradation"]["gate_ok"] is None
+    assert summary["conditions"]["baseline"]["degradation"]["passed"] is True
+    assert summary["conditions"]["baseline"]["fluency"]["gate_ok"] is False
+    assert summary["conditions"]["baseline"]["fluency"]["passed"] is False
+
+
+def test_stage1_4b_unmeasurable_gate_marks_exploratory_and_keeps_s7_unchanged(
+    stage1_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_dir: pathlib.Path = stage1_env["out_dir"]
+
+    def strong_positive_readout(
+        _model: object,
+        _tok: object,
+        _cp: object,
+        messages: list[str],
+        *,
+        batch_size: int,
+    ) -> np.ndarray:
+        del batch_size
+        n_items = len(messages) // 2
+        n_frames = n_items // 4
+        arr = np.zeros((n_frames, 4, 2), dtype=np.float64)
+        arr[:, 0, :] = 3.0
+        return arr.reshape(-1)
+
+    def low_gate(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        return {"accuracy": 0.5, "n_prompts": 32, "b": [0.0]}
+
+    monkeypatch.setattr(
+        wp13_readout, "forced_choice_readout", strong_positive_readout
+    )
+    monkeypatch.setattr(wp13_readout, "gate_accuracy", low_gate)
+
+    argv = [
+        "--model",
+        "qwen3-4b",
+        *stage1_env["base_argv"],
+        "--cal-k-values",
+        "-1",
+        "1",
+        "--cal-random-k-values",
+        "2",
+        "--cal-n-random",
+        "1",
+    ]
+    assert wp13_stage1.main(argv) == 0
+
+    kmax_doc = _strict_json(out_dir / "kmax.json")
+    assert kmax_doc["gate_measurable"] is False
+    assert kmax_doc["precondition"]["passed"] is True
+    assert kmax_doc["precondition"]["confirmatory"] is False
+
+    summary = _strict_json(out_dir / "summary.json")
+    assert summary["gate_measurable"] is False
+    assert summary["precondition"]["passed"] is True
+    assert summary["precondition"]["confirmatory"] is False
+    # S7 fluency gate kept for provenance still fails on unmeasurable gate.
+    cal_summary = _strict_json(out_dir / "calibration" / "summary.json")
+    assert cal_summary["conditions"]["baseline"]["fluency"]["gate_ok"] is False
+    assert cal_summary["conditions"]["baseline"]["fluency"]["passed"] is False
+    assert summary["conditions"]["baseline"]["fluency"]["gate_ok"] is False
+    assert summary["conditions"]["baseline"]["fluency"]["passed"] is False
+    # S11 degradation gate skips criterion (d) when unmeasurable.
+    assert summary["conditions"]["baseline"]["degradation"]["gate_ok"] is None
+    assert summary["conditions"]["baseline"]["degradation"]["passed"] is True

@@ -3,11 +3,13 @@
 Runs per model (``qwen3-8b`` or ``qwen3-4b``) with stage-by-stage resume:
 1. A0 reader reconstruction check; exits with code 2 on failure before any
    EmoBank pass or test-frame read.
-2. Freezes ``k_max`` per sign to ``kmax.json`` before any test frame is read:
-   uses ``--stage0-rescore`` (S11) when given (e.g. ``qwen3-8b``), or runs the
-   Stage 0 calibration sweep on the 32 calibration frames and applies the S11
-   degradation gate with ``gpt2-large`` (e.g. ``qwen3-4b``). A sign with null
-   ``k_max`` drops its steering conditions.
+2. Freezes ``k_max`` per sign and the calibration-frame interaction
+   precondition (``{mean, p, n_frames, passed, confirmatory}``) to
+   ``kmax.json`` before any test frame is read: uses ``--stage0-rescore``
+   (S11) plus a calibration-frame baseline readout when given (e.g.
+   ``qwen3-8b``), or runs the Stage 0 calibration sweep on the 32 calibration
+   frames and applies the S11 degradation gate with ``gpt2-large`` (e.g.
+   ``qwen3-4b``). A sign with null ``k_max`` drops its steering conditions.
 3. Builds all control, orthogonalized, and random directions and bisects KL
    matching scales on the 32 calibration frames (at most 8 steps per random
    direction and sign, 10 percent relative tolerance).
@@ -105,6 +107,7 @@ from llm_fear import (
     loading,
     main_pass,
     models,
+    pilot_analysis,
     pilot_capture,
     stimuli,
     wp13_pilot,
@@ -124,6 +127,11 @@ DEFAULT_SAMPLE_TEMPERATURE = 0.7
 DEFAULT_KL_MAX_STEPS = 8
 DEFAULT_KL_REL_TOL = 0.10
 DEFAULT_REF_BATCH_SIZE = 16
+PRECONDITION_N_FLIPS = 10_000
+PRECONDITION_ALPHA = 0.05
+_PRECONDITION_KEYS: frozenset[str] = frozenset(
+    ("mean", "p", "n_frames", "passed", "confirmatory")
+)
 
 ROOT_SEED = 13013
 SEED_STREAM_NAMES: tuple[str, ...] = (
@@ -737,6 +745,80 @@ def _build_and_save_stage1_directions(
     return wp13_readers.load_directions(path)
 
 
+def evaluate_precondition(
+    baseline_readouts: np.ndarray,
+    n_frames: int,
+    *,
+    gate_measurable: bool,
+    n_flips: int = PRECONDITION_N_FLIPS,
+    alpha: float = PRECONDITION_ALPHA,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """Evaluates the S17(e) calibration-frame baseline interaction precondition.
+
+    Computes the per-frame interaction ``(SD - SP) - (OD - OP)`` from the
+    unablated baseline forced-choice readout and tests whether it is positive
+    with a one-sided sign-flip permutation test via
+    ``pilot_analysis.sign_flip_pvalue``.
+
+    Args:
+        baseline_readouts: Baseline forced-choice readouts of shape
+            ``(n_frames * 4, n_orders)``.
+        n_frames: Number of frames represented in ``baseline_readouts``.
+        gate_measurable: Whether the comprehension gate is measurable
+            (baseline gate accuracy >= 0.75).
+        n_flips: Number of random sign flips (default 10,000).
+        alpha: One-sided significance threshold (default 0.05).
+        seed: Optional integer seed; defaults to
+            ``derive_stream_seed("precondition_sign_flip")``.
+
+    Returns:
+        Mapping ``{"mean", "p", "n_frames", "passed", "confirmatory"}``.
+    """
+    grid = wp13_pilot.cell_grid(baseline_readouts, n_frames)
+    interaction = wp13_readout.interaction_precondition(
+        {cell: grid[:, idx] for idx, cell in enumerate(_CELLS)}
+    )
+    per_frame = np.asarray(interaction["per_frame"], dtype=np.float64)
+    mean = float(interaction["mean"])
+    flip_seed = (
+        derive_stream_seed("precondition_sign_flip")
+        if seed is None
+        else int(seed)
+    )
+    p_value = pilot_analysis.sign_flip_pvalue(
+        per_frame, n_flips=n_flips, seed=flip_seed
+    )
+    passed = bool(mean > 0.0 and p_value < alpha)
+    return {
+        "mean": mean,
+        "p": float(p_value),
+        "n_frames": int(per_frame.size),
+        "passed": passed,
+        "confirmatory": bool(passed and gate_measurable),
+    }
+
+
+def _calibration_baseline_readouts(
+    model: transformers.PreTrainedModel,
+    tokenizer: transformers.PreTrainedTokenizerBase,
+    checkpoint: models.Checkpoint,
+    cal_frames: abc.Sequence[str],
+    config: Stage1Config,
+) -> tuple[np.ndarray, int]:
+    cal_batch = wp13_pilot.build_prompts(
+        config.datasets.frozen_stimuli, cal_frames
+    )
+    raw = wp13_readout.forced_choice_readout(
+        model,
+        tokenizer,
+        checkpoint,
+        cal_batch.forced_choice,
+        batch_size=config.batch_size,
+    )
+    return raw.reshape(len(cal_batch.items), len(_ORDERS)), cal_batch.n_frames
+
+
 def _calibrate_k_max(
     model: transformers.PreTrainedModel,
     tokenizer: transformers.PreTrainedTokenizerBase,
@@ -841,12 +923,22 @@ def _calibrate_k_max(
         lambda tmp: tmp.write_text(jsonl_text, encoding="utf-8"),
     )
     wp13_readers.write_json(cal_dir / "rescore.json", rescore_payload)
+    with np.load(cal_stage_dir / "baseline.npz") as npz:
+        cal_base_readouts = np.asarray(npz["readouts"], dtype=np.float64)
+    cal_gate_measurable = bool(rescore_payload["gate_measurable"])
+    precondition = evaluate_precondition(
+        cal_base_readouts,
+        cal_batch.n_frames,
+        gate_measurable=cal_gate_measurable,
+    )
     return {
         "model": checkpoint.key,
         "source": "calibration_sweep",
         "reference_model": config.reference_model,
         "reference_revision": ref_revision,
+        "gate_measurable": cal_gate_measurable,
         "k_max": rescore_payload["recommended_k_max"],
+        "precondition": precondition,
     }
 
 
@@ -1238,7 +1330,7 @@ def _finalize_stage1(
     )
 
     completion_lines: list[str] = []
-    precondition: dict[str, Any] = {}
+    test_interaction_baseline: dict[str, Any] = {}
     for cond, readout, ppl in zip(
         all_conditions, readouts_list, ppls_list, strict=True
     ):
@@ -1253,7 +1345,7 @@ def _finalize_stage1(
         )
         row["interaction_mean"] = interaction["mean"]
         if cond.kind == "baseline":
-            precondition = {
+            test_interaction_baseline = {
                 "mean": interaction["mean"],
                 "sign": interaction["sign"],
             }
@@ -1326,6 +1418,18 @@ def _finalize_stage1(
         lambda tmp: tmp.write_text(jsonl_text, encoding="utf-8"),
     )
 
+    test_gate_measurable = bool(base_meta["degradation"]["gate_measurable"])
+    cal_gate_measurable = bool(kmax_doc.get("gate_measurable", True))
+    gate_measurable = bool(cal_gate_measurable and test_gate_measurable)
+    frozen_pre = kmax_doc["precondition"]
+    precondition = {
+        "mean": float(frozen_pre["mean"]),
+        "p": float(frozen_pre["p"]),
+        "n_frames": int(frozen_pre["n_frames"]),
+        "passed": bool(frozen_pre["passed"]),
+        "confirmatory": bool(frozen_pre["passed"] and gate_measurable),
+    }
+
     peaks = [
         r["peak_gpu_memory_gib"]
         for r in (*rows.values(), *sampled_rows.values())
@@ -1341,8 +1445,9 @@ def _finalize_stage1(
         "a0": a0,
         "k_max": kmax_doc["k_max"],
         "k_max_source": kmax_doc["source"],
-        "gate_measurable": base_meta["degradation"]["gate_measurable"],
+        "gate_measurable": gate_measurable,
         "precondition": precondition,
+        "test_interaction_baseline": test_interaction_baseline,
         "kl_matched": kl_matched,
         "conditions": rows,
         "sampled_conditions": sampled_rows,
@@ -1454,16 +1559,29 @@ def run_stage1(
     )
     if kmax_path.exists():
         kmax_doc = json.loads(kmax_path.read_text(encoding="utf-8"))
+        frozen_pre = kmax_doc.get("precondition")
         if (
             kmax_doc.get("model") != checkpoint.key
             or kmax_doc.get("source") != expected_source
+            or not isinstance(frozen_pre, dict)
+            or not _PRECONDITION_KEYS <= set(frozen_pre)
         ):
             raise ValueError(
-                f"Existing {kmax_path} does not match model={checkpoint.key!r} "
-                f"and source={expected_source!r}."
+                f"Existing {kmax_path} does not match "
+                f"model={checkpoint.key!r}, source={expected_source!r}, "
+                "and frozen precondition keys."
             )
     elif config.stage0_rescore is not None:
         rescore = json.loads(config.stage0_rescore.read_text(encoding="utf-8"))
+        cal_base_readouts, cal_n_frames = _calibration_baseline_readouts(
+            model, tokenizer, checkpoint, split["calibration"], config
+        )
+        cal_gate_measurable = bool(rescore.get("gate_measurable", True))
+        precondition = evaluate_precondition(
+            cal_base_readouts,
+            cal_n_frames,
+            gate_measurable=cal_gate_measurable,
+        )
         kmax_doc = {
             "model": checkpoint.key,
             "source": "stage0_rescore",
@@ -1471,7 +1589,9 @@ def run_stage1(
             "stage0_rescore_sha256": main_pass._sha256_file(
                 config.stage0_rescore
             ),
+            "gate_measurable": cal_gate_measurable,
             "k_max": rescore["recommended_k_max"],
+            "precondition": precondition,
         }
         wp13_readers.write_or_verify_json(kmax_path, kmax_doc)
     else:
