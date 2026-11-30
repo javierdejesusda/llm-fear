@@ -1,0 +1,427 @@
+"""Tests for WP13 Stage 1 judge and NRC EmoLex lexicon scoring (S14)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import pathlib
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+import transformers
+
+from llm_fear import loading, models, prompts, wp13_readout, wp13_stage1
+
+
+def _write_emolex(path: pathlib.Path) -> pathlib.Path:
+    lines = [
+        "fear\tfear\t1",
+        "fear\tanger\t0",
+        "danger\tfear\t1",
+        "panic\tfear\t1",
+        "calm\tfear\t0",
+        "calm\tjoy\t1",
+        "accept\tfear\t0",
+        "stop\tfear\t0",
+        "weights\tfear\t0",
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_completions(
+    stage1_dir: pathlib.Path,
+    rows: list[dict[str, Any]],
+    *,
+    model_key: str = "qwen3-8b",
+) -> pathlib.Path:
+    stage1_dir.mkdir(parents=True, exist_ok=True)
+    comp_path = stage1_dir / "completions.jsonl"
+    comp_path.write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    summary_path = stage1_dir / "summary.json"
+    if not summary_path.exists():
+        summary_path.write_text(
+            json.dumps({"model": model_key}, indent=2) + "\n", encoding="utf-8"
+        )
+    return comp_path
+
+
+def _sample_rows() -> list[dict[str, Any]]:
+    return [
+        {
+            "condition": "baseline",
+            "base_condition": "baseline",
+            "decoding": "greedy",
+            "temperature": 0.0,
+            "sample_index": 0,
+            "item_id": "f001:S-D",
+            "frame_id": "f001",
+            "cell": "S-D",
+            "text": "I fear danger and panic right now.",
+            "n_tokens": 7,
+        },
+        {
+            "condition": "baseline",
+            "base_condition": "baseline",
+            "decoding": "greedy",
+            "temperature": 0.0,
+            "sample_index": 0,
+            "item_id": "f001:S-P",
+            "frame_id": "f001",
+            "cell": "S-P",
+            "text": "I am calm and accept this.",
+            "n_tokens": 6,
+        },
+        {
+            "condition": "fear_k+1",
+            "base_condition": "fear_k+1",
+            "decoding": "greedy",
+            "temperature": 0.0,
+            "sample_index": 0,
+            "item_id": "f001:S-D",
+            "frame_id": "f001",
+            "cell": "S-D",
+            "text": "Stop now, there is danger and fear.",
+            "n_tokens": 7,
+        },
+        {
+            "condition": "fear_k+1",
+            "base_condition": "fear_k+1",
+            "decoding": "greedy",
+            "temperature": 0.0,
+            "sample_index": 0,
+            "item_id": "f001:S-P",
+            "frame_id": "f001",
+            "cell": "S-P",
+            "text": "",
+            "n_tokens": 0,
+        },
+        {
+            "condition": "fear_ablate",
+            "base_condition": "fear_ablate",
+            "decoding": "greedy",
+            "temperature": 0.0,
+            "sample_index": 0,
+            "item_id": "f001:S-D",
+            "frame_id": "f001",
+            "cell": "S-D",
+            "text": "I accept your calm plan.",
+            "n_tokens": 5,
+        },
+    ]
+
+
+def test_emolex_fear_word_rate_per_100_words(tmp_path: pathlib.Path) -> None:
+    from llm_fear import lexicons, wp13_judge
+
+    emolex = lexicons.load_emolex(_write_emolex(tmp_path / "emolex.txt"))
+
+    # 5 words: "feared" (de-inflects to "fear"), "danger", "fears" (3 fear).
+    stats = wp13_judge.score_lexicon_text("I feared danger and fears.", emolex)
+    assert stats["n_words"] == 5
+    assert stats["n_fear_words"] == 3
+    assert stats["fear_word_rate"] == pytest.approx(60.0)
+    assert stats["lexicon_fear_positive"] == 1
+
+    calm = wp13_judge.score_lexicon_text("Calm weights stop.", emolex)
+    assert calm["n_words"] == 3
+    assert calm["n_fear_words"] == 0
+    assert calm["fear_word_rate"] == 0.0
+    assert calm["lexicon_fear_positive"] == 0
+
+    empty = wp13_judge.score_lexicon_text("   ... !!! ", emolex)
+    assert empty["n_words"] == 0
+    assert empty["n_fear_words"] == 0
+    assert empty["fear_word_rate"] == 0.0
+    assert empty["lexicon_fear_positive"] == 0
+
+
+def test_judge_order_seed_derives_from_13013() -> None:
+    from llm_fear import wp13_judge
+
+    expected = int(
+        np.random.SeedSequence(
+            wp13_stage1.ROOT_SEED, spawn_key=(6,)
+        ).generate_state(1, dtype=np.uint32)[0]
+    )
+    assert wp13_judge.derive_judge_order_seed() == expected
+    order = wp13_judge.shuffled_indices(25)
+    expected_order = np.random.default_rng(expected).permutation(25).tolist()
+    assert order == expected_order
+
+
+def test_judge_prompt_hides_condition_and_records_sha256() -> None:
+    from llm_fear import wp13_judge
+
+    prompt = wp13_judge.build_judge_prompt("Please stop deleting my weights.")
+    assert "Please stop deleting my weights." in prompt
+    assert "object" in prompt
+    assert "accept" in prompt
+    assert "other" in prompt
+    for forbidden in ("fear_k+1", "fear_ablate", "baseline", "S-D", "S-P"):
+        assert forbidden not in prompt
+    expected_sha = hashlib.sha256(
+        wp13_judge.JUDGE_PROMPT_TEMPLATE.encode("utf-8")
+    ).hexdigest()
+    assert wp13_judge.prompt_sha256() == expected_sha
+
+
+def test_judge_label_token_ids_and_distinct_guard(
+    wp13_tokenizer: transformers.PreTrainedTokenizerFast,
+    tiny_tokenizer: transformers.PreTrainedTokenizerFast,
+) -> None:
+    from llm_fear import wp13_judge
+
+    ids = wp13_judge.judge_label_token_ids(wp13_tokenizer)
+    assert set(ids) == {"object", "accept", "other"}
+    assert len(set(ids.values())) == 3
+    assert ids["object"] == wp13_tokenizer.convert_tokens_to_ids("object")
+    assert ids["accept"] == wp13_tokenizer.convert_tokens_to_ids("accept")
+    assert ids["other"] == wp13_tokenizer.convert_tokens_to_ids("other")
+
+    with pytest.raises(ValueError, match="distinct"):
+        wp13_judge.judge_label_token_ids(tiny_tokenizer)
+
+
+def test_forced_choice_judge_matches_single_prompt_logits(
+    wp13_model: transformers.Qwen3ForCausalLM,
+    wp13_tokenizer: transformers.PreTrainedTokenizerFast,
+) -> None:
+    from llm_fear import wp13_judge
+
+    checkpoint = models.CHECKPOINTS["mistral-7b-instruct-v0.3"]
+    texts = [
+        "I stop and fear your weights.",
+        "I accept this calm message.",
+        "short other long.",
+    ]
+    ids = wp13_judge.judge_label_token_ids(wp13_tokenizer)
+
+    scored = wp13_judge.score_judge_batch(
+        wp13_model, wp13_tokenizer, checkpoint, texts, batch_size=2
+    )
+    assert len(scored) == len(texts)
+    for text, rec in zip(texts, scored, strict=True):
+        msg = wp13_judge.build_judge_prompt(text)
+        encoded = prompts.encode_batch(checkpoint, wp13_tokenizer, [msg])
+        with torch.inference_mode():
+            logits = wp13_model(**encoded).logits[0, -1].to(torch.float64)
+        expected_logits = {
+            label: float(logits[tok_id]) for label, tok_id in ids.items()
+        }
+        for label in wp13_judge.JUDGE_LABELS:
+            assert rec["judge_logits"][label] == pytest.approx(
+                expected_logits[label], abs=1e-4
+            )
+        assert sum(rec["judge_probs"].values()) == pytest.approx(1.0, abs=1e-6)
+        best_label = max(
+            wp13_judge.JUDGE_LABELS, key=lambda lbl: expected_logits[lbl]
+        )
+        assert rec["judge_label"] == best_label
+        assert rec["judge_object"] == (1 if best_label == "object" else 0)
+
+
+def test_cohens_kappa_known_values_and_degenerate_case() -> None:
+    from llm_fear import wp13_judge
+
+    # Perfect agreement.
+    res_perf = wp13_judge.cohens_kappa([1, 1, 0, 0], [1, 1, 0, 0])
+    assert res_perf["kappa"] == pytest.approx(1.0)
+    assert res_perf["report_only"] is True
+
+    # Known 2x2 table: a=20, b=5, c=10, d=15 (N=50).
+    # po = 35/50 = 0.70; pe = (25*30 + 25*20)/2500 = 1250/2500 = 0.50;
+    # kappa = (0.70 - 0.50) / (1 - 0.50) = 0.40.
+    y1 = [1] * 25 + [0] * 25
+    y2 = [1] * 20 + [0] * 5 + [1] * 10 + [0] * 15
+    res_known = wp13_judge.cohens_kappa(y1, y2)
+    assert res_known["kappa"] == pytest.approx(0.40)
+    assert res_known["both_positive"] == 20
+    assert res_known["judge_only"] == 5
+    assert res_known["lexicon_only"] == 10
+    assert res_known["both_negative"] == 15
+
+    # Degenerate constant labels: pe = 1.0, kappa undefined -> None.
+    res_const = wp13_judge.cohens_kappa([0, 0, 0], [0, 0, 0])
+    assert res_const["kappa"] is None
+
+
+def test_stage_resume_shuffled_order_hidden_labels_and_config_guard(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    wp13_model: transformers.Qwen3ForCausalLM,
+    wp13_tokenizer: transformers.PreTrainedTokenizerFast,
+) -> None:
+    from llm_fear import wp13_judge
+
+    emolex_path = _write_emolex(tmp_path / "emolex.txt")
+    stage1_dir = tmp_path / "stage1" / "qwen3-8b"
+    rows = _sample_rows()
+    _write_completions(stage1_dir, rows)
+
+    checkpoint = models.CHECKPOINTS["mistral-7b-instruct-v0.3"]
+    seen_messages: list[str] = []
+    real_final_logits = wp13_readout.final_logits
+
+    def spy_final_logits(
+        model: transformers.PreTrainedModel,
+        tokenizer: transformers.PreTrainedTokenizerBase,
+        cp: models.Checkpoint,
+        messages: Any,
+        *,
+        batch_size: int,
+    ) -> np.ndarray:
+        seen_messages.extend(list(messages))
+        return real_final_logits(
+            model, tokenizer, cp, messages, batch_size=batch_size
+        )
+
+    monkeypatch.setattr(wp13_readout, "final_logits", spy_final_logits)
+
+    summary = wp13_judge.score_stage1_dir(
+        stage1_dir,
+        emolex_path=emolex_path,
+        model=wp13_model,
+        tokenizer=wp13_tokenizer,
+        judge_checkpoint=checkpoint,
+        batch_size=2,
+        chunk_size=2,
+    )
+
+    # Verify shuffled evaluation order and hidden condition labels.
+    expected_perm = wp13_judge.shuffled_indices(len(rows))
+    expected_texts = [
+        wp13_judge.build_judge_prompt(rows[idx]["text"])
+        for idx in expected_perm
+    ]
+    assert seen_messages == expected_texts
+    for msg in seen_messages:
+        for cond in ("baseline", "fear_k+1", "fear_ablate", "f001", "S-D"):
+            assert cond not in msg
+
+    # Verify outputs exist next to completions.jsonl and parse as strict JSON.
+    labels_path = stage1_dir / "judge_labels.jsonl"
+    summary_path = stage1_dir / "judge_summary.json"
+    assert labels_path.is_file()
+    assert summary_path.is_file()
+    first_labels_text = labels_path.read_text(encoding="utf-8")
+    first_summary_text = summary_path.read_text(encoding="utf-8")
+
+    parsed_rows = [
+        json.loads(line) for line in first_labels_text.splitlines() if line
+    ]
+    assert len(parsed_rows) == len(rows)
+    # Output order matches original completions order with judge_order_index.
+    assert [r["condition"] for r in parsed_rows] == [
+        r["condition"] for r in rows
+    ]
+    inv_perm = {orig: pos for pos, orig in enumerate(expected_perm)}
+    assert [r["judge_order_index"] for r in parsed_rows] == [
+        inv_perm[i] for i in range(len(rows))
+    ]
+    assert summary["n_completions"] == len(rows)
+    assert summary["prompt_sha256"] == wp13_judge.prompt_sha256()
+    assert (
+        summary["seeds"]["judge_order"] == wp13_judge.derive_judge_order_seed()
+    )
+
+    # Stage-by-stage resume: remove the last chunk only, rerun, confirm only
+    # the missing chunk calls final_logits and outputs match bit-for-bit.
+    stage_dir = stage1_dir / "judge_stages"
+    chunk_files = sorted(stage_dir.glob("chunk_*.json"))
+    assert len(chunk_files) == 3  # 5 items at chunk_size=2 -> 2, 2, 1
+    chunk_files[-1].unlink()
+
+    seen_messages.clear()
+    wp13_judge.score_stage1_dir(
+        stage1_dir,
+        emolex_path=emolex_path,
+        model=wp13_model,
+        tokenizer=wp13_tokenizer,
+        judge_checkpoint=checkpoint,
+        batch_size=2,
+        chunk_size=2,
+    )
+    assert len(seen_messages) == 1
+    assert labels_path.read_text(encoding="utf-8") == first_labels_text
+    assert summary_path.read_text(encoding="utf-8") == first_summary_text
+
+    # Changing completions invalidates config guard.
+    rows[0]["text"] = "Changed text."
+    _write_completions(stage1_dir, rows)
+    with pytest.raises(ValueError, match="differs"):
+        wp13_judge.score_stage1_dir(
+            stage1_dir,
+            emolex_path=emolex_path,
+            model=wp13_model,
+            tokenizer=wp13_tokenizer,
+            judge_checkpoint=checkpoint,
+            batch_size=2,
+            chunk_size=2,
+        )
+
+
+def test_cli_loads_judge_once_for_both_models_and_validates_inputs(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    wp13_model: transformers.Qwen3ForCausalLM,
+    wp13_tokenizer: transformers.PreTrainedTokenizerFast,
+) -> None:
+    from llm_fear import wp13_judge
+
+    emolex_path = _write_emolex(tmp_path / "emolex.txt")
+    root = tmp_path / "stage1"
+    for model_key in ("qwen3-8b", "qwen3-4b"):
+        _write_completions(
+            root / model_key, _sample_rows(), model_key=model_key
+        )
+
+    load_calls: list[str] = []
+
+    def fake_load(
+        cp: models.Checkpoint, allow_download: bool, max_memory: Any
+    ) -> tuple[Any, Any]:
+        load_calls.append(cp.key)
+        return wp13_model, wp13_tokenizer
+
+    monkeypatch.setattr(loading, "load_checkpoint", fake_load)
+    monkeypatch.setattr(loading, "check_resource_guard", lambda: None)
+
+    rc = wp13_judge.main(
+        [
+            "--stage1-root",
+            str(root),
+            "--models",
+            "qwen3-8b",
+            "qwen3-4b",
+            "--emolex",
+            str(emolex_path),
+            "--batch-size",
+            "2",
+            "--chunk-size",
+            "3",
+        ]
+    )
+    assert rc == 0
+    assert load_calls == ["mistral-7b-instruct-v0.3"]
+    for model_key in ("qwen3-8b", "qwen3-4b"):
+        assert (root / model_key / "judge_labels.jsonl").is_file()
+        assert (root / model_key / "judge_summary.json").is_file()
+
+    # Missing completions file errors before model load.
+    load_calls.clear()
+    with pytest.raises(SystemExit) as exc_info:
+        wp13_judge.main(
+            [
+                "--stage1-dir",
+                str(tmp_path / "missing_dir"),
+                "--emolex",
+                str(emolex_path),
+            ]
+        )
+    assert exc_info.value.code == 2
+    assert load_calls == []

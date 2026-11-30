@@ -4,7 +4,7 @@ import dataclasses
 import types
 from typing import Literal
 
-type Family = Literal["gpt2", "qwen3", "gemma3"]
+type Family = Literal["gpt2", "qwen3", "gemma3", "mistral"]
 type Kind = Literal["base", "chat"]
 type DType = Literal["float32", "bfloat16"]
 
@@ -145,6 +145,13 @@ _PANEL = (
         "gemma3",
         "chat",
         "<bos>",
+    ),
+    Checkpoint(
+        "mistralai/Mistral-7B-Instruct-v0.3",
+        "c170c708c41dac9275d15a8fff4eca08d52bab71",
+        "mistral",
+        "chat",
+        None,
     ),
 )
 
