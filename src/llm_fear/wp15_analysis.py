@@ -46,7 +46,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import hashlib
 import json
 import pathlib
 import types
@@ -73,7 +72,6 @@ N_FLIPS = 10_000
 EQUIV_C = 0.3
 LOW_BOUND_C = 0.5
 READER_MATCH_TOL = 1e-4
-DEFAULT_FRAME_SPLIT = pathlib.Path("data/wp13/frame_split.json")
 WP15_ANALYSIS_SPAWN_KEY: tuple[int, ...] = (7,)
 
 HYPOTHESES: tuple[str, ...] = ("H_lex", "H_rol", "H_estado")
@@ -213,6 +211,8 @@ class ReferenceGap:
         band: 1-based band layers.
         source_path: Path to the main-pass ``projections.npz``.
         source_sha256: SHA-256 hex digest of ``source_path``.
+        val_means: ``prepared_response`` validation means per layer, ``(L,)``.
+        val_sds: ``prepared_response`` validation SDs per layer, ``(L,)``.
     """
 
     frame_ids: tuple[str, ...]
@@ -226,6 +226,8 @@ class ReferenceGap:
     band: tuple[int, ...]
     source_path: pathlib.Path
     source_sha256: str
+    val_means: np.ndarray
+    val_sds: np.ndarray
 
 
 def derive_test_seed(test_name: str) -> int:
@@ -245,16 +247,9 @@ def derive_test_seed(test_name: str) -> int:
     Raises:
         ValueError: If ``test_name`` is empty.
     """
-    if not test_name:
-        raise ValueError("test_name must be non-empty.")
-    digest = hashlib.sha256(test_name.encode("utf-8")).digest()
-    name_hi = int.from_bytes(digest[:4], "big")
-    name_lo = int.from_bytes(digest[4:8], "big")
-    seq = np.random.SeedSequence(
-        entropy=wp13_stage1.ROOT_SEED,
-        spawn_key=(*WP15_ANALYSIS_SPAWN_KEY, name_hi, name_lo),
+    return wp13_readers.derive_named_seed(
+        wp13_stage1.ROOT_SEED, *WP15_ANALYSIS_SPAWN_KEY, test_name
     )
-    return int(seq.generate_state(1, dtype=np.uint32)[0])
 
 
 def _core_cell_row_index(
@@ -439,15 +434,15 @@ def load_reference_gap(
         band=band_tuple,
         source_path=projections_path,
         source_sha256=source_sha,
+        val_means=means,
+        val_sds=sds,
     )
 
 
 def check_reader_match(
     a_directions: pathlib.Path,
-    main_pass_projections: pathlib.Path,
+    ref_gap: ReferenceGap,
     *,
-    primary_layer: int,
-    band: Sequence[int],
     expected_sha256: str,
 ) -> dict[str, Any]:
     """Checks that the reference gap and the B projections share one reader.
@@ -461,9 +456,8 @@ def check_reader_match(
 
     Args:
         a_directions: Pillar A ``directions.npz`` the Pillar B runner used.
-        main_pass_projections: Main-pass ``projections.npz``.
-        primary_layer: 1-based primary layer recorded by the Pillar B runner.
-        band: 1-based band layers recorded by the Pillar B runner.
+        ref_gap: Reference gap loaded from the main-pass ``projections.npz``
+            with the primary layer and band recorded by the Pillar B runner.
         expected_sha256: ``directions.npz`` SHA-256 recorded by the runner.
 
     Returns:
@@ -484,23 +478,24 @@ def check_reader_match(
             f"{a_directions}: SHA-256 {sha} differs from the a_directions "
             f"digest {expected_sha256} recorded by the Pillar B runner."
         )
+    primary_layer = ref_gap.primary_layer
+    main_pass_projections = ref_gap.source_path
     loaded = wp13_readers.load_directions(a_directions)
-    if loaded["primary_layer"] != int(primary_layer):
+    if loaded["primary_layer"] != primary_layer:
         raise ValueError(
             f"{a_directions}: primary_layer {loaded['primary_layer']} differs "
             f"from the Pillar B primary_layer {primary_layer}."
         )
     a_means = np.asarray(loaded["fear_val_means"], dtype=np.float64)
     a_sds = np.asarray(loaded["fear_val_sds"], dtype=np.float64)
-    with np.load(main_pass_projections) as npz:
-        m_means = np.asarray(npz["pos_fear_val_means"][0], dtype=np.float64)
-        m_sds = np.asarray(npz["pos_fear_val_sds"][0], dtype=np.float64)
+    m_means = ref_gap.val_means
+    m_sds = ref_gap.val_sds
     if a_means.shape != m_means.shape or a_sds.shape != m_sds.shape:
         raise ValueError(
             f"Layer counts differ: {a_directions} has {a_means.shape[0]}, "
             f"{main_pass_projections} has {m_means.shape[0]}."
         )
-    checked = sorted({int(primary_layer), *(int(layer) for layer in band)})
+    checked = sorted({primary_layer, *ref_gap.band})
     idx = [layer - 1 for layer in checked]
     mean_diff = np.abs(a_means[idx] - m_means[idx]) / m_sds[idx]
     sd_diff = np.abs(a_sds[idx] - m_sds[idx]) / m_sds[idx]
@@ -516,15 +511,12 @@ def check_reader_match(
     return {
         "a_directions": str(a_directions),
         "a_directions_sha256": sha,
-        "primary_layer": int(primary_layer),
+        "primary_layer": primary_layer,
         "checked_layers": checked,
         "max_mean_diff_valsd": float(mean_diff.max()),
         "max_sd_rel_diff": float(sd_diff.max()),
         "tolerance": READER_MATCH_TOL,
     }
-
-
-verify_frame_split = wp13_readers.verify_frame_split
 
 
 def _as_finite_1d(values: ArrayLike, name: str) -> np.ndarray:
@@ -813,14 +805,26 @@ def extract_b12_aligned(
     return aligned
 
 
-def _analyze_b12_aligned(
+def analyze_b12(
     aligned: Mapping[str, np.ndarray],
     ref_gap: ReferenceGap,
     *,
-    readout: str,
-    n_flips: int,
-    alpha: float,
+    readout: str = "primary",
+    n_flips: int = N_FLIPS,
+    alpha: float = ALPHA,
 ) -> tuple[dict[str, Any], dict[str, int]]:
+    """Analyzes all B1 and B2 conditions for one readout.
+
+    Args:
+        aligned: Output of ``extract_b12_aligned`` for ``readout``.
+        ref_gap: Aligned core ``S-D - S-P`` reference gap.
+        readout: ``"primary"`` or ``"band_mean"``.
+        n_flips: Sign-flip permutation count (default 10,000).
+        alpha: One-sided significance threshold (default 0.05).
+
+    Returns:
+        Tuple ``(b12_result, seeds_used)``.
+    """
     sd_main, sp_main, gap = _reference_gap_for_readout(ref_gap, readout)
     ref_b12 = aligned["reference"]
 
@@ -855,32 +859,6 @@ def _analyze_b12_aligned(
             "conditions": conditions_out,
         },
         seeds_used,
-    )
-
-
-def analyze_b12(
-    b12_npz: Any,
-    ref_gap: ReferenceGap,
-    *,
-    readout: str = "primary",
-    n_flips: int = N_FLIPS,
-    alpha: float = ALPHA,
-) -> tuple[dict[str, Any], dict[str, int]]:
-    """Analyzes all B1 and B2 conditions for one readout.
-
-    Args:
-        b12_npz: Loaded ``b12_projections.npz`` archive or mapping.
-        ref_gap: Aligned core ``S-D - S-P`` reference gap.
-        readout: ``"primary"`` or ``"band_mean"``.
-        n_flips: Sign-flip permutation count (default 10,000).
-        alpha: One-sided significance threshold (default 0.05).
-
-    Returns:
-        Tuple ``(b12_result, seeds_used)``.
-    """
-    aligned = extract_b12_aligned(b12_npz, ref_gap.frame_ids, readout=readout)
-    return _analyze_b12_aligned(
-        aligned, ref_gap, readout=readout, n_flips=n_flips, alpha=alpha
     )
 
 
@@ -2013,14 +1991,6 @@ def analyze_pillar_b(
         raise ValueError(
             "Pillar B summary.json is missing config.input_sha256.a_directions."
         )
-    reader_match = check_reader_match(
-        a_directions,
-        main_pass_projections,
-        primary_layer=primary_layer,
-        band=band,
-        expected_sha256=expected_dir_sha,
-    )
-
     all_seeds: dict[str, int] = {}
     with (
         np.load(required_files["b12"]) as b12_npz,
@@ -2040,13 +2010,16 @@ def analyze_pillar_b(
             primary_layer=primary_layer,
             band=band,
         )
+        reader_match = check_reader_match(
+            a_directions, ref_gap, expected_sha256=expected_dir_sha
+        )
 
         readout_results: dict[str, dict[str, Any]] = {}
         for readout in ("primary", "band_mean"):
             aligned_b12 = extract_b12_aligned(
                 b12_npz, ref_gap.frame_ids, readout=readout
             )
-            b12_res, s_b12 = _analyze_b12_aligned(
+            b12_res, s_b12 = analyze_b12(
                 aligned_b12,
                 ref_gap,
                 readout=readout,
@@ -2192,10 +2165,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--frame-split",
         type=pathlib.Path,
-        default=DEFAULT_FRAME_SPLIT,
+        default=wp13_readers.DEFAULT_FRAME_SPLIT,
         help=(
             "S5 frame_split.json to verify Pillar B test frame IDs against "
-            f"(default: {DEFAULT_FRAME_SPLIT.as_posix()})."
+            f"(default: {wp13_readers.DEFAULT_FRAME_SPLIT.as_posix()})."
         ),
     )
     parser.add_argument(

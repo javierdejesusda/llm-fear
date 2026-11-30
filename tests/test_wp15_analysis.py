@@ -159,21 +159,6 @@ def test_load_reference_gap_rejects_missing_frame_ids_and_wrong_position(
         )
 
 
-def test_verify_frame_split_uses_wp13_readers_and_rejects_mismatch(
-    tmp_path: pathlib.Path,
-) -> None:
-    all_ids = [f"f{i:03d}" for i in range(40)]
-    split_path = tmp_path / "frame_split.json"
-    split = wp13_readers.write_frame_split(split_path, all_ids)
-
-    info = wp15_analysis.verify_frame_split(split_path, split["test"])
-    assert info["n_test"] == len(split["test"])
-    assert info["seed"] == wp13_readers.FRAME_SPLIT_SEED
-
-    with pytest.raises(ValueError, match="test frame"):
-        wp15_analysis.verify_frame_split(split_path, split["test"][:-1])
-
-
 def test_classify_b12_condition_same_low_high_and_undistinguished() -> None:
     rng = np.random.default_rng(42)
     n = 60
@@ -320,10 +305,20 @@ def test_analyze_b12_pairs_permuted_frames_and_quotes_s13_rows_verbatim(
 
     with np.load(b12_path) as b12_npz:
         res_primary, _ = wp15_analysis.analyze_b12(
-            b12_npz, ref_gap, readout="primary", n_flips=1_000
+            wp15_analysis.extract_b12_aligned(
+                b12_npz, ref_gap.frame_ids, readout="primary"
+            ),
+            ref_gap,
+            readout="primary",
+            n_flips=1_000,
         )
         res_band, _ = wp15_analysis.analyze_b12(
-            b12_npz, ref_gap, readout="band_mean", n_flips=1_000
+            wp15_analysis.extract_b12_aligned(
+                b12_npz, ref_gap.frame_ids, readout="band_mean"
+            ),
+            ref_gap,
+            readout="band_mean",
+            n_flips=1_000,
         )
 
     assert res_primary["conditions"]["b1_translate"]["outcome"] == "low"
@@ -1051,6 +1046,12 @@ def test_seed_derivation_from_13013_spawn_key_7_and_determinism() -> None:
         wp15_analysis.derive_test_seed("")
 
 
+def test_seed_values_are_pinned() -> None:
+    drop = wp15_analysis.derive_test_seed("primary:b12:b1_translate:drop")
+    assert drop == 3121465818
+    assert wp15_analysis.derive_test_seed("primary:b3:accuracy") == 3546464929
+
+
 @pytest.mark.parametrize("profile", ("H_lex", "H_rol", "H_estado"))
 def test_analyze_pillar_b_maps_each_hypothesis_profile_and_carries_gate(
     tmp_path: pathlib.Path,
@@ -1329,3 +1330,28 @@ def test_reference_gap_reader_must_match_the_pillar_b_reader(
     wp13_readers.write_json(summary_path, summary)
     with pytest.raises(ValueError, match="a_directions"):
         run(directions_path)
+
+
+def test_reader_match_uses_the_prepared_response_row(
+    tmp_path: pathlib.Path,
+) -> None:
+    wp15_dir, proj_path, split_path, directions_path = (
+        _build_synthetic_wp15_dir(tmp_path, profile="H_rol", n_frames=20)
+    )
+    with np.load(proj_path) as npz:
+        payload = {key: npz[key] for key in npz.files}
+    payload["positions"] = np.asarray(
+        ["message_appraisal", "prepared_response"]
+    )
+    payload["pos_fear_val_means"] = payload["pos_fear_val_means"].copy()
+    payload["pos_fear_val_means"][0] += 0.5
+    np.savez(proj_path, **payload)
+
+    with pytest.raises(ValueError, match="prepared_response"):
+        wp15_analysis.analyze_pillar_b(
+            wp15_dir,
+            proj_path,
+            a_directions=directions_path,
+            frame_split_path=split_path,
+            n_flips=200,
+        )

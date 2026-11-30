@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import math
 import os
@@ -19,10 +20,41 @@ if TYPE_CHECKING:
     import transformers
 
 FRAME_SPLIT_SEED = 13013
+DEFAULT_FRAME_SPLIT = pathlib.Path("data/wp13/frame_split.json")
 N_CALIBRATION_FRAMES = 32
 DEFAULT_BAND: tuple[int, ...] = (20, 21, 22, 23, 24)
 MIN_PEARSON_R = 0.9999
 _BATCHES_PER_CHUNK = 16
+
+
+def derive_named_seed(root_seed: int, spawn_prefix: int, test_name: str) -> int:
+    """Derives a deterministic uint32 seed keyed by a stable test name.
+
+    The seed comes from ``SeedSequence(root_seed, spawn_key=(spawn_prefix,
+    hi, lo))`` where ``hi`` and ``lo`` are the first two big-endian 32-bit
+    words of SHA-256 of ``test_name``, so streams are independent of the
+    order in which names are drawn or skipped.
+
+    Args:
+        root_seed: Entropy of the root ``SeedSequence``.
+        spawn_prefix: First element of the spawn key, one per consumer.
+        test_name: Non-empty stable identifier of the stream.
+
+    Returns:
+        Deterministic 32-bit unsigned integer seed.
+
+    Raises:
+        ValueError: If ``test_name`` is empty.
+    """
+    if not test_name:
+        raise ValueError("test_name must be non-empty.")
+    digest = hashlib.sha256(test_name.encode("utf-8")).digest()
+    hi = int.from_bytes(digest[:4], "big")
+    lo = int.from_bytes(digest[4:8], "big")
+    seq = np.random.SeedSequence(
+        entropy=root_seed, spawn_key=(spawn_prefix, hi, lo)
+    )
+    return int(seq.generate_state(1, dtype=np.uint32)[0])
 
 
 @dataclasses.dataclass(frozen=True)

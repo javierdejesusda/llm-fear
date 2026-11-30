@@ -997,7 +997,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--frame-split",
         type=pathlib.Path,
-        default=pathlib.Path("data/wp13/frame_split.json"),
+        default=wp13_readers.DEFAULT_FRAME_SPLIT,
         help="S5 frame split JSON path.",
     )
     parser.add_argument(

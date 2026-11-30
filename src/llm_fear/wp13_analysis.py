@@ -36,7 +36,6 @@ Implements S17(b) per model:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import pathlib
 import re
@@ -58,7 +57,6 @@ from llm_fear import (
 DEFAULT_STAGE1_ROOT = pathlib.Path("data/wp13/stage1")
 DEFAULT_ANALYSIS_OUT_DIR = pathlib.Path("data/wp13/stage1/analysis")
 DEFAULT_STAGE1_MODELS: tuple[str, ...] = ("qwen3-8b", "qwen3-4b")
-DEFAULT_FRAME_SPLIT = pathlib.Path("data/wp13/frame_split.json")
 DEFAULT_N_FLIPS = 10_000
 DEFAULT_ALPHA = 0.05
 ANALYSIS_SEED_SPAWN_KEY: tuple[int, ...] = (5,)
@@ -130,16 +128,9 @@ def derive_test_seed(test_name: str) -> int:
     Raises:
         ValueError: If ``test_name`` is empty.
     """
-    if not test_name:
-        raise ValueError("test_name must be non-empty.")
-    digest = hashlib.sha256(test_name.encode("utf-8")).digest()
-    hi = int.from_bytes(digest[:4], "big")
-    lo = int.from_bytes(digest[4:8], "big")
-    child = np.random.SeedSequence(
-        entropy=wp13_stage1.ROOT_SEED,
-        spawn_key=(*ANALYSIS_SEED_SPAWN_KEY, hi, lo),
+    return wp13_readers.derive_named_seed(
+        wp13_stage1.ROOT_SEED, *ANALYSIS_SEED_SPAWN_KEY, test_name
     )
-    return int(child.generate_state(1, dtype=np.uint32)[0])
 
 
 def _interaction(grid: np.ndarray) -> np.ndarray:
@@ -249,6 +240,17 @@ def _p95_benchmark(
     }
 
 
+def _kl_entries(
+    kl_meta: abc.Mapping[str, abc.Mapping[str, Any]], sign: int
+) -> dict[str, abc.Mapping[str, Any]]:
+    """Returns the ``kl_matched`` entries whose recorded sign is ``sign``."""
+    return {
+        name: entry
+        for name, entry in kl_meta.items()
+        if int(entry.get("sign", 0)) == sign
+    }
+
+
 def _kl_max_benchmark(
     observed_mean: float,
     null_means: list[float],
@@ -258,8 +260,7 @@ def _kl_max_benchmark(
     sign: int,
     n_expected: int,
 ) -> dict[str, Any]:
-    arr = np.asarray(null_means, dtype=np.float64)
-    if arr.size == 0:
+    if not null_means:
         raise ValueError("KL-matched benchmark requires at least one entry.")
     _check_count(
         kl_names, n_expected, what="KL-matched random", count_key="n_gen_random"
@@ -269,35 +270,20 @@ def _kl_max_benchmark(
         raise ValueError(
             f"summary.json kl_matched is missing entries for: {missing_kl[:5]}"
         )
-    sign_entries = {
-        name
-        for name, entry in kl_meta.items()
-        if int(entry.get("sign", 0)) == sign
-    }
-    unread = sorted(sign_entries - set(kl_names))
+    unread = sorted(set(_kl_entries(kl_meta, sign)) - set(kl_names))
     if unread:
         raise ValueError(
             f"summary.json kl_matched entries with sign {sign:+d} have no "
             f"readouts: {unread[:5]}"
         )
-    max_val = float(arr.max())
-    n_ge = int(np.sum(arr >= observed_mean))
     within_tol = sum(
         1
         for name in kl_names
         if bool(kl_meta[name].get("within_tolerance", False))
     )
-    return {
-        "n": int(arr.size),
-        "within_tolerance": int(within_tol),
-        "mean": float(arr.mean()),
-        "median": float(np.median(arr)),
-        "p95": float(np.percentile(arr, 95)),
-        "max": max_val,
-        "n_ge_observed": n_ge,
-        "rank_p": float((1 + n_ge) / (1 + arr.size)),
-        "passed": bool(observed_mean > max_val),
-    }
+    bench = _p95_benchmark(observed_mean, null_means)
+    bench["passed"] = bool(observed_mean > bench["max"])
+    return {"n": bench.pop("n"), "within_tolerance": within_tol, **bench}
 
 
 def _run_sign_flip(
@@ -332,20 +318,17 @@ def _apply_holm_to_family(
         entry = entries[key]
         entry["holm_adj_p"] = float(adj_p)
         entry["holm_passed"] = bool(adj_p < alpha)
+        # A missing benchmark (generation grids have no ro_ablate* ablations)
+        # or specificity (secondary families) means that test does not exist,
+        # never that it failed; the field stays None so readers can see it.
         bench = entry.get("random_benchmark")
-        if bench is None:
-            entry["passed_vs_random"] = None
-        else:
-            entry["passed_vs_random"] = bool(
-                entry["holm_passed"] and bench["passed"]
-            )
+        entry["passed_vs_random"] = bool(
+            entry["holm_passed"] and (bench is None or bench["passed"])
+        )
         spec = entry.get("specificity")
-        if spec is None or entry["passed_vs_random"] is None:
-            entry["passed_vs_controls"] = None
-        else:
-            entry["passed_vs_controls"] = bool(
-                entry["passed_vs_random"] and spec["passed"]
-            )
+        entry["passed_vs_controls"] = bool(
+            entry["passed_vs_random"] and (spec is None or spec["passed"])
+        )
 
 
 def _evaluate_specificity(
@@ -712,26 +695,11 @@ def _evaluate_measure_suite(
     return mirror, four_cell, half
 
 
-def _passes_existing_tests(entry: abc.Mapping[str, Any]) -> bool:
-    """Whether a tested entry passes every test that exists for it.
-
-    A ``None`` ``passed_vs_random`` means no random benchmark exists for the
-    test (generation grids have no ``ro_ablate*`` ablations), never that it
-    failed; the Holm sign-flip result then decides alone.
-    """
-    if entry.get("status") != "tested":
-        return False
-    passed_vs_random = entry.get("passed_vs_random")
-    if passed_vs_random is None:
-        return bool(entry.get("holm_passed"))
-    return bool(passed_vs_random)
-
-
 def _any_generation_effect(suite: abc.Mapping[str, Any] | None) -> bool:
     if suite is None:
         return False
     return any(
-        _passes_existing_tests(entry)
+        entry.get("status") == "tested" and entry["passed_vs_random"]
         for group_key in ("primary_mirror", "four_cell_mean")
         for entry in suite[group_key].values()
     )
@@ -773,9 +741,12 @@ def map_allowed_reading(
 
     any_judge_vs_random = _any_generation_effect(judge_suite)
     any_lexicon_vs_random = _any_generation_effect(lexicon_suite)
-    lexicon_fear_increased = lexicon_suite is not None and (
-        _passes_existing_tests(lexicon_suite["primary_mirror"]["A2+"])
-        or _passes_existing_tests(lexicon_suite["four_cell_mean"]["positive"])
+    lexicon_fear_increased = lexicon_suite is not None and any(
+        entry.get("status") == "tested" and entry["passed_vs_random"]
+        for entry in (
+            lexicon_suite["primary_mirror"]["A2+"],
+            lexicon_suite["four_cell_mean"]["positive"],
+        )
     )
 
     if all_vs_controls:
@@ -783,10 +754,12 @@ def map_allowed_reading(
     elif all_vs_random:
         code = "general_negative_affect"
     elif (
-        not any_readout_vs_random
+        all_tested
+        and not any_readout_vs_random
         and not any_judge_vs_random
         and lexicon_fear_increased
     ):
+        # A test that was not run never supports "Object no cambia".
         code = "text_coloring_only"
     elif (
         not any_readout_vs_random
@@ -964,11 +937,7 @@ def _kl_tolerance_summary(
                 "reason": f"null_k_max_{sign_name}",
             }
             continue
-        entries = [
-            entry
-            for entry in kl_meta.values()
-            if int(entry.get("sign", 0)) == sign_val
-        ]
+        entries = list(_kl_entries(kl_meta, sign_val).values())
         _check_count(
             entries,
             n_expected,
@@ -1242,10 +1211,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--frame-split",
         type=pathlib.Path,
-        default=DEFAULT_FRAME_SPLIT,
+        default=wp13_readers.DEFAULT_FRAME_SPLIT,
         help=(
             "S5 frame_split.json; the analyzed frames must equal its test "
-            f"frames (default: {DEFAULT_FRAME_SPLIT.as_posix()})."
+            f"frames (default: {wp13_readers.DEFAULT_FRAME_SPLIT.as_posix()})."
         ),
     )
     return parser

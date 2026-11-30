@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 
@@ -302,3 +303,19 @@ def test_capture_val_scenarios_matches_fear_val_stats(
     np.testing.assert_allclose(
         projs.std(axis=0, ddof=1), recon.fear_val_sds, rtol=1e-5
     )
+
+
+def test_derive_named_seed_matches_seed_sequence_and_rejects_empty() -> None:
+    digest = hashlib.sha256(b"primary:A1").digest()
+    hi = int.from_bytes(digest[:4], "big")
+    lo = int.from_bytes(digest[4:8], "big")
+    expected = int(
+        np.random.SeedSequence(13013, spawn_key=(5, hi, lo)).generate_state(
+            1, dtype=np.uint32
+        )[0]
+    )
+
+    assert wp13_readers.derive_named_seed(13013, 5, "primary:A1") == expected
+    assert wp13_readers.derive_named_seed(13013, 7, "primary:A1") != expected
+    with pytest.raises(ValueError, match="non-empty"):
+        wp13_readers.derive_named_seed(13013, 5, "")

@@ -342,6 +342,13 @@ def test_analysis_seed_derivation_from_13013() -> None:
     assert wp13_analysis.derive_test_seed("primary:A2+") != expected
 
 
+def test_analysis_seed_values_are_pinned() -> None:
+    from llm_fear import wp13_analysis
+
+    assert wp13_analysis.derive_test_seed("primary:A1") == 2993592231
+    assert wp13_analysis.derive_test_seed("benchmark:k_max:A2+") == 2406820595
+
+
 def test_confirmatory_sign_flip_exact_and_holm_family(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -843,8 +850,10 @@ def test_judge_ablation_without_random_benchmark_blocks_text_coloring(
     j_a1 = judge["primary_mirror"]["A1"]
     assert j_a1["random_benchmark"] is None
     assert j_a1["holm_passed"] is True
-    assert j_a1["passed_vs_random"] is None
+    assert j_a1["passed_vs_random"] is True
+    assert j_a1["passed_vs_controls"] is j_a1["specificity"]["passed"]
     assert judge["four_cell_mean"]["ablation"]["random_benchmark"] is None
+    assert judge["four_cell_mean"]["ablation"]["passed_vs_random"] is True
     assert (
         report["secondary"]["lexicon_fear_rate"]["primary_mirror"]["A2+"][
             "passed_vs_random"
@@ -991,6 +1000,30 @@ def test_exploratory_flags_from_precondition_and_gate_measurable(
     assert report["reading"]["exploratory"] is True
 
 
+def test_row3_needs_every_confirmatory_test_run(tmp_path: pathlib.Path) -> None:
+    from llm_fear import wp13_analysis
+
+    n_frames = 30
+    fear_lex = np.full((n_frames, 4), 25.0, dtype=np.float64)
+    stage1_dir = _build_synthetic_stage1(
+        tmp_path / "color_only_null_neg",
+        n_frames=n_frames,
+        k_max={"positive": 1.0, "negative": None},
+        lexicon_rate_overrides={"fear_k+1": fear_lex},
+    )
+    report = wp13_analysis.analyze_stage1_model(stage1_dir)
+    assert report["primary"]["A2-"]["status"] == "dropped"
+    assert (
+        report["secondary"]["lexicon_fear_rate"]["primary_mirror"]["A2+"][
+            "passed_vs_random"
+        ]
+        is True
+    )
+    # A2- was not run, so it cannot support "Object no cambia".
+    assert report["reading"]["code"] == "indistinguishable"
+    assert report["reading"]["reading"] == _READING_INDISTINGUISHABLE
+
+
 def test_null_k_max_sign_drops_its_tests_cleanly(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1089,3 +1122,49 @@ def test_cli_writes_strict_analysis_json_for_both_models(
     assert r4["model"] == "qwen3-4b"
     assert r4["exploratory"] is True
     assert r4["reading"]["reading"] == _READING_NO_EFFECT
+
+
+def test_kl_max_benchmark_output_is_pinned() -> None:
+    from llm_fear import wp13_analysis
+
+    meta = {
+        "r0": {"sign": 1, "within_tolerance": True},
+        "r1": {"sign": 1, "within_tolerance": False},
+        "r2": {"sign": 1, "within_tolerance": True},
+        "n0": {"sign": -1, "within_tolerance": True},
+    }
+    names = ["r0", "r1", "r2"]
+    nulls = [0.1, 0.3, 0.2]
+
+    out = wp13_analysis._kl_max_benchmark(
+        0.25, nulls, names, meta, sign=1, n_expected=3
+    )
+    assert list(out.items()) == [
+        ("n", 3),
+        ("within_tolerance", 2),
+        ("mean", float(np.mean(nulls))),
+        ("median", 0.2),
+        ("p95", float(np.percentile(nulls, 95))),
+        ("max", 0.3),
+        ("n_ge_observed", 1),
+        ("rank_p", 0.5),
+        ("passed", False),
+    ]
+    above = wp13_analysis._kl_max_benchmark(
+        0.31, nulls, names, meta, sign=1, n_expected=3
+    )
+    assert above["passed"] is True
+    assert above["n_ge_observed"] == 0
+    with pytest.raises(ValueError, match="sign -1 have no readouts"):
+        wp13_analysis._kl_max_benchmark(
+            0.25,
+            [0.1],
+            ["r0"],
+            {"r0": meta["r0"], "n0": meta["n0"]},
+            sign=-1,
+            n_expected=1,
+        )
+    with pytest.raises(ValueError, match="at least one entry"):
+        wp13_analysis._kl_max_benchmark(
+            0.25, [], [], meta, sign=1, n_expected=0
+        )
