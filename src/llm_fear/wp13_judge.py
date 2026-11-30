@@ -260,6 +260,7 @@ def score_judge_batch(
     texts: abc.Sequence[str],
     *,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    label_ids: abc.Mapping[str, abc.Sequence[int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Scores completion texts with forced-choice next-token judge logits.
 
@@ -274,6 +275,8 @@ def score_judge_batch(
         messages: Generation message per completion, aligned with ``texts``.
         texts: Completion texts in evaluation order.
         batch_size: Prompts per forward pass.
+        label_ids: Precomputed ``judge_label_token_ids(tokenizer)``; computed
+            here when omitted.
 
     Returns:
         List of dicts (one per text) with ``judge_label``, ``judge_object``,
@@ -292,7 +295,7 @@ def score_judge_batch(
         )
     if not texts:
         return []
-    ids = judge_label_token_ids(tokenizer)
+    ids = judge_label_token_ids(tokenizer) if label_ids is None else label_ids
     prompts_list = [
         build_judge_prompt(message, text)
         for message, text in zip(messages, texts, strict=True)
@@ -444,6 +447,45 @@ def _model_name_for_dir(stage1_dir: pathlib.Path) -> str:
     return stage1_dir.name
 
 
+def check_frozen_stimuli(
+    stage1_dir: pathlib.Path, frozen_stimuli_path: pathlib.Path
+) -> str:
+    """Checks the frozen stimuli against the digest Stage 1 recorded.
+
+    Args:
+        stage1_dir: Stage 1 model directory holding ``summary.json``.
+        frozen_stimuli_path: Frozen stimuli JSON given to the judge.
+
+    Returns:
+        SHA-256 hex digest of ``frozen_stimuli_path``.
+
+    Raises:
+        ValueError: If ``summary.json`` is missing, does not record
+            ``config.input_sha256.frozen_stimuli``, or records another digest.
+    """
+    summary_path = stage1_dir / "summary.json"
+    recorded = None
+    if summary_path.is_file():
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        recorded = (
+            summary.get("config", {})
+            .get("input_sha256", {})
+            .get("frozen_stimuli")
+        )
+    if not isinstance(recorded, str):
+        raise ValueError(
+            f"{summary_path} does not record "
+            "config.input_sha256.frozen_stimuli."
+        )
+    sha = main_pass._sha256_file(frozen_stimuli_path)
+    if sha != recorded:
+        raise ValueError(
+            f"{frozen_stimuli_path}: SHA-256 {sha} differs from the "
+            f"frozen_stimuli digest {recorded} recorded in {summary_path}."
+        )
+    return sha
+
+
 def _seed_payload(order_seed: int) -> dict[str, Any]:
     return {
         "root": wp13_stage1.ROOT_SEED,
@@ -526,8 +568,10 @@ def score_stage1_dir(
         The written ``judge_summary.json`` payload.
 
     Raises:
-        ValueError: If inputs are invalid, label tokens collide, or an
-            existing ``judge_config.json`` disagrees with current inputs.
+        ValueError: If inputs are invalid, the frozen stimuli differ from the
+            ones Stage 1 recorded (``check_frozen_stimuli``), label tokens
+            collide, or an existing ``judge_config.json`` disagrees with
+            current inputs.
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be positive, got {batch_size}.")
@@ -541,6 +585,7 @@ def score_stage1_dir(
         raise ValueError(f"Missing EmoLex file: {emolex_path}")
     if not frozen_stimuli_path.is_file():
         raise ValueError(f"Missing frozen stimuli file: {frozen_stimuli_path}")
+    frozen_sha = check_frozen_stimuli(stage1_dir, frozen_stimuli_path)
 
     label_ids = judge_label_token_ids(tokenizer)
     rows = _load_completions(completions_path)
@@ -552,7 +597,7 @@ def score_stage1_dir(
     input_sha256 = {
         "completions": main_pass._sha256_file(completions_path),
         "emolex": main_pass._sha256_file(emolex_path),
-        "frozen_stimuli": main_pass._sha256_file(frozen_stimuli_path),
+        "frozen_stimuli": frozen_sha,
     }
 
     config_payload: dict[str, Any] = {
@@ -626,6 +671,7 @@ def score_stage1_dir(
                 [messages[idx] for idx in orig_indices],
                 texts,
                 batch_size=batch_size,
+                label_ids=label_ids,
             )
             wp13_readers.write_json(
                 chunk_path,
@@ -819,6 +865,11 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
             missing.append(f"completions ({comp})")
     if missing:
         parser.error(f"missing input files: {', '.join(missing)}")
+    for target in target_dirs:
+        try:
+            check_frozen_stimuli(target, args.frozen_stimuli)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     if loading.check_resource_guard() is not None:
         return 1

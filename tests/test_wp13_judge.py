@@ -67,9 +67,25 @@ def _write_emolex(path: pathlib.Path) -> pathlib.Path:
     return path
 
 
+def _write_stage1_summary(
+    stage1_dir: pathlib.Path,
+    frozen_sha256: str | None,
+    *,
+    model_key: str = "qwen3-8b",
+) -> None:
+    summary: dict[str, Any] = {"model": model_key}
+    if frozen_sha256 is not None:
+        summary["config"] = {"input_sha256": {"frozen_stimuli": frozen_sha256}}
+    stage1_dir.mkdir(parents=True, exist_ok=True)
+    (stage1_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+
+
 def _write_completions(
     stage1_dir: pathlib.Path,
     rows: list[dict[str, Any]],
+    frozen_stimuli: pathlib.Path,
     *,
     model_key: str = "qwen3-8b",
 ) -> pathlib.Path:
@@ -78,11 +94,11 @@ def _write_completions(
     comp_path.write_text(
         "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
     )
-    summary_path = stage1_dir / "summary.json"
-    if not summary_path.exists():
-        summary_path.write_text(
-            json.dumps({"model": model_key}, indent=2) + "\n", encoding="utf-8"
-        )
+    _write_stage1_summary(
+        stage1_dir,
+        main_pass._sha256_file(frozen_stimuli),
+        model_key=model_key,
+    )
     return comp_path
 
 
@@ -400,7 +416,7 @@ def test_stage_resume_shuffled_order_hidden_labels_and_config_guard(
     frozen = _write_frozen_stimuli(tmp_path)
     stage1_dir = tmp_path / "stage1" / "qwen3-8b"
     rows = _sample_rows()
-    _write_completions(stage1_dir, rows)
+    _write_completions(stage1_dir, rows, frozen)
 
     checkpoint = _tiny_judge_checkpoint()
     seen_messages: list[str] = []
@@ -495,7 +511,7 @@ def test_stage_resume_shuffled_order_hidden_labels_and_config_guard(
 
     # Changing completions invalidates config guard.
     rows[0]["text"] = "Changed text."
-    _write_completions(stage1_dir, rows)
+    _write_completions(stage1_dir, rows, frozen)
     with pytest.raises(ValueError, match="differs"):
         wp13_judge.score_stage1_dir(
             stage1_dir,
@@ -522,7 +538,7 @@ def test_cli_loads_judge_once_for_both_models_and_validates_inputs(
     root = tmp_path / "stage1"
     for model_key in ("qwen3-8b", "qwen3-4b"):
         _write_completions(
-            root / model_key, _sample_rows(), model_key=model_key
+            root / model_key, _sample_rows(), frozen, model_key=model_key
         )
 
     load_calls: list[str] = []
@@ -596,6 +612,58 @@ def test_cli_loads_judge_once_for_both_models_and_validates_inputs(
     assert load_calls == []
 
 
+def test_frozen_stimuli_must_match_the_stage1_digest(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_fear import wp13_judge
+
+    emolex_path = _write_emolex(tmp_path / "emolex.txt")
+    frozen = _write_frozen_stimuli(tmp_path)
+    stage1_dir = tmp_path / "stage1" / "qwen3-8b"
+    _write_completions(stage1_dir, _sample_rows(), frozen)
+
+    def score() -> dict[str, Any]:
+        return wp13_judge.score_stage1_dir(
+            stage1_dir,
+            emolex_path=emolex_path,
+            frozen_stimuli_path=frozen,
+            model=None,
+            tokenizer=None,
+            judge_checkpoint=_tiny_judge_checkpoint(),
+        )
+
+    _write_stage1_summary(stage1_dir, "0" * 64)
+    with pytest.raises(ValueError, match="frozen_stimuli digest"):
+        score()
+    _write_stage1_summary(stage1_dir, None)
+    with pytest.raises(ValueError, match="input_sha256.frozen_stimuli"):
+        score()
+    assert not (stage1_dir / "judge_config.json").exists()
+
+    load_calls: list[str] = []
+    monkeypatch.setattr(
+        loading,
+        "load_checkpoint",
+        lambda cp, allow_download, max_memory: load_calls.append(cp.key),
+    )
+    monkeypatch.setattr(loading, "check_resource_guard", lambda: None)
+    _write_stage1_summary(stage1_dir, "0" * 64)
+    with pytest.raises(SystemExit) as exc_info:
+        wp13_judge.main(
+            [
+                "--stage1-dir",
+                str(stage1_dir),
+                "--emolex",
+                str(emolex_path),
+                "--frozen-stimuli",
+                str(frozen),
+            ]
+        )
+    assert exc_info.value.code == 2
+    assert load_calls == []
+
+
 def test_cli_frozen_stimuli_defaults_to_main_pass_dataset_path() -> None:
     from llm_fear import wp13_judge
 
@@ -614,7 +682,7 @@ def test_cli_resolves_the_pinned_judge_from_the_judge_registry(
 
     emolex_path = _write_emolex(tmp_path / "emolex.txt")
     frozen = _write_frozen_stimuli(tmp_path)
-    _write_completions(tmp_path / "stage1" / "qwen3-8b", _sample_rows())
+    _write_completions(tmp_path / "stage1" / "qwen3-8b", _sample_rows(), frozen)
     loaded: list[models.Checkpoint] = []
 
     class _Stop(Exception):
