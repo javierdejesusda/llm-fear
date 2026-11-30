@@ -42,12 +42,6 @@ def test_frozen_checkpoint_panel() -> None:
         "gemma-3-1b-pt": ("google/gemma-3-1b-pt", "gemma3", "base", "bfloat16"),
         "gemma-3-1b-it": ("google/gemma-3-1b-it", "gemma3", "chat", "bfloat16"),
         "gemma-3-4b-it": ("google/gemma-3-4b-it", "gemma3", "chat", "bfloat16"),
-        "mistral-7b-instruct-v0.3": (
-            "mistralai/Mistral-7B-Instruct-v0.3",
-            "mistral",
-            "chat",
-            "bfloat16",
-        ),
     }
     assert tuple(models.CHECKPOINTS) == tuple(expected)
     for key, entry in models.CHECKPOINTS.items():
@@ -196,14 +190,25 @@ def test_existing_checkpoints_unchanged() -> None:
         ) == spec
 
 
+def test_study_panel_excludes_the_judge() -> None:
+    """Keeps judge checkpoints out of the study CLIs' ``--model`` choices."""
+    from llm_fear import models
+
+    assert "mistral-7b-instruct-v0.3" not in models.CHECKPOINTS
+    assert all(cp.family != "mistral" for cp in models.CHECKPOINTS.values())
+    assert not set(models.JUDGE_CHECKPOINTS) & set(models.CHECKPOINTS)
+
+
 def test_mistral_judge_checkpoint_pinned() -> None:
     """Checks the pinned Mistral judge checkpoint metadata."""
     from llm_fear import models
 
-    judge = models.CHECKPOINTS["mistral-7b-instruct-v0.3"]
+    assert tuple(models.JUDGE_CHECKPOINTS) == ("mistral-7b-instruct-v0.3",)
+    judge = models.JUDGE_CHECKPOINTS["mistral-7b-instruct-v0.3"]
+    assert judge.key == "mistral-7b-instruct-v0.3"
     assert judge.repo_id == "mistralai/Mistral-7B-Instruct-v0.3"
     assert judge.revision == "c170c708c41dac9275d15a8fff4eca08d52bab71"
     assert judge.family == "mistral"
     assert judge.kind == "chat"
-    assert judge.leading_token is None
+    assert judge.leading_token == "<s>"
     assert judge.dtype == "bfloat16"

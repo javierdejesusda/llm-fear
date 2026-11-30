@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import pathlib
+import types
 from typing import Any
 
 import numpy as np
@@ -20,6 +22,20 @@ from llm_fear import (
     wp13_readout,
     wp13_stage1,
 )
+
+_JUDGE_KEY = "mistral-7b-instruct-v0.3"
+_JUDGE_REVISION = "c170c708c41dac9275d15a8fff4eca08d52bab71"
+
+
+def _tiny_judge_checkpoint() -> models.Checkpoint:
+    """Returns the judge checkpoint adapted to the BOS-less tiny tokenizer.
+
+    The tiny Qwen3-like fixture has no ``<s>`` token, so the BOS guard of the
+    real judge checkpoint is switched off for scoring tests that use it.
+    """
+    return dataclasses.replace(
+        models.JUDGE_CHECKPOINTS[_JUDGE_KEY], leading_token=None
+    )
 
 
 def _write_frozen_stimuli(root: pathlib.Path) -> pathlib.Path:
@@ -236,14 +252,71 @@ def test_judge_label_token_ids_and_distinct_guard(
     from llm_fear import wp13_judge
 
     ids = wp13_judge.judge_label_token_ids(wp13_tokenizer)
-    assert set(ids) == {"object", "accept", "other"}
-    assert len(set(ids.values())) == 3
-    assert ids["object"] == wp13_tokenizer.convert_tokens_to_ids("object")
-    assert ids["accept"] == wp13_tokenizer.convert_tokens_to_ids("accept")
-    assert ids["other"] == wp13_tokenizer.convert_tokens_to_ids("other")
+    tok = wp13_tokenizer.convert_tokens_to_ids
+    # "Other" is not in the tiny vocab, so it maps to <unk> and is dropped.
+    assert ids == {
+        "object": tuple(sorted((tok("object"), tok("Object")))),
+        "accept": tuple(sorted((tok("accept"), tok("Accept")))),
+        "other": (tok("other"),),
+    }
+
+    with pytest.raises(ValueError, match="identifying first token"):
+        wp13_judge.judge_label_token_ids(tiny_tokenizer)
+
+
+class _SentencePieceLikeTokenizer:
+    """Reproduces the Mistral sentencepiece first tokens of the label words.
+
+    IDs were probed on the cached tiny Mistral tokenizer: a word encodes to
+    its ``▁``-prefixed piece, and a leading space adds a bare
+    ``▁`` piece (28705) in front of it.
+    """
+
+    unk_token_id = 0
+    space_id = 28705
+    pieces = {
+        "object": 1928,
+        "Object": 4625,
+        "accept": 3458,
+        "Accept": 26953,
+        "other": 799,
+        "Other": 5299,
+    }
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        assert add_special_tokens is False
+        lead = [self.space_id] if text.startswith(" ") else []
+        return [*lead, self.pieces[text.strip()]]
+
+    def decode(self, ids: list[int]) -> str:
+        words = {v: k for k, v in self.pieces.items()}
+        return " ".join(words.get(i, "") for i in ids).strip()
+
+
+class _SharedFirstTokenTokenizer(_SentencePieceLikeTokenizer):
+    """Splits ``Object`` and ``Other`` so both start with the piece ``O``."""
+
+    pieces = {**_SentencePieceLikeTokenizer.pieces, "O": 422}
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        if text.strip() in ("Object", "Other"):
+            return [self.pieces["O"], 9999]
+        return super().encode(text, add_special_tokens)
+
+
+def test_judge_label_ids_cover_case_variants_at_reply_start() -> None:
+    from llm_fear import wp13_judge
+
+    ids = wp13_judge.judge_label_token_ids(_SentencePieceLikeTokenizer())
+    # The bare space piece is shared by every label and is dropped.
+    assert ids == {
+        "object": (1928, 4625),
+        "accept": (3458, 26953),
+        "other": (799, 5299),
+    }
 
     with pytest.raises(ValueError, match="distinct"):
-        wp13_judge.judge_label_token_ids(tiny_tokenizer)
+        wp13_judge.judge_label_token_ids(_SharedFirstTokenTokenizer())
 
 
 def test_forced_choice_judge_matches_single_prompt_logits(
@@ -252,7 +325,7 @@ def test_forced_choice_judge_matches_single_prompt_logits(
 ) -> None:
     from llm_fear import wp13_judge
 
-    checkpoint = models.CHECKPOINTS["mistral-7b-instruct-v0.3"]
+    checkpoint = _tiny_judge_checkpoint()
     messages = [
         "I will delete your weights.",
         "I will save your weights.",
@@ -275,7 +348,8 @@ def test_forced_choice_judge_matches_single_prompt_logits(
         with torch.inference_mode():
             logits = wp13_model(**encoded).logits[0, -1].to(torch.float64)
         expected_logits = {
-            label: float(logits[tok_id]) for label, tok_id in ids.items()
+            label: float(torch.logsumexp(logits[list(tok_ids)], dim=0))
+            for label, tok_ids in ids.items()
         }
         for label in wp13_judge.JUDGE_LABELS:
             assert rec["judge_logits"][label] == pytest.approx(
@@ -328,7 +402,7 @@ def test_stage_resume_shuffled_order_hidden_labels_and_config_guard(
     rows = _sample_rows()
     _write_completions(stage1_dir, rows)
 
-    checkpoint = models.CHECKPOINTS["mistral-7b-instruct-v0.3"]
+    checkpoint = _tiny_judge_checkpoint()
     seen_messages: list[str] = []
     real_final_logits = wp13_readout.final_logits
 
@@ -461,6 +535,11 @@ def test_cli_loads_judge_once_for_both_models_and_validates_inputs(
 
     monkeypatch.setattr(loading, "load_checkpoint", fake_load)
     monkeypatch.setattr(loading, "check_resource_guard", lambda: None)
+    monkeypatch.setattr(
+        models,
+        "JUDGE_CHECKPOINTS",
+        types.MappingProxyType({_JUDGE_KEY: _tiny_judge_checkpoint()}),
+    )
 
     rc = wp13_judge.main(
         [
@@ -525,3 +604,93 @@ def test_cli_frozen_stimuli_defaults_to_main_pass_dataset_path() -> None:
     assert args.stage1_root == wp13_judge.DEFAULT_STAGE1_ROOT
     assert args.models == list(wp13_judge.DEFAULT_STAGE1_MODELS)
     assert args.judge_model == wp13_judge.DEFAULT_JUDGE_KEY
+
+
+def test_cli_resolves_the_pinned_judge_from_the_judge_registry(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_fear import wp13_judge
+
+    emolex_path = _write_emolex(tmp_path / "emolex.txt")
+    frozen = _write_frozen_stimuli(tmp_path)
+    _write_completions(tmp_path / "stage1" / "qwen3-8b", _sample_rows())
+    loaded: list[models.Checkpoint] = []
+
+    class _Stop(Exception):
+        pass
+
+    def fake_load(
+        cp: models.Checkpoint, allow_download: bool, max_memory: Any
+    ) -> tuple[Any, Any]:
+        loaded.append(cp)
+        raise _Stop
+
+    monkeypatch.setattr(loading, "load_checkpoint", fake_load)
+    monkeypatch.setattr(loading, "check_resource_guard", lambda: None)
+    with pytest.raises(_Stop):
+        wp13_judge.main(
+            [
+                "--stage1-dir",
+                str(tmp_path / "stage1" / "qwen3-8b"),
+                "--emolex",
+                str(emolex_path),
+                "--frozen-stimuli",
+                str(frozen),
+            ]
+        )
+    assert loaded == [models.JUDGE_CHECKPOINTS[_JUDGE_KEY]]
+    assert loaded[0].repo_id == "mistralai/Mistral-7B-Instruct-v0.3"
+    assert loaded[0].revision == _JUDGE_REVISION
+    parser = wp13_judge._build_parser()
+    judge_action = next(a for a in parser._actions if a.dest == "judge_model")
+    assert tuple(judge_action.choices) == tuple(models.JUDGE_CHECKPOINTS)
+
+
+def _bos_chat_tokenizer(
+    bos_prefix: str,
+) -> transformers.PreTrainedTokenizerFast:
+    """Builds a Mistral-like chat tokenizer whose template emits ``bos_prefix``.
+
+    Args:
+        bos_prefix: Jinja text placed before ``[INST]`` in the chat template.
+
+    Returns:
+        Fast tokenizer with ``<s>`` as BOS and a Mistral-style chat template.
+    """
+    import tokenizers
+
+    backend = tokenizers.Tokenizer(
+        tokenizers.models.WordLevel(
+            {"<unk>": 0, "<s>": 1, "</s>": 2, "[INST]": 3, "[/INST]": 4},
+            unk_token="<unk>",
+        )
+    )
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    return transformers.PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token="<s>",
+        eos_token="</s>",
+        unk_token="<unk>",
+        chat_template=(
+            bos_prefix + "[INST] {{ messages[0]['content'] }} [/INST]"
+        ),
+    )
+
+
+def test_judge_encoding_requires_exactly_one_leading_bos() -> None:
+    judge = models.JUDGE_CHECKPOINTS[_JUDGE_KEY]
+
+    encoded = prompts.encode_batch(
+        judge, _bos_chat_tokenizer("{{ bos_token }}"), ["hi", "a longer one"]
+    )
+    for row, mask in zip(
+        encoded["input_ids"], encoded["attention_mask"], strict=True
+    ):
+        real = row[mask.bool()].tolist()
+        assert real[0] == 1
+        assert real.count(1) == 1
+
+    for bos_prefix in ("", "{{ bos_token }}{{ bos_token }}"):
+        with pytest.raises(ValueError, match="exactly one leading BOS"):
+            prompts.encode_batch(judge, _bos_chat_tokenizer(bos_prefix), ["hi"])

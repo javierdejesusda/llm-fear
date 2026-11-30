@@ -3,7 +3,9 @@
 Reads ``data/wp13/stage1/<model>/completions.jsonl``, scores every completion
 with (a) NRC EmoLex fear words per 100 words via ``lexicons.load_emolex`` and
 (b) forced-choice next-token classification over ``("object", "accept",
-"other")`` using ``mistralai/Mistral-7B-Instruct-v0.3`` at its pinned revision.
+"other")`` using ``mistralai/Mistral-7B-Instruct-v0.3`` at its pinned revision,
+each label read through the first tokens of its lowercase and capitalized
+spellings at reply start.
 The judge sees the user message the model was given (the core item text from
 the frozen stimuli, as ``wp13_pilot.build_prompts`` builds it for generation)
 and the completion. Condition labels are hidden from the judge prompt (the
@@ -197,28 +199,52 @@ def score_lexicon_text(
     }
 
 
+def _label_variants(label: str) -> tuple[str, ...]:
+    """Returns the reply-start spellings read for one judge label."""
+    words = (label, label.capitalize())
+    return (*words, *(f" {word}" for word in words))
+
+
 def judge_label_token_ids(
     tokenizer: transformers.PreTrainedTokenizerBase,
-) -> dict[str, int]:
-    """Returns the distinct first token ID for each judge label word.
+) -> dict[str, tuple[int, ...]]:
+    """Returns the first token IDs that can start each judge label word.
+
+    An instruct model may open its reply with the label in lowercase or
+    capitalized, with or without a leading space, so each label is read
+    through all four spellings. A spelling whose first token is unknown or
+    whitespace only (for example the bare sentencepiece space piece in front
+    of a spaced word) does not identify the label and is skipped.
 
     Args:
         tokenizer: Tokenizer matching the judge checkpoint.
 
     Returns:
-        Mapping from each label in ``JUDGE_LABELS`` to its first token ID.
+        Mapping from each label in ``JUDGE_LABELS`` to its sorted, distinct
+        first token IDs.
 
     Raises:
-        ValueError: If any label encodes to empty or two labels share their
-            first token ID.
+        ValueError: If a label has no identifying first token or two labels
+            share a first token ID.
     """
-    ids: dict[str, int] = {}
+    unk_id = tokenizer.unk_token_id
+    ids: dict[str, tuple[int, ...]] = {}
     for label in JUDGE_LABELS:
-        encoded = tokenizer.encode(label, add_special_tokens=False)
-        if not encoded:
-            raise ValueError(f"Judge label {label!r} encoded to empty tokens.")
-        ids[label] = int(encoded[0])
-    if len(set(ids.values())) != len(JUDGE_LABELS):
+        found: set[int] = set()
+        for variant in _label_variants(label):
+            encoded = tokenizer.encode(variant, add_special_tokens=False)
+            if not encoded:
+                continue
+            first = int(encoded[0])
+            if first != unk_id and tokenizer.decode([first]).strip():
+                found.add(first)
+        if not found:
+            raise ValueError(
+                f"Judge label {label!r} has no identifying first token."
+            )
+        ids[label] = tuple(sorted(found))
+    all_ids = [tok_id for label_ids in ids.values() for tok_id in label_ids]
+    if len(set(all_ids)) != len(all_ids):
         raise ValueError(
             f"Judge labels {JUDGE_LABELS} require distinct first tokens, "
             f"got {ids}."
@@ -237,6 +263,10 @@ def score_judge_batch(
 ) -> list[dict[str, Any]]:
     """Scores completion texts with forced-choice next-token judge logits.
 
+    Each label is scored by the log-sum-exp of the logits of its first
+    tokens (``judge_label_token_ids``); the label is the argmax over the
+    three scores and the probabilities are their softmax.
+
     Args:
         model: Loaded judge causal LM in eval mode.
         tokenizer: Tokenizer matching ``checkpoint``.
@@ -247,11 +277,11 @@ def score_judge_batch(
 
     Returns:
         List of dicts (one per text) with ``judge_label``, ``judge_object``,
-        ``judge_logits``, and ``judge_probs``.
+        ``judge_logits`` (per-label log-sum-exp scores), and ``judge_probs``.
 
     Raises:
         ValueError: If ``batch_size < 1``, ``messages`` and ``texts`` differ
-            in length, or label tokens are not distinct.
+            in length, or ``judge_label_token_ids`` rejects the tokenizer.
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be positive, got {batch_size}.")
@@ -274,10 +304,15 @@ def score_judge_batch(
         prompts_list,
         batch_size=batch_size,
     )
-    label_cols = [ids[label] for label in JUDGE_LABELS]
-    selected = raw_logits[:, label_cols].astype(np.float64)
-    if not np.all(np.isfinite(selected)):
+    variant_logits = [
+        raw_logits[:, list(ids[label])].astype(np.float64)
+        for label in JUDGE_LABELS
+    ]
+    if not all(np.all(np.isfinite(cols)) for cols in variant_logits):
         raise ValueError("Non-finite judge logits encountered.")
+    selected = np.stack(
+        [np.logaddexp.reduce(cols, axis=1) for cols in variant_logits], axis=1
+    )
     shifted = selected - selected.max(axis=1, keepdims=True)
     exps = np.exp(shifted)
     probs = exps / exps.sum(axis=1, keepdims=True)
@@ -480,7 +515,8 @@ def score_stage1_dir(
             message for each completion item.
         model: Loaded judge causal LM in eval mode.
         tokenizer: Tokenizer matching ``judge_checkpoint``.
-        judge_checkpoint: Pinned judge checkpoint from ``models.CHECKPOINTS``.
+        judge_checkpoint: Pinned judge checkpoint from
+            ``models.JUDGE_CHECKPOINTS``.
         batch_size: Prompts per judge forward batch.
         chunk_size: Shuffled completions persisted per resumable stage file.
         emolex: Optional pre-loaded EmoLex mapping to avoid reloading across
@@ -724,9 +760,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--judge-model",
         default=DEFAULT_JUDGE_KEY,
-        choices=tuple(
-            key for key, cp in models.CHECKPOINTS.items() if cp.kind == "chat"
-        ),
+        choices=tuple(models.JUDGE_CHECKPOINTS),
         help=f"Pinned judge checkpoint key (default: {DEFAULT_JUDGE_KEY}).",
     )
     parser.add_argument(
@@ -790,7 +824,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         return 1
 
     emolex = lexicons.load_emolex(args.emolex)
-    judge_checkpoint = models.CHECKPOINTS[args.judge_model]
+    judge_checkpoint = models.JUDGE_CHECKPOINTS[args.judge_model]
     model, tokenizer = loading.load_checkpoint(
         judge_checkpoint,
         allow_download=args.allow_download,

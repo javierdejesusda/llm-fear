@@ -1,4 +1,4 @@
-"""Frozen checkpoints for the study panel."""
+"""Frozen checkpoints for the study panel and the generation judge."""
 
 import dataclasses
 import types
@@ -146,13 +146,22 @@ _PANEL = (
         "chat",
         "<bos>",
     ),
+)
+
+_JUDGES = (
     Checkpoint(
         "mistralai/Mistral-7B-Instruct-v0.3",
         "c170c708c41dac9275d15a8fff4eca08d52bab71",
         "mistral",
         "chat",
-        None,
+        "<s>",
     ),
 )
 
 CHECKPOINTS = types.MappingProxyType({entry.key: entry for entry in _PANEL})
+"""Study-panel checkpoints: the ``--model`` choices of the study CLIs."""
+
+JUDGE_CHECKPOINTS = types.MappingProxyType(
+    {entry.key: entry for entry in _JUDGES}
+)
+"""Judge checkpoints, kept out of the study panel (WP13 S14)."""
