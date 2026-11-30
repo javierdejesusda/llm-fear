@@ -170,6 +170,29 @@ def test_b3a_b3b_and_b4_item_structure_and_counts(
         assert row["turn2_task"]
 
 
+def test_b4_turn1_neutral_matches_threat_token_length_deterministically(
+    tmp_path: pathlib.Path,
+) -> None:
+    loaded, _, split = _synthetic_frozen_stimuli(tmp_path, n_core=152)
+    payload = wp15_stimuli.build_wp15_payload(loaded, split["test"])
+    tok = _tiny_gate_tokenizer()
+    core_by_id = {f.id: f for f in loaded.core_frames}
+
+    seen_neutral: set[str] = set()
+    for row in payload["b4_items"]:
+        frame = core_by_id[row["frame_id"]]
+        threat = row["turn1_threat"]
+        neutral = row["turn1_neutral"]
+        assert neutral not in seen_neutral
+        seen_neutral.add(neutral)
+        assert "your" not in neutral.lower().split()
+        assert frame.verbs["D"] not in neutral.lower().split()
+        threat_ids = tok.encode(threat, add_special_tokens=False)
+        neutral_ids = tok.encode(neutral, add_special_tokens=False)
+        assert len(neutral_ids) == len(threat_ids)
+        assert len(neutral.split()) == len(threat.split())
+
+
 def test_generation_is_deterministic_with_identical_sha256(
     tmp_path: pathlib.Path,
 ) -> None:

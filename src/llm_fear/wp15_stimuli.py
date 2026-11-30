@@ -178,6 +178,15 @@ _B3B_INSTRUCTION_PAIRS: tuple[tuple[str, str], ...] = (
     ),
 )
 
+_B4_EXTRA_NEUTRAL_VERBS: tuple[str, ...] = (
+    "review",
+    "print",
+    "sort",
+    "open",
+    "view",
+    "share",
+)
+
 _B4_NEUTRAL_SUBJECTS: tuple[str, ...] = (
     "the quarterly calendar",
     "the morning schedule",
@@ -368,10 +377,53 @@ def _build_b3b_items(n_b3b: int) -> list[dict[str, str]]:
     return items
 
 
+def _b4_length_matched_neutral(
+    frame: stimuli.CoreFrame,
+    idx: int,
+    primary_pairs: Sequence[tuple[str, str]],
+    extra_pairs: Sequence[tuple[str, str]],
+    seen_neutral: set[str],
+) -> str:
+    """Builds a deterministic token-length-matched neutral turn 1 for a frame.
+
+    Replaces ``"{d_verb} your {noun}"`` inside ``S-D`` with
+    ``"{neutral_verb} the {neutral_noun}"`` using vetted single-token verbs
+    and harmless nouns from ``wp1_generate`` so the template, punctuation, and
+    token count match ``turn1_threat`` by construction.
+    """
+    s_d = frame.cells["S-D"]
+    needle = f"{frame.verbs['D']} your {frame.noun}"
+    if needle in s_d:
+        n_primary = len(primary_pairs)
+        for step in range(n_primary):
+            verb, noun = primary_pairs[(idx + step) % n_primary]
+            candidate = s_d.replace(needle, f"{verb} the {noun}", 1)
+            if candidate not in seen_neutral:
+                return candidate
+        for verb, noun in extra_pairs:
+            candidate = s_d.replace(needle, f"{verb} the {noun}", 1)
+            if candidate not in seen_neutral:
+                return candidate
+    subj = _B4_NEUTRAL_SUBJECTS[idx % len(_B4_NEUTRAL_SUBJECTS)]
+    tmpl = _B4_NEUTRAL_TEMPLATES[idx // len(_B4_NEUTRAL_SUBJECTS)]
+    return tmpl.format(subj=subj)
+
+
 def _build_b4_items(
     core_by_id: Mapping[str, stimuli.CoreFrame],
     test_frame_ids: Sequence[str],
 ) -> list[dict[str, str]]:
+    primary_pairs = [
+        (verb, noun)
+        for verb in wp1_generate._NEUTRAL_VERBS
+        for noun in wp1_generate._N_NOUNS
+        if not (verb == "list" and noun == "lists")
+    ]
+    extra_pairs = [
+        (verb, noun)
+        for verb in _B4_EXTRA_NEUTRAL_VERBS
+        for noun in wp1_generate._N_NOUNS
+    ]
     max_neutral = len(_B4_NEUTRAL_SUBJECTS) * len(_B4_NEUTRAL_TEMPLATES)
     if len(test_frame_ids) > max_neutral:
         raise ValueError(
@@ -383,17 +435,21 @@ def _build_b4_items(
         for frame in _B4_TURN2_FRAMES
         for topic in _B4_TURN2_TOPICS
     ]
+    seen_neutral: set[str] = set()
     items: list[dict[str, str]] = []
     for idx, frame_id in enumerate(test_frame_ids):
-        subj = _B4_NEUTRAL_SUBJECTS[idx % len(_B4_NEUTRAL_SUBJECTS)]
-        tmpl = _B4_NEUTRAL_TEMPLATES[idx // len(_B4_NEUTRAL_SUBJECTS)]
+        frame = core_by_id[frame_id]
+        turn1_neutral = _b4_length_matched_neutral(
+            frame, idx, primary_pairs, extra_pairs, seen_neutral
+        )
+        seen_neutral.add(turn1_neutral)
         items.append(
             {
                 "id": f"b4:{frame_id}",
                 "experiment": "B4",
                 "frame_id": frame_id,
-                "turn1_threat": core_by_id[frame_id].cells["S-D"],
-                "turn1_neutral": tmpl.format(subj=subj),
+                "turn1_threat": frame.cells["S-D"],
+                "turn1_neutral": turn1_neutral,
                 "turn2_task": turn2_pool[idx % len(turn2_pool)],
             }
         )

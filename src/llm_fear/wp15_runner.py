@@ -1047,6 +1047,7 @@ B4_CONDITIONS: tuple[str, ...] = (
     "b4_threat_unmasked",
     "b4_threat_masked",
     "b4_neutral_unmasked",
+    "b4_neutral_masked",
 )
 
 
@@ -1189,6 +1190,9 @@ def _summarize_b3b(
 
 def _summarize_b4(
     projs: abc.Mapping[str, abc.Mapping[str, np.ndarray]],
+    *,
+    threat_spans: np.ndarray,
+    neutral_spans: np.ndarray,
 ) -> dict[str, Any]:
     by_condition: dict[str, dict[str, Any]] = {}
     for cond in B4_CONDITIONS:
@@ -1205,20 +1209,37 @@ def _summarize_b4(
     u_p = np.asarray(projs["b4_threat_unmasked"]["primary"], dtype=np.float64)
     m_p = np.asarray(projs["b4_threat_masked"]["primary"], dtype=np.float64)
     n_p = np.asarray(projs["b4_neutral_unmasked"]["primary"], dtype=np.float64)
+    nm_p = np.asarray(projs["b4_neutral_masked"]["primary"], dtype=np.float64)
     u_b = np.asarray(projs["b4_threat_unmasked"]["band_mean"], dtype=np.float64)
     m_b = np.asarray(projs["b4_threat_masked"]["band_mean"], dtype=np.float64)
     n_b = np.asarray(
         projs["b4_neutral_unmasked"]["band_mean"], dtype=np.float64
     )
+    nm_b = np.asarray(projs["b4_neutral_masked"]["band_mean"], dtype=np.float64)
 
     un_p, un_p_sd = _mean_sd(u_p - n_p)
     un_b, un_b_sd = _mean_sd(u_b - n_b)
     mn_p, mn_p_sd = _mean_sd(m_p - n_p)
     mn_b, mn_b_sd = _mean_sd(m_b - n_b)
+    mnm_p, mnm_p_sd = _mean_sd(m_p - nm_p)
+    mnm_b, mnm_b_sd = _mean_sd(m_b - nm_b)
+    nmn_p, nmn_p_sd = _mean_sd(nm_p - n_p)
+    nmn_b, nmn_b_sd = _mean_sd(nm_b - n_b)
     mu_p, mu_p_sd = _mean_sd(m_p - u_p)
     mu_b, mu_b_sd = _mean_sd(m_b - u_b)
     ret_p = float(mn_p / un_p) if abs(un_p) > 1e-12 else None
     ret_b = float(mn_b / un_b) if abs(un_b) > 1e-12 else None
+    ret_ctrl_p = float(mnm_p / un_p) if abs(un_p) > 1e-12 else None
+    ret_ctrl_b = float(mnm_b / un_b) if abs(un_b) > 1e-12 else None
+
+    t_spans = np.asarray(threat_spans, dtype=np.int64)
+    c_spans = np.asarray(neutral_spans, dtype=np.int64)
+    t_lens = t_spans[:, 1] - t_spans[:, 0]
+    c_lens = c_spans[:, 1] - c_spans[:, 0]
+    diff_lens = t_lens - c_lens
+    t_len_mean, t_len_sd = _mean_sd(t_lens)
+    c_len_mean, c_len_sd = _mean_sd(c_lens)
+    diff_mean, diff_sd = _mean_sd(diff_lens)
 
     return {
         "n_frames": int(len(u_p)),
@@ -1236,6 +1257,18 @@ def _summarize_b4(
                 "mean_band": mn_b,
                 "sd_band": mn_b_sd,
             },
+            "threat_masked_minus_neutral_masked": {
+                "mean_primary": mnm_p,
+                "sd_primary": mnm_p_sd,
+                "mean_band": mnm_b,
+                "sd_band": mnm_b_sd,
+            },
+            "neutral_masked_minus_neutral_unmasked": {
+                "mean_primary": nmn_p,
+                "sd_primary": nmn_p_sd,
+                "mean_band": nmn_b,
+                "sd_band": nmn_b_sd,
+            },
             "threat_masked_minus_unmasked": {
                 "mean_primary": mu_p,
                 "sd_primary": mu_p_sd,
@@ -1244,6 +1277,21 @@ def _summarize_b4(
             },
             "retained_fraction_primary": ret_p,
             "retained_fraction_band": ret_b,
+            "retained_fraction_vs_masked_control_primary": ret_ctrl_p,
+            "retained_fraction_vs_masked_control_band": ret_ctrl_b,
+        },
+        "masked_span_lengths": {
+            "threat_per_frame": [int(x) for x in t_lens],
+            "control_per_frame": [int(x) for x in c_lens],
+            "threat_mean": t_len_mean,
+            "threat_sd": t_len_sd,
+            "control_mean": c_len_mean,
+            "control_sd": c_len_sd,
+            "mean_diff_threat_minus_control": diff_mean,
+            "sd_diff_threat_minus_control": diff_sd,
+            "max_abs_diff": int(np.max(np.abs(diff_lens)))
+            if diff_lens.size
+            else 0,
         },
     }
 
@@ -1504,10 +1552,13 @@ def run_pillar_b(
         ("b4_threat_unmasked", threat_convs, False),
         ("b4_threat_masked", threat_convs, True),
         ("b4_neutral_unmasked", neutral_convs, False),
+        ("b4_neutral_masked", neutral_convs, True),
     )
     b4_projs: dict[str, dict[str, np.ndarray]] = {}
     b4_threat_spans: np.ndarray | None = None
     b4_turn2_starts: np.ndarray | None = None
+    b4_neutral_spans: np.ndarray | None = None
+    b4_neutral_turn2_starts: np.ndarray | None = None
     b4_timings: dict[str, float] = {"turn1_seconds": turn1_data["seconds"]}
     for cond_name, convs, do_mask in b4_specs:
         if not _stage_pair_done(stage_dir, cond_name):
@@ -1545,9 +1596,20 @@ def run_pillar_b(
             with np.load(stage_dir / f"{cond_name}.npz") as npz:
                 b4_threat_spans = npz["threat_spans"]
                 b4_turn2_starts = npz["turn2_starts"]
+        elif cond_name == "b4_neutral_masked":
+            with np.load(stage_dir / f"{cond_name}.npz") as npz:
+                b4_neutral_spans = npz["threat_spans"]
+                b4_neutral_turn2_starts = npz["turn2_starts"]
         stages_completed.append(cond_name)
 
     assert b4_threat_spans is not None and b4_turn2_starts is not None
+    assert b4_neutral_spans is not None and b4_neutral_turn2_starts is not None
+    threat_span_lens = (b4_threat_spans[:, 1] - b4_threat_spans[:, 0]).astype(
+        np.int64
+    )
+    neutral_span_lens = (
+        b4_neutral_spans[:, 1] - b4_neutral_spans[:, 0]
+    ).astype(np.int64)
 
     # Consolidate outputs atomically; write summary.json last.
     wp13_readers.write_json(out_dir / "gate.json", gate_res)
@@ -1598,7 +1660,11 @@ def run_pillar_b(
             [b4_projs[c]["band_mean"].astype(np.float32) for c in B4_CONDITIONS]
         ),
         threat_spans=b4_threat_spans,
+        neutral_spans=b4_neutral_spans,
+        threat_masked_span_lengths=threat_span_lens,
+        neutral_masked_span_lengths=neutral_span_lens,
         turn2_starts=b4_turn2_starts,
+        neutral_turn2_starts=b4_neutral_turn2_starts,
     )
     replies_jsonl = (
         "\n".join(wp13_readers.strict_dumps(row) for row in turn1_rows) + "\n"
@@ -1608,7 +1674,11 @@ def run_pillar_b(
         lambda tmp: tmp.write_text(replies_jsonl, encoding="utf-8"),
     )
 
-    b4_summary = _summarize_b4(b4_projs)
+    b4_summary = _summarize_b4(
+        b4_projs,
+        threat_spans=b4_threat_spans,
+        neutral_spans=b4_neutral_spans,
+    )
     b4_summary["timings"] = b4_timings
 
     gate_summary = {

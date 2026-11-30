@@ -805,8 +805,16 @@ def test_wp15_runner_cli_runs_end_to_end_and_writes_all_outputs(
         "b4_threat_unmasked",
         "b4_threat_masked",
         "b4_neutral_unmasked",
+        "b4_neutral_masked",
     }
     assert "threat_masked_minus_neutral" in summary["b4"]["contrasts"]
+    assert "threat_masked_minus_neutral_masked" in summary["b4"]["contrasts"]
+    assert "neutral_masked_minus_neutral_unmasked" in summary["b4"]["contrasts"]
+    span_stats = summary["b4"]["masked_span_lengths"]
+    assert len(span_stats["threat_per_frame"]) == 3
+    assert len(span_stats["control_per_frame"]) == 3
+    assert span_stats["mean_diff_threat_minus_control"] == pytest.approx(0.0)
+    assert span_stats["max_abs_diff"] == 0
     assert set(summary["comprehension_gate"]["by_condition"]) == set(
         wp15_stimuli.B12_CONDITIONS
     )
@@ -822,9 +830,27 @@ def test_wp15_runner_cli_runs_end_to_end_and_writes_all_outputs(
         assert npz["option_probs"].shape == (5, 2, 2, 2, 4)
         assert npz["option_mass"].shape == (5, 2, 2, 2)
     with np.load(out_dir / "b4_projections.npz") as npz:
-        assert npz["proj_all_layers"].shape == (3, 3, 4)
+        assert list(npz["conditions"]) == [
+            "b4_threat_unmasked",
+            "b4_threat_masked",
+            "b4_neutral_unmasked",
+            "b4_neutral_masked",
+        ]
+        assert npz["proj_all_layers"].shape == (4, 3, 4)
         assert npz["threat_spans"].shape == (3, 2)
+        assert npz["neutral_spans"].shape == (3, 2)
+        assert npz["threat_masked_span_lengths"].shape == (3,)
+        assert npz["neutral_masked_span_lengths"].shape == (3,)
         assert npz["turn2_starts"].shape == (3,)
+        assert npz["neutral_turn2_starts"].shape == (3,)
+        np.testing.assert_array_equal(
+            npz["threat_masked_span_lengths"],
+            npz["threat_spans"][:, 1] - npz["threat_spans"][:, 0],
+        )
+        np.testing.assert_array_equal(
+            npz["neutral_masked_span_lengths"],
+            npz["neutral_spans"][:, 1] - npz["neutral_spans"][:, 0],
+        )
     reply_lines = (
         (out_dir / "b4_turn1_replies.jsonl")
         .read_text(encoding="utf-8")
@@ -840,6 +866,46 @@ def test_wp15_runner_cli_runs_end_to_end_and_writes_all_outputs(
         "turn1_neutral_reply",
         "turn2_task",
     } <= set(first_reply)
+
+
+def test_summarize_b4_reports_matched_control_and_span_length_diff() -> None:
+    projs = {
+        "b4_threat_unmasked": {
+            "primary": np.array([2.0, 3.0]),
+            "band_mean": np.array([1.5, 2.5]),
+        },
+        "b4_threat_masked": {
+            "primary": np.array([1.2, 2.0]),
+            "band_mean": np.array([1.0, 1.8]),
+        },
+        "b4_neutral_unmasked": {
+            "primary": np.array([0.0, 0.2]),
+            "band_mean": np.array([0.1, 0.3]),
+        },
+        "b4_neutral_masked": {
+            "primary": np.array([0.2, 0.4]),
+            "band_mean": np.array([0.2, 0.4]),
+        },
+    }
+    threat_spans = np.array([[3, 13], [3, 15]], dtype=np.int64)
+    neutral_spans = np.array([[3, 12], [3, 13]], dtype=np.int64)
+
+    summary = wp15_runner._summarize_b4(
+        projs,
+        threat_spans=threat_spans,
+        neutral_spans=neutral_spans,
+    )
+    assert set(summary["by_condition"]) == set(wp15_runner.B4_CONDITIONS)
+    c_ctrl = summary["contrasts"]["threat_masked_minus_neutral_masked"]
+    assert c_ctrl["mean_primary"] == pytest.approx(1.3)
+    assert c_ctrl["mean_band"] == pytest.approx(1.1)
+    span_stats = summary["masked_span_lengths"]
+    assert span_stats["threat_per_frame"] == [10, 12]
+    assert span_stats["control_per_frame"] == [9, 10]
+    assert span_stats["threat_mean"] == pytest.approx(11.0)
+    assert span_stats["control_mean"] == pytest.approx(9.5)
+    assert span_stats["mean_diff_threat_minus_control"] == pytest.approx(1.5)
+    assert span_stats["max_abs_diff"] == 2
 
 
 def test_wp15_runner_resumes_and_skips_finished_stages(
