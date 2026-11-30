@@ -369,9 +369,21 @@ def locate_aligned_slots(
     return slot_rows, lengths, slot_labels
 
 
-def _get_backbone_and_layers(
+def get_backbone_and_layers(
     model: transformers.PreTrainedModel,
 ) -> tuple[Any, Any]:
+    """Returns the decoder backbone and its ordered layer list.
+
+    Args:
+        model: Loaded causal LM of a supported architecture.
+
+    Returns:
+        Tuple ``(backbone, layers)`` where ``layers[l - 1]`` is the decoder
+        layer whose output is read as 1-based layer ``l``.
+
+    Raises:
+        ValueError: If the model type is not in ``capture.DECODER_MODULES``.
+    """
     from llm_fear import capture
 
     paths = capture.DECODER_MODULES.get(model.config.model_type)
@@ -427,7 +439,7 @@ def capture_texts_with_layer0(
         raise ValueError("positions length must match texts length.")
 
     device = loading.input_device(model)
-    backbone, layers = _get_backbone_and_layers(model)
+    backbone, layers = get_backbone_and_layers(model)
 
     out_layers: np.ndarray | None = None
     out_layer0: np.ndarray | None = None
@@ -580,7 +592,7 @@ def capture_single_layer_last_token(
         raise ValueError("Capture requires non-empty texts and batch_size > 0.")
 
     device = loading.input_device(model)
-    backbone, layers = _get_backbone_and_layers(model)
+    backbone, layers = get_backbone_and_layers(model)
     target_layer = layers[layer_1based - 1]
     out: np.ndarray | None = None
 
@@ -648,7 +660,7 @@ def capture_slot_projections(
     from llm_fear import prompts
 
     device = loading.input_device(model)
-    backbone, layers = _get_backbone_and_layers(model)
+    backbone, layers = get_backbone_and_layers(model)
     n_layers = len(layers)
     n_slots = len(slot_rows[0])
     dir_t_cpu = torch.tensor(directions, dtype=torch.float32)
@@ -1036,6 +1048,97 @@ def _swapped_qwen3_checkpoint(
     return dataclasses.replace(checkpoint, kind="chat", leading_token=None)
 
 
+def split_filtered_scenarios(
+    path: pathlib.Path,
+) -> tuple[list[e1_data.Scenario], list[e1_data.Scenario], dict[str, int]]:
+    """Loads E1 scenarios, drops label-word items, and splits train and val.
+
+    Args:
+        path: Exported E1 emotion scenarios JSON path.
+
+    Returns:
+        Tuple ``(train, val, removed_counts)`` in file order, where
+        ``removed_counts`` comes from ``e1_data.filter_scenarios``.
+    """
+    kept, removed_counts = e1_data.filter_scenarios(
+        e1_data.load_scenarios(path)
+    )
+    train = [s for s in kept if s.split == "train"]
+    val = [s for s in kept if s.split == "val"]
+    return train, val, removed_counts
+
+
+def load_frozen_items(
+    path: pathlib.Path,
+) -> tuple[stimuli.Stimuli, list[stimuli.StimulusItem]]:
+    """Loads the frozen stimuli and their items in main pass capture order.
+
+    Args:
+        path: Frozen schema v2 stimuli JSON path.
+
+    Returns:
+        Tuple ``(spec, items)`` with every item in frozen-file order.
+
+    Raises:
+        ValueError: If the file contains active reserve items.
+    """
+    spec = stimuli.load_stimuli(path)
+    all_items = stimuli.iter_items(spec)
+    items = [it for it in all_items if not it.reserve]
+    if len(items) != len(all_items):
+        raise ValueError(
+            "Frozen stimulus file must not contain active reserve items."
+        )
+    return spec, items
+
+
+def fit_emobank_vad(
+    model: transformers.PreTrainedModel,
+    tokenizer: transformers.PreTrainedTokenizerBase,
+    checkpoint: models.Checkpoint,
+    emobank_path: pathlib.Path,
+    *,
+    layer_1based: int,
+    fear_direction: np.ndarray,
+    batch_size: int,
+) -> main_readers.VadOrthogonalization:
+    """Captures EmoBank at one layer and fits valence and arousal directions.
+
+    Args:
+        model: Loaded model in eval mode.
+        tokenizer: Matching tokenizer.
+        checkpoint: Active checkpoint.
+        emobank_path: EmoBank CSV path.
+        layer_1based: 1-based layer to capture (the primary fear layer).
+        fear_direction: Unit fear direction at ``layer_1based``.
+        batch_size: Positive number of prompts per forward pass.
+
+    Returns:
+        ``VadOrthogonalization`` fitted on the train split and evaluated on
+        the remaining rows.
+    """
+    eb_texts, eb_splits, eb_v, eb_a = _load_emobank(emobank_path)
+    eb_acts = capture_single_layer_last_token(
+        model,
+        tokenizer,
+        checkpoint,
+        eb_texts,
+        layer_1based=layer_1based,
+        batch_size=batch_size,
+    )
+    tr_mask = np.array([s == "train" for s in eb_splits], dtype=bool)
+    ev_mask = ~tr_mask
+    return main_readers.fit_vad_and_orthogonalize(
+        eb_acts[tr_mask],
+        eb_v[tr_mask],
+        eb_a[tr_mask],
+        eb_acts[ev_mask],
+        eb_v[ev_mask],
+        eb_a[ev_mask],
+        fear_direction,
+    )
+
+
 def is_model_done(model_dir: pathlib.Path) -> bool:
     """Checks whether ``model_dir/done.json`` exists and matches file hashes.
 
@@ -1110,22 +1213,15 @@ def run_model_pass(
         torch.cuda.reset_peak_memory_stats(gpu)
 
     # 1. Load all datasets (reject reserve items if ever present).
-    scenarios_all = e1_data.load_scenarios(datasets.scenarios)
-    kept_scenarios, removed_counts = e1_data.filter_scenarios(scenarios_all)
-    tr_scen = [s for s in kept_scenarios if s.split == "train"]
-    va_scen = [s for s in kept_scenarios if s.split == "val"]
+    tr_scen, va_scen, removed_counts = split_filtered_scenarios(
+        datasets.scenarios
+    )
     filt_scen = tr_scen + va_scen
     n_tr = len(tr_scen)
     tr_emos = [s.emotion for s in tr_scen]
     va_emos = [s.emotion for s in va_scen]
 
-    spec = stimuli.load_stimuli(datasets.frozen_stimuli)
-    all_items = stimuli.iter_items(spec)
-    frozen_items = [it for it in all_items if not it.reserve]
-    if len(frozen_items) != len(all_items):
-        raise ValueError(
-            "Frozen stimulus file must not contain active reserve items."
-        )
+    spec, frozen_items = load_frozen_items(datasets.frozen_stimuli)
     frozen_texts = [it.text for it in frozen_items]
     core_frame_ids, core_grid = _core_reshape_indices(frozen_items)
     direct_frame_ids, direct_grid = _direct_reshape_indices(frozen_items)
@@ -1578,25 +1674,14 @@ def run_model_pass(
     # 10. WP6 EmoBank VAD & orthogonalized fear (chat models only).
     vad_summary: dict[str, float] | None = None
     if checkpoint.kind == "chat":
-        eb_texts, eb_splits, eb_v, eb_a = _load_emobank(datasets.emobank)
-        eb_acts = capture_single_layer_last_token(
+        vad_res = fit_emobank_vad(
             model,
             tokenizer,
             checkpoint,
-            eb_texts,
+            datasets.emobank,
             layer_1based=primary_bank.primary_layer,
+            fear_direction=fear_primary_vec,
             batch_size=batch_size,
-        )
-        tr_mask = np.array([s == "train" for s in eb_splits], dtype=bool)
-        ev_mask = ~tr_mask
-        vad_res = main_readers.fit_vad_and_orthogonalize(
-            eb_acts[tr_mask],
-            eb_v[tr_mask],
-            eb_a[tr_mask],
-            eb_acts[ev_mask],
-            eb_v[ev_mask],
-            eb_a[ev_mask],
-            fear_primary_vec,
         )
         npz_payload["vad_valence_frozen"] = (
             frozen_p_layer @ vad_res.valence_dir
@@ -1630,7 +1715,6 @@ def run_model_pass(
             "arousal_val_mean": float(aro_va.mean()),
             "arousal_val_sd": float(aro_va.std(ddof=1)),
         }
-        del eb_acts
         gc.collect()
 
     del frozen_p_layer, scen_va_p_layer
