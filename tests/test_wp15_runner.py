@@ -712,12 +712,19 @@ def _make_runner_env(
     )
     loaded_stim = stimuli.load_stimuli(frozen_path)
     split_path = inputs_dir / "frame_split.json"
-    wp13_readers.write_frame_split(
+    split = wp13_readers.write_frame_split(
         split_path, [f.id for f in loaded_stim.core_frames]
     )
 
     a_dir = _write_fake_pillar_a_dir(tmp_path / "pillar_a", k_max=k_max)
     stim_out = tmp_path / "wp15" / "stimuli_frozen.json"
+    built = wp15_stimuli.build_wp15_payload(
+        loaded_stim, split["test"], n_b3a=2, n_b3b=2
+    )
+    frozen_info = wp15_stimuli.freeze_wp15_stimuli(
+        built, stim_out, screens=loaded_stim.screens
+    )
+    expected_sha = frozen_info["content_sha256"]
     out_dir = tmp_path / "wp15" / "qwen3-8b"
 
     model = build_wp13_model()
@@ -750,14 +757,12 @@ def _make_runner_env(
         str(out_dir),
         "--stimuli",
         str(stim_out),
+        "--expected-stimuli-sha256",
+        expected_sha,
         "--frozen-stimuli",
         str(frozen_path),
         "--frame-split",
         str(split_path),
-        "--n-b3a",
-        "2",
-        "--n-b3b",
-        "2",
         "--batch-size",
         "4",
         "--max-new-tokens",
@@ -767,6 +772,11 @@ def _make_runner_env(
         "argv": argv,
         "out_dir": out_dir,
         "stim_out": stim_out,
+        "frozen_path": frozen_path,
+        "split_path": split_path,
+        "loaded_stim": loaded_stim,
+        "split": split,
+        "expected_sha": expected_sha,
         "a_dir": a_dir,
         "calls": calls,
     }
@@ -968,3 +978,98 @@ def test_wp15_runner_null_k_max_config_refusal_and_guard(
     monkeypatch.setattr(loading, "check_resource_guard", lambda: 1)
     assert wp15_runner.main(env2["argv"]) == 1
     assert env2["calls"] == []
+
+
+def test_wp15_runner_enforces_stimulus_freeze_sha_and_frame_split(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = _make_runner_env(tmp_path, monkeypatch)
+
+    def replace_flag(argv: list[str], flag: str, value: str) -> list[str]:
+        out = list(argv)
+        idx = out.index(flag)
+        out[idx + 1] = value
+        return out
+
+    # (a) Missing frozen stimuli: exit 2, points to wp15_stimuli, no write.
+    missing_stim = tmp_path / "wp15" / "does_not_exist.json"
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        wp15_runner.main(
+            replace_flag(env["argv"], "--stimuli", str(missing_stim))
+        )
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "python -m llm_fear.wp15_stimuli" in err
+    assert not missing_stim.exists()
+    assert env["calls"] == []
+
+    # (b1) Missing required --expected-stimuli-sha256: exit 2.
+    no_sha_argv = list(env["argv"])
+    sha_idx = no_sha_argv.index("--expected-stimuli-sha256")
+    del no_sha_argv[sha_idx : sha_idx + 2]
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        wp15_runner.main(no_sha_argv)
+    assert exc.value.code == 2
+    assert "--expected-stimuli-sha256" in capsys.readouterr().err
+    assert env["calls"] == []
+
+    # (b2) Mismatched --expected-stimuli-sha256: exit 2.
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        wp15_runner.main(
+            replace_flag(env["argv"], "--expected-stimuli-sha256", "0" * 64)
+        )
+    assert exc.value.code == 2
+    assert "SHA-256" in capsys.readouterr().err
+    assert env["calls"] == []
+
+    # (c1) Stimuli built on wrong frames (valid SHA, mismatched split): exit 2.
+    wrong_stim = tmp_path / "wp15" / "wrong_frames.json"
+    wrong_built = wp15_stimuli.build_wp15_payload(
+        env["loaded_stim"],
+        env["split"]["calibration"][:3],
+        n_b3a=2,
+        n_b3b=2,
+    )
+    wrong_info = wp15_stimuli.freeze_wp15_stimuli(
+        wrong_built, wrong_stim, screens=env["loaded_stim"].screens
+    )
+    wrong_argv = replace_flag(env["argv"], "--stimuli", str(wrong_stim))
+    wrong_argv = replace_flag(
+        wrong_argv, "--expected-stimuli-sha256", wrong_info["content_sha256"]
+    )
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        wp15_runner.main(wrong_argv)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "test_frame_ids" in err and "frame_split" in err
+    assert env["calls"] == []
+
+    # (c2) Missing frame_split.json: exit 2, file not auto-created.
+    missing_split = tmp_path / "inputs" / "missing_split.json"
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        wp15_runner.main(
+            replace_flag(env["argv"], "--frame-split", str(missing_split))
+        )
+    assert exc.value.code == 2
+    assert not missing_split.exists()
+    assert env["calls"] == []
+
+    # (c3) Tampered frame_split.json rejected by wp13_readers helper: exit 2.
+    tampered_split = tmp_path / "inputs" / "tampered_split.json"
+    split_obj = json.loads(env["split_path"].read_text(encoding="utf-8"))
+    split_obj["test"] = list(reversed(split_obj["test"]))
+    tampered_split.write_text(json.dumps(split_obj), encoding="utf-8")
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        wp15_runner.main(
+            replace_flag(env["argv"], "--frame-split", str(tampered_split))
+        )
+    assert exc.value.code == 2
+    assert env["calls"] == []

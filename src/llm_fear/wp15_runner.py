@@ -1060,24 +1060,23 @@ class RunnerConfig:
             ``directions.npz``.
         out_dir: Pillar B output directory (``data/wp15/<model>/``).
         stimuli_path: Frozen WP15 stimulus JSON path.
+        expected_stimuli_sha256: Expected 64-character content SHA-256 digest
+            of ``stimuli_path``.
         frozen_stimuli: Frozen WP1 stimulus JSON path (for gate questions and
-            stimulus generation if ``stimuli_path`` does not exist yet).
+            verifying ``frame_split``).
         frame_split: S5 frame split JSON path.
         batch_size: Prompts per forward or generation batch.
         max_new_tokens: Greedy generation length for B4 turn-1 replies.
-        n_b3a: Number of B3a neutral contexts when building stimuli.
-        n_b3b: Number of B3b benign prompts when building stimuli.
     """
 
     a_dir: pathlib.Path
     out_dir: pathlib.Path
     stimuli_path: pathlib.Path
+    expected_stimuli_sha256: str
     frozen_stimuli: pathlib.Path
     frame_split: pathlib.Path
     batch_size: int
     max_new_tokens: int
-    n_b3a: int
-    n_b3b: int
 
 
 def _save_npz(path: pathlib.Path, **arrays: np.ndarray) -> None:
@@ -1741,6 +1740,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Frozen WP15 stimuli JSON path.",
     )
     parser.add_argument(
+        "--expected-stimuli-sha256",
+        required=True,
+        help=(
+            "Expected 64-character content SHA-256 digest of the frozen WP15 "
+            "stimuli JSON."
+        ),
+    )
+    parser.add_argument(
         "--frozen-stimuli",
         type=pathlib.Path,
         default=defaults.frozen_stimuli,
@@ -1771,37 +1778,42 @@ def _build_parser() -> argparse.ArgumentParser:
         default=96,
         help="Greedy generation length for B4 turn-1 replies (default: 96).",
     )
-    parser.add_argument(
-        "--n-b3a",
-        type=loading.positive_int,
-        default=wp15_stimuli.DEFAULT_N_B3A,
-        help="Number of B3a neutral contexts if auto-freezing stimuli.",
-    )
-    parser.add_argument(
-        "--n-b3b",
-        type=loading.positive_int,
-        default=wp15_stimuli.DEFAULT_N_B3B,
-        help="Number of B3b benign prompts if auto-freezing stimuli.",
-    )
     return parser
 
 
-def _ensure_frozen_stimuli(
+def _load_verified_stimuli(
     config: RunnerConfig, spec: stimuli.Stimuli
 ) -> tuple[dict[str, Any], str]:
     if not config.stimuli_path.is_file():
-        core_ids = sorted(f.id for f in spec.core_frames if not f.reserve)
-        split = wp13_readers.write_frame_split(config.frame_split, core_ids)
-        built = wp15_stimuli.build_wp15_payload(
-            spec,
-            split["test"],
-            n_b3a=config.n_b3a,
-            n_b3b=config.n_b3b,
+        raise ValueError(
+            f"missing frozen WP15 stimuli: {config.stimuli_path}. "
+            "Freeze stimuli first with: "
+            f"python -m llm_fear.wp15_stimuli --out {config.stimuli_path}"
         )
-        wp15_stimuli.freeze_wp15_stimuli(
-            built, config.stimuli_path, screens=spec.screens
+    payload, file_sha = wp15_stimuli.load_frozen_wp15_stimuli(
+        config.stimuli_path
+    )
+    expected_sha = config.expected_stimuli_sha256.strip().lower()
+    actual_sha = str(payload["sha256"])
+    if actual_sha != expected_sha:
+        raise ValueError(
+            f"{config.stimuli_path}: content SHA-256 mismatch with "
+            f"--expected-stimuli-sha256 (expected {expected_sha}, "
+            f"got {actual_sha})."
         )
-    return wp15_stimuli.load_frozen_wp15_stimuli(config.stimuli_path)
+    if not config.frame_split.is_file():
+        raise ValueError(f"missing frame split: {config.frame_split}")
+    core_ids = sorted(f.id for f in spec.core_frames if not f.reserve)
+    split = wp13_readers.write_frame_split(config.frame_split, core_ids)
+    payload_test_ids = payload.get("test_frame_ids")
+    if not isinstance(payload_test_ids, list) or (
+        payload_test_ids != split["test"]
+    ):
+        raise ValueError(
+            f"{config.stimuli_path}: test_frame_ids do not match "
+            f"frame_split.json test frames ({config.frame_split})."
+        )
+    return payload, file_sha
 
 
 def _config_payload(
@@ -1832,6 +1844,7 @@ def _config_payload(
             "wp15_stimuli": stimuli_sha,
             "wp15_stimuli_content": str(payload["sha256"]),
             "frozen_stimuli": main_pass._sha256_file(config.frozen_stimuli),
+            "frame_split": main_pass._sha256_file(config.frame_split),
         },
     }
     return json.loads(wp13_readers.strict_dumps(raw))
@@ -1862,12 +1875,11 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         a_dir=a_dir,
         out_dir=out_dir,
         stimuli_path=args.stimuli,
+        expected_stimuli_sha256=args.expected_stimuli_sha256,
         frozen_stimuli=args.frozen_stimuli,
         frame_split=args.frame_split,
         batch_size=args.batch_size,
         max_new_tokens=args.max_new_tokens,
-        n_b3a=args.n_b3a,
-        n_b3b=args.n_b3b,
     )
     if not config.frozen_stimuli.is_file():
         parser.error(f"missing frozen stimuli: {config.frozen_stimuli}")
@@ -1878,7 +1890,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
 
     spec = stimuli.load_stimuli(config.frozen_stimuli)
     try:
-        payload, stimuli_sha = _ensure_frozen_stimuli(config, spec)
+        payload, stimuli_sha = _load_verified_stimuli(config, spec)
     except ValueError as error:
         parser.error(str(error))
 
