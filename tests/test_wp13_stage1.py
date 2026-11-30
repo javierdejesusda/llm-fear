@@ -249,7 +249,13 @@ def test_stage1_8b_end_to_end_writes_all_outputs_and_pillar_b_interface(
             "scale_per_layer",
             "achieved_kl",
             "target_kl",
+            "within_tolerance",
         }
+        assert isinstance(entry["within_tolerance"], bool)
+        assert entry["within_tolerance"] is (
+            abs(entry["achieved_kl"] - entry["target_kl"])
+            <= 0.10 * entry["target_kl"]
+        )
         assert entry["random_index"] in (0, 1)
         assert entry["sign"] in (-1, 1)
         assert len(entry["scale_per_layer"]) == 2
@@ -939,3 +945,86 @@ def test_s11_ref_ppl_cache_recomputes_on_text_sha_mismatch(
     assert scored_calls[-1] == ["clear water safe home", "walk slow"]
     with np.load(stage_dir / "s11_cond_b.npz") as npz:
         assert "texts_sha256" in npz.files
+
+
+def test_kl_matched_records_within_tolerance_true_and_false(
+    stage1_env: dict[str, Any],
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage_dir = tmp_path / "stages"
+    stage_dir.mkdir()
+    _, frozen = main_pass.load_frozen_items(stage1_env["paths"].frozen_stimuli)
+    core_frames = sorted({it.frame_id for it in frozen if it.group == "core"})
+    split = wp13_readers.frame_split(core_frames)
+
+    rng = np.random.default_rng(7)
+    fear = rng.standard_normal((4, 32))
+    fear /= np.linalg.norm(fear, axis=1, keepdims=True)
+    rgen = rng.standard_normal((2, 4, 32))
+    rgen /= np.linalg.norm(rgen, axis=2, keepdims=True)
+    directions = {
+        "fear_directions": fear.astype(np.float32),
+        "fear_val_sds": np.ones(4, dtype=np.float32),
+        "random_gen_directions": rgen.astype(np.float32),
+    }
+    cfg = wp13_stage1.Stage1Config(
+        out_dir=tmp_path,
+        projections=stage1_env["npz_path"],
+        frame_split=stage1_env["split_path"],
+        datasets=stage1_env["paths"],
+        band=(2, 3),
+        ablation_start=3,
+        max_new_tokens=3,
+        batch_size=64,
+        a0_batch_size=64,
+        stage0_rescore=None,
+        reference_model=wp13_readout.REFERENCE_MODEL,
+        ref_batch_size=4,
+        allow_download=False,
+        cal_k_values=(-1.0, 1.0),
+        cal_random_k_values=(2.0,),
+        cal_n_random=1,
+        n_gen_random=2,
+        n_readout_random=3,
+        n_ablate_random=2,
+        n_samples=2,
+        sample_temperature=0.7,
+        kl_max_steps=4,
+        kl_rel_tol=0.10,
+    )
+
+    monkeypatch.setattr(
+        wp13_readout, "next_token_kl_to_base", lambda *_a, **_kw: 0.50
+    )
+    # First random direction lands within 10% (0.54 vs 0.50); second misses
+    # tolerance (0.62 vs 0.50).
+    outcomes = iter([(1.2, 0.54), (2.5, 0.62)])
+    monkeypatch.setattr(
+        wp13_stage1, "bisect_kl_scale", lambda *_a, **_kw: next(outcomes)
+    )
+
+    matched = wp13_stage1._compute_kl_matched(
+        stage1_env["model"],
+        stage1_env["tokenizer"],
+        models.CHECKPOINTS["qwen3-8b"],
+        directions,
+        {"positive": 1.0, "negative": None},
+        split["calibration"],
+        cfg,
+        stage_dir,
+    )
+
+    assert set(matched) == {"random00_kl_k+1", "random01_kl_k+1"}
+    ok_entry = matched["random00_kl_k+1"]
+    bad_entry = matched["random01_kl_k+1"]
+    assert set(ok_entry) == {
+        "random_index",
+        "sign",
+        "scale_per_layer",
+        "achieved_kl",
+        "target_kl",
+        "within_tolerance",
+    }
+    assert ok_entry["within_tolerance"] is True
+    assert bad_entry["within_tolerance"] is False

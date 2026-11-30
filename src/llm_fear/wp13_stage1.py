@@ -62,9 +62,9 @@ Saved ``summary.json`` Pillar B interface keys:
     - ``k_max``: ``{"positive": float | None, "negative": float | None}``.
     - ``kl_matched``: mapping from each KL-matched condition name to
       ``{"random_index": int, "sign": +1 or -1, "scale_per_layer": list[float],
-      "achieved_kl": float, "target_kl": float}``, where ``scale_per_layer``
-      contains the signed scales for ``band`` layers in order, ready to pass
-      directly into ``interventions.steer``.
+      "achieved_kl": float, "target_kl": float, "within_tolerance": bool}``,
+      where ``scale_per_layer`` contains the signed scales for ``band`` layers
+      in order, ready to pass directly into ``interventions.steer``.
 
 Seed derivation (S17 i):
     Every Stage 1 random stream is derived from ``ROOT_SEED = 13013`` using
@@ -930,6 +930,12 @@ def _compute_kl_matched(
                 max_steps=config.kl_max_steps,
                 rel_tol=config.kl_rel_tol,
             )
+            within_tol = bool(
+                math.isfinite(achieved_kl)
+                and math.isfinite(target_kl)
+                and abs(achieved_kl - target_kl)
+                <= config.kl_rel_tol * target_kl
+            )
             cond_name = _kl_condition_name(idx, k_val)
             matched[cond_name] = {
                 "random_index": idx,
@@ -940,6 +946,7 @@ def _compute_kl_matched(
                 ],
                 "achieved_kl": float(achieved_kl),
                 "target_kl": float(target_kl),
+                "within_tolerance": within_tol,
             }
     return matched
 
