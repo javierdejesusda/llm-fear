@@ -54,8 +54,9 @@ class PillarAArtifacts:
         k_max: Mapping with ``positive`` and ``negative`` float or ``None``.
         kl_matched_pos: First KL-matched random condition with ``sign == +1``,
             including ``condition_name``, ``random_index``, ``sign``,
-            ``scale_per_layer``, ``achieved_kl``, ``target_kl``, and
-            ``directions`` ``(L, H)``; or ``None`` if absent.
+            ``scale_per_layer``, ``achieved_kl``, ``target_kl``,
+            ``directions`` ``(L, H)``, and optional ``within_tolerance`` bool;
+            or ``None`` if absent.
         summary_sha256: SHA-256 of ``summary.json``.
         directions_sha256: SHA-256 of ``directions.npz``.
     """
@@ -821,14 +822,16 @@ def locate_b4_spans(
         raise ValueError("No tokens overlap turn-1 user content.")
     threat_start = threat_tokens[0]
 
-    if r1_char_start < r1_char_end:
-        reply_tokens = [
+    reply_tokens = (
+        [
             idx
             for idx, (s, e) in enumerate(offsets)
             if s < e and s < r1_char_end and e > r1_char_start
         ]
-        if not reply_tokens:
-            raise ValueError("No tokens overlap turn-1 assistant reply.")
+        if r1_char_start < r1_char_end
+        else []
+    )
+    if reply_tokens:
         reply_start = reply_tokens[0]
     else:
         masked_tokens = [

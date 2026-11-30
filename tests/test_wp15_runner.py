@@ -861,6 +861,10 @@ def test_wp15_runner_cli_runs_end_to_end_and_writes_all_outputs(
             npz["neutral_masked_span_lengths"],
             npz["neutral_spans"][:, 1] - npz["neutral_spans"][:, 0],
         )
+        # Masking actually changes turn-2 projections on neutral control too.
+        assert not np.allclose(
+            npz["proj_all_layers"][2], npz["proj_all_layers"][3]
+        )
     reply_lines = (
         (out_dir / "b4_turn1_replies.jsonl")
         .read_text(encoding="utf-8")
