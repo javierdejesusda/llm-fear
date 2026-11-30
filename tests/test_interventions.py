@@ -494,3 +494,21 @@ def test_scalar_start_column_edits_only_trailing_columns_without_a_mask(
     torch.testing.assert_close(scalar, masked, rtol=0, atol=1e-6)
     torch.testing.assert_close(negative, scalar, rtol=0, atol=0)
     assert not torch.allclose(scalar[:, start:], base[:, start:])
+
+
+def test_variance_matched_resamples_when_single_draw_misses_bracket() -> None:
+    rng = np.random.default_rng(123)
+    scales = np.array([10.0, 6.0, *[0.5] * 22])
+    ref = rng.standard_normal((120, 24)) * scales
+    # Reachable along the top subspace, but an occasional single random draw
+    # of g falls below target_var unless resampled.
+    target = 70.0
+
+    dirs = interventions.variance_matched_random_directions(
+        ref, target, n=40, seed=0
+    )
+
+    assert dirs.shape == (40, 24)
+    np.testing.assert_allclose(np.linalg.norm(dirs, axis=1), 1.0)
+    variances = np.var(ref @ dirs.T, axis=0, ddof=1)
+    assert np.all(np.abs(variances / target - 1.0) <= 0.10)

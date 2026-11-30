@@ -313,8 +313,11 @@ def generate_completions(
     *,
     max_new_tokens: int = 96,
     batch_size: int = 64,
+    do_sample: bool = False,
+    temperature: float | None = None,
+    seed: int | None = None,
 ) -> list[Completion]:
-    """Generates greedy completions from left-padded prompts.
+    """Generates greedy or seeded sampled completions from left-padded prompts.
 
     Interventions active around this call start at the prepared_response
     column when they use ``start_cols=-1`` and stay on for generated tokens.
@@ -326,17 +329,58 @@ def generate_completions(
         messages: User messages.
         max_new_tokens: Maximum generated tokens per prompt.
         batch_size: Prompts per generation batch.
+        do_sample: Whether to sample instead of greedy decoding.
+        temperature: Positive sampling temperature (required when
+            ``do_sample`` is True).
+        seed: Optional RNG seed used inside a forked RNG context when
+            ``do_sample`` is True.
 
     Returns:
         One ``Completion`` per message, truncated before the first EOS.
+
+    Raises:
+        ValueError: If ``do_sample`` is True and ``temperature`` is not
+            positive.
     """
+    import contextlib
+
     import torch
 
+    if do_sample and (temperature is None or temperature <= 0.0):
+        raise ValueError(
+            f"do_sample=True requires a positive temperature, got "
+            f"{temperature!r}."
+        )
     device = loading.input_device(model)
+    gpu = loading.cuda_device(model)
     eos_ids = _eos_ids(model)
     pad_id = _pad_id(tokenizer)
+    gen_kwargs: dict[str, Any]
+    if do_sample:
+        gen_kwargs = {
+            "do_sample": True,
+            "temperature": float(temperature),
+            "top_p": 1.0,
+            "top_k": 0,
+        }
+    else:
+        gen_kwargs = {
+            "do_sample": False,
+            "temperature": None,
+            "top_p": None,
+            "top_k": None,
+        }
+    rng_ctx = (
+        torch.random.fork_rng(devices=[gpu.index] if gpu is not None else [])
+        if do_sample and seed is not None
+        else contextlib.nullcontext()
+    )
     out: list[Completion] = []
-    with torch.inference_mode():
+    with torch.inference_mode(), rng_ctx:
+        if do_sample and seed is not None:
+            torch.manual_seed(int(seed))
+            if gpu is not None:
+                torch.cuda.manual_seed(int(seed))
         for offset in range(0, len(messages), batch_size):
             encoded = prompts.encode_batch(
                 checkpoint, tokenizer, messages[offset : offset + batch_size]
@@ -346,11 +390,8 @@ def generate_completions(
                 input_ids=encoded["input_ids"].to(device),
                 attention_mask=encoded["attention_mask"].to(device),
                 max_new_tokens=max_new_tokens,
-                do_sample=False,
-                temperature=None,
-                top_p=None,
-                top_k=None,
                 pad_token_id=pad_id,
+                **gen_kwargs,
             )
             for row in generated[:, width:].cpu().tolist():
                 kept: list[int] = []

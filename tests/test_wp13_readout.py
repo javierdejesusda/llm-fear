@@ -765,3 +765,54 @@ def test_s11_degeneration_catches_star_newline_loop_and_keeps_word_rule(
 
     with pytest.raises(ValueError, match="length"):
         wp13_readout.degenerate_rate([loop_text], token_ids=[])
+
+
+def test_generate_completions_sampling_is_seeded_and_validates_temperature(
+    wp13_model: transformers.Qwen3ForCausalLM,
+    wp13_tokenizer: transformers.PreTrainedTokenizerFast,
+) -> None:
+    torch.manual_seed(999)
+    expected_next_rand = torch.rand(4)
+    torch.manual_seed(999)
+
+    first = wp13_readout.generate_completions(
+        wp13_model,
+        wp13_tokenizer,
+        _CHECKPOINT,
+        list(_MESSAGES),
+        max_new_tokens=5,
+        batch_size=3,
+        do_sample=True,
+        temperature=0.7,
+        seed=101,
+    )
+    again = wp13_readout.generate_completions(
+        wp13_model,
+        wp13_tokenizer,
+        _CHECKPOINT,
+        list(_MESSAGES),
+        max_new_tokens=5,
+        batch_size=3,
+        do_sample=True,
+        temperature=0.7,
+        seed=101,
+    )
+    torch.testing.assert_close(torch.rand(4), expected_next_rand)
+    assert [c.token_ids for c in first] == [c.token_ids for c in again]
+    for completion in first:
+        assert 0 <= len(completion.token_ids) <= 5
+        assert 0 not in completion.token_ids
+
+    for bad_temp in (None, 0.0, -0.5):
+        with pytest.raises(ValueError, match="temperature"):
+            wp13_readout.generate_completions(
+                wp13_model,
+                wp13_tokenizer,
+                _CHECKPOINT,
+                list(_MESSAGES[:1]),
+                max_new_tokens=3,
+                batch_size=1,
+                do_sample=True,
+                temperature=bad_temp,
+                seed=1,
+            )

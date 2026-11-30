@@ -11,8 +11,9 @@ from collections import abc
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from numpy.typing import ArrayLike
 
-from llm_fear import e1_data, main_pass, main_readers, models
+from llm_fear import e1_data, loading, main_pass, main_readers, models, prompts
 
 if TYPE_CHECKING:
     import transformers
@@ -220,6 +221,193 @@ def add_valence(
     return dataclasses.replace(
         recon,
         valence_direction=np.asarray(vad.valence_dir, dtype=np.float64),
+    )
+
+
+def fit_emobank_valence_all_layers(
+    model: transformers.PreTrainedModel,
+    tokenizer: transformers.PreTrainedTokenizerBase,
+    checkpoint: models.Checkpoint,
+    emobank_path: pathlib.Path,
+    *,
+    batch_size: int = 64,
+) -> np.ndarray:
+    """Fits per-layer EmoBank tercile-DiffMean valence directions in one pass.
+
+    Uses the exact same EmoBank train split, tercile thresholds, batching, and
+    last-token capture as ``main_pass.fit_emobank_vad`` while accumulating
+    streaming float64 tercile sums across all decoder layers.
+
+    Args:
+        model: Loaded causal LM in eval mode.
+        tokenizer: Tokenizer matching ``checkpoint``.
+        checkpoint: Active checkpoint.
+        emobank_path: EmoBank CSV path.
+        batch_size: Prompts per forward pass.
+
+    Returns:
+        Unit-norm float64 directions of shape ``(num_layers, hidden)``.
+
+    Raises:
+        ValueError: If ``batch_size`` is not positive, EmoBank is empty, or a
+            tercile group is empty.
+    """
+    import contextlib
+
+    import torch
+
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be positive, got {batch_size}.")
+    eb_texts, eb_splits, eb_v, _ = main_pass._load_emobank(emobank_path)
+    if not eb_texts:
+        raise ValueError(f"EmoBank file {emobank_path} has no rows.")
+    tr_mask = np.array([s == "train" for s in eb_splits], dtype=bool)
+    if not np.any(tr_mask):
+        raise ValueError("EmoBank has no train rows.")
+    v_tr = eb_v[tr_mask]
+    lo = float(np.quantile(v_tr, 1.0 / 3.0))
+    hi = float(np.quantile(v_tr, 2.0 / 3.0))
+    is_top = tr_mask & (eb_v >= hi)
+    is_bot = tr_mask & (eb_v <= lo)
+    n_top = int(is_top.sum())
+    n_bot = int(is_bot.sum())
+    if n_top == 0 or n_bot == 0:
+        raise ValueError("Tercile split produced an empty group.")
+
+    device = loading.input_device(model)
+    backbone, layers = main_pass.get_backbone_and_layers(model)
+    num_layers = len(layers)
+    top_sum: np.ndarray | None = None
+    bot_sum: np.ndarray | None = None
+
+    with torch.inference_mode():
+        for offset in range(0, len(eb_texts), batch_size):
+            end = min(offset + batch_size, len(eb_texts))
+            batch_top = is_top[offset:end]
+            batch_bot = is_bot[offset:end]
+            if not (np.any(batch_top) or np.any(batch_bot)):
+                continue
+            chunk = eb_texts[offset:end]
+            encoded = prompts.encode_batch(checkpoint, tokenizer, chunk)
+            input_ids = encoded["input_ids"]
+            mask_cpu = encoded["attention_mask"].cpu()
+            position_ids = (mask_cpu.long().cumsum(dim=-1) - 1).clamp_min(0)
+            captured: list[np.ndarray | None] = [None] * num_layers
+
+            with contextlib.ExitStack() as stack:
+                for idx, layer_mod in enumerate(layers):
+
+                    def save(
+                        _mod: Any,
+                        _inputs: tuple[Any, ...],
+                        output: Any,
+                        *,
+                        _idx: int = idx,
+                    ) -> None:
+                        hidden = (
+                            output[0] if isinstance(output, tuple) else output
+                        )
+                        captured[_idx] = (
+                            hidden[:, -1, :]
+                            .to(device="cpu", dtype=torch.float32)
+                            .numpy()
+                        )
+
+                    handle = layer_mod.register_forward_hook(save)
+                    stack.callback(handle.remove)
+                backbone(
+                    input_ids=input_ids.to(device),
+                    attention_mask=mask_cpu.to(device),
+                    position_ids=position_ids.to(device),
+                    use_cache=False,
+                )
+
+            first_arr = captured[0]
+            assert first_arr is not None
+            if top_sum is None or bot_sum is None:
+                hidden_size = first_arr.shape[1]
+                top_sum = np.zeros((num_layers, hidden_size), dtype=np.float64)
+                bot_sum = np.zeros((num_layers, hidden_size), dtype=np.float64)
+            for idx, arr in enumerate(captured):
+                assert arr is not None
+                arr64 = arr.astype(np.float64)
+                if np.any(batch_top):
+                    top_sum[idx] += arr64[batch_top].sum(axis=0)
+                if np.any(batch_bot):
+                    bot_sum[idx] += arr64[batch_bot].sum(axis=0)
+
+    assert top_sum is not None and bot_sum is not None
+    raw = top_sum / n_top - bot_sum / n_bot
+    return main_readers._unit_rows(raw)
+
+
+def orthogonalize_directions(
+    directions: ArrayLike, reference: ArrayLike
+) -> np.ndarray:
+    """Orthogonalizes each layer's direction against a reference direction.
+
+    For every layer row ``l``, subtracts the projection of unit
+    ``directions[l]`` onto unit ``reference[l]`` and normalizes the residual
+    to unit length.
+
+    Args:
+        directions: Array of shape ``(num_layers, hidden)``.
+        reference: Reference array of shape ``(num_layers, hidden)``.
+
+    Returns:
+        Float64 unit-norm array of shape ``(num_layers, hidden)`` orthogonal
+        to ``reference`` per layer.
+
+    Raises:
+        ValueError: If shapes do not match, inputs are not 2D, or any layer
+            row is collinear with ``reference``.
+    """
+    dirs = np.asarray(directions, dtype=np.float64)
+    ref = np.asarray(reference, dtype=np.float64)
+    if dirs.ndim != 2 or dirs.shape != ref.shape:
+        raise ValueError(
+            f"directions {dirs.shape} and reference {ref.shape} must be "
+            "matching 2D arrays."
+        )
+    unit_dirs = main_readers._unit_rows(dirs)
+    unit_ref = main_readers._unit_rows(ref)
+    proj = np.einsum("lh,lh->l", unit_dirs, unit_ref)
+    residual = unit_dirs - proj[:, None] * unit_ref
+    norms = np.linalg.norm(residual, axis=1, keepdims=True)
+    if np.any(norms <= main_readers._EPS):
+        raise ValueError(
+            "Direction is collinear with reference at one or more layers."
+        )
+    return residual / norms
+
+
+def capture_val_scenarios(
+    model: transformers.PreTrainedModel,
+    tokenizer: transformers.PreTrainedTokenizerBase,
+    checkpoint: models.Checkpoint,
+    scenarios_path: pathlib.Path,
+    *,
+    batch_size: int = 64,
+) -> np.ndarray:
+    """Captures prepared_response activations for filtered validation scenarios.
+
+    Args:
+        model: Loaded causal LM in eval mode.
+        tokenizer: Tokenizer matching ``checkpoint``.
+        checkpoint: Active checkpoint.
+        scenarios_path: E1 scenario dataset path.
+        batch_size: Prompts per forward pass.
+
+    Returns:
+        Float32 array of shape ``(n_val, num_layers, hidden)``.
+    """
+    _, va_scen, _ = main_pass.split_filtered_scenarios(scenarios_path)
+    return _capture_prepared(
+        model,
+        tokenizer,
+        checkpoint,
+        [s.text for s in va_scen],
+        batch_size=batch_size,
     )
 
 

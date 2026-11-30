@@ -104,8 +104,19 @@ class Condition:
     k: float | None = None
 
 
-def _k_label(k: float) -> str:
+def k_label(k: float) -> str:
+    """Formats a steering level with an explicit sign for condition names.
+
+    Args:
+        k: Steering multiplier in val SD units.
+
+    Returns:
+        Signed compact string such as ``"+1"`` or ``"-0.5"``.
+    """
     return f"{k:+g}"
+
+
+_k_label = k_label
 
 
 def build_conditions(
@@ -174,9 +185,19 @@ def build_conditions(
     return conditions
 
 
-def _intervention(
+def intervention_context(
     model: transformers.PreTrainedModel, condition: Condition
 ) -> Any:
+    """Returns the context manager applying ``condition`` to ``model``.
+
+    Args:
+        model: Loaded causal LM in eval mode.
+        condition: Intervention condition specification.
+
+    Returns:
+        Context manager from ``interventions.steer``,
+        ``interventions.mean_ablate``, or ``contextlib.nullcontext``.
+    """
     if condition.kind == "steer":
         return interventions.steer(
             model,
@@ -196,19 +217,39 @@ def _intervention(
     return contextlib.nullcontext()
 
 
-def _reset_peak_memory(gpu: torch.device | None) -> None:
+def reset_peak_memory(gpu: torch.device | None) -> None:
+    """Resets CUDA peak memory stats when running on a GPU.
+
+    Args:
+        gpu: Active CUDA device, or ``None`` on CPU.
+    """
     if gpu is not None:
         import torch
 
         torch.cuda.reset_peak_memory_stats(gpu)
 
 
-def _save_npz(path: pathlib.Path, **arrays: np.ndarray) -> None:
+def save_npz(path: pathlib.Path, **arrays: np.ndarray) -> None:
+    """Atomically writes arrays to an uncompressed ``.npz`` archive.
+
+    Args:
+        path: Destination ``.npz`` path.
+        **arrays: Named arrays to store.
+    """
     wp13_readers.atomic_write(path, lambda tmp: np.savez(tmp, **arrays))
 
 
 @dataclasses.dataclass(frozen=True)
-class _Prompts:
+class PromptBatch:
+    """Frame-major prompt batch for readout, generation, and comprehension gate.
+
+    Attributes:
+        items: Core stimulus items in ``(frame, cell)`` order.
+        forced_choice: Forced-choice messages in ``(frame, cell, order)`` order.
+        gate_items: Comprehension-gate items for the selected frames.
+        gate_questions: Comprehension-gate question templates.
+    """
+
     items: list[stimuli.StimulusItem]
     forced_choice: list[str]
     gate_items: list[dict[str, str]]
@@ -216,33 +257,43 @@ class _Prompts:
 
     @property
     def n_frames(self) -> int:
+        """Number of frames represented in ``items``."""
         return len(self.items) // len(_CELLS)
 
 
-def _calibration_prompts(
-    config: PilotConfig, calibration: abc.Sequence[str]
-) -> _Prompts:
-    spec, frozen = main_pass.load_frozen_items(config.datasets.frozen_stimuli)
+def build_prompts(
+    frozen_stimuli_path: pathlib.Path, frame_ids: abc.Sequence[str]
+) -> PromptBatch:
+    """Builds a frame-major prompt batch for the requested core frames.
+
+    Args:
+        frozen_stimuli_path: Path to the frozen stimuli JSON.
+        frame_ids: Ordered frame IDs to include.
+
+    Returns:
+        ``PromptBatch`` with items, forced-choice prompts, and gate prompts.
+    """
+    spec, frozen = main_pass.load_frozen_items(frozen_stimuli_path)
     by_key = {(it.frame_id, it.cell): it for it in frozen if it.group == "core"}
-    items = [by_key[(frame, cell)] for frame in calibration for cell in _CELLS]
-    # _cell_grid reshapes per-item arrays to (frame, cell, ...): items must be
+    items = [by_key[(frame, cell)] for frame in frame_ids for cell in _CELLS]
+    # cell_grid reshapes per-item arrays to (frame, cell, ...): items must be
     # frame-major, then READOUT_CELLS order; forced-choice prompts add the
     # order as the innermost axis.
     assert [(it.frame_id, it.cell) for it in items] == [
-        (frame, cell) for frame in calibration for cell in _CELLS
+        (frame, cell) for frame in frame_ids for cell in _CELLS
     ]
     gate_pool = [
         {"id": it.item_id, "cell": it.cell, "text": it.text}
         for it in by_key.values()
     ]
-    return _Prompts(
+    return PromptBatch(
         items=items,
         forced_choice=[
             wp13_readout.forced_choice_message(it.text, order)
             for it in items
             for order in _ORDERS
         ],
-        gate_items=wp13_readout.gate_subset(gate_pool, calibration),
+        gate_items=wp13_readout.gate_subset(gate_pool, frame_ids),
         gate_questions=[
             {"id": q.id, "self": q.self_template, "other": q.other_template}
             for q in spec.gate_questions
@@ -250,32 +301,61 @@ def _calibration_prompts(
     )
 
 
-def _cell_grid(readouts: np.ndarray, n_frames: int) -> np.ndarray:
+def cell_grid(readouts: np.ndarray, n_frames: int) -> np.ndarray:
+    """Reshapes per-item readouts to ``(n_frames, n_cells, n_orders)``.
+
+    Args:
+        readouts: Array of shape ``(n_frames * n_cells, n_orders)``.
+        n_frames: Number of frames.
+
+    Returns:
+        Reshaped array.
+    """
     return readouts.reshape(n_frames, len(_CELLS), -1)
 
 
-def _run_condition(
+def run_condition(
     model: transformers.PreTrainedModel,
     tokenizer: transformers.PreTrainedTokenizerBase,
     checkpoint: models.Checkpoint,
     condition: Condition,
-    batch: _Prompts,
-    config: PilotConfig,
+    batch: PromptBatch,
+    *,
+    batch_size: int,
+    max_new_tokens: int,
     stage_dir: pathlib.Path,
     base_logits: np.ndarray,
+    generate: bool = True,
+    include_token_ids: bool = False,
 ) -> None:
+    """Runs one condition and checkpoints its stage ``.npz`` and ``.json``.
+
+    Args:
+        model: Loaded causal LM in eval mode.
+        tokenizer: Tokenizer matching ``checkpoint``.
+        checkpoint: Active checkpoint.
+        condition: Condition to execute.
+        batch: Prompt batch for readout, generation, and gate.
+        batch_size: Prompts per forward or generation batch.
+        max_new_tokens: Maximum generated tokens when ``generate`` is True.
+        stage_dir: Directory where stage outputs are written.
+        base_logits: Unsteered final logits matching ``batch.items``.
+        generate: Whether to generate completions and score own-model PPL.
+        include_token_ids: Whether to store generated ``token_ids`` per
+            completion in the stage JSON.
+    """
     gpu = loading.cuda_device(model)
-    _reset_peak_memory(gpu)
+    reset_peak_memory(gpu)
     messages = [it.text for it in batch.items]
     timings: dict[str, float] = {}
-    with _intervention(model, condition):
+    with intervention_context(model, condition):
         t0 = time.perf_counter()
         readout = wp13_readout.forced_choice_readout(
             model,
             tokenizer,
             checkpoint,
             batch.forced_choice,
-            batch_size=config.batch_size,
+            batch_size=batch_size,
         )
         timings["forward_seconds"] = time.perf_counter() - t0
         kl = wp13_readout.next_token_kl_to_base(
@@ -284,18 +364,20 @@ def _run_condition(
             checkpoint,
             messages,
             base_logits,
-            batch_size=config.batch_size,
+            batch_size=batch_size,
         )
-        t0 = time.perf_counter()
-        completions = wp13_readout.generate_completions(
-            model,
-            tokenizer,
-            checkpoint,
-            messages,
-            max_new_tokens=config.max_new_tokens,
-            batch_size=config.batch_size,
-        )
-        timings["generation_seconds"] = time.perf_counter() - t0
+        completions: list[wp13_readout.Completion] | None = None
+        if generate:
+            t0 = time.perf_counter()
+            completions = wp13_readout.generate_completions(
+                model,
+                tokenizer,
+                checkpoint,
+                messages,
+                max_new_tokens=max_new_tokens,
+                batch_size=batch_size,
+            )
+            timings["generation_seconds"] = time.perf_counter() - t0
         gate_result = None
         if condition.gate:
             gate_result = wp13_readout.gate_accuracy(
@@ -304,50 +386,101 @@ def _run_condition(
                 checkpoint,
                 batch.gate_items,
                 batch.gate_questions,
-                batch_size=config.batch_size,
+                batch_size=batch_size,
             )
-    ppl = wp13_readout.completion_perplexity(
+
+    npz_payload: dict[str, np.ndarray] = {
+        "readouts": readout.reshape(len(batch.items), len(_ORDERS))
+    }
+    meta: dict[str, Any] = {
+        "name": condition.name,
+        "kind": condition.kind,
+        "k": condition.k,
+        "layers": list(condition.layers),
+        "kl_vs_baseline": kl,
+        "gate_accuracy": None
+        if gate_result is None
+        else (gate_result["accuracy"]),
+        "gate_n_prompts": None
+        if gate_result is None
+        else (gate_result["n_prompts"]),
+        "n_forced_choice_prompts": len(batch.forced_choice),
+        "peak_gpu_memory_gib": loading.peak_gpu_memory_gib(gpu),
+        **timings,
+    }
+    if completions is not None:
+        ppl = wp13_readout.completion_perplexity(
+            model,
+            tokenizer,
+            checkpoint,
+            messages,
+            [c.token_ids for c in completions],
+            batch_size=batch_size,
+        )
+        npz_payload["ppl"] = ppl
+        comp_rows = []
+        for comp in completions:
+            row: dict[str, Any] = {
+                "text": comp.text,
+                "n_tokens": len(comp.token_ids),
+            }
+            if include_token_ids:
+                row["token_ids"] = list(comp.token_ids)
+            comp_rows.append(row)
+        meta.update(
+            {
+                "distinct_2": wp13_readout.distinct_n(
+                    [c.text for c in completions]
+                ),
+                "n_completions": len(completions),
+                "empty_rate": float(
+                    np.mean([len(c.token_ids) == 0 for c in completions])
+                ),
+                "completions": comp_rows,
+            }
+        )
+    else:
+        meta["n_completions"] = 0
+
+    save_npz(stage_dir / f"{condition.name}.npz", **npz_payload)
+    wp13_readers.write_json(stage_dir / f"{condition.name}.json", meta)
+
+
+_intervention = intervention_context
+_reset_peak_memory = reset_peak_memory
+_save_npz = save_npz
+_Prompts = PromptBatch
+_cell_grid = cell_grid
+
+
+def _calibration_prompts(
+    config: PilotConfig, calibration: abc.Sequence[str]
+) -> PromptBatch:
+    return build_prompts(config.datasets.frozen_stimuli, calibration)
+
+
+def _run_condition(
+    model: transformers.PreTrainedModel,
+    tokenizer: transformers.PreTrainedTokenizerBase,
+    checkpoint: models.Checkpoint,
+    condition: Condition,
+    batch: PromptBatch,
+    config: PilotConfig,
+    stage_dir: pathlib.Path,
+    base_logits: np.ndarray,
+) -> None:
+    run_condition(
         model,
         tokenizer,
         checkpoint,
-        messages,
-        [c.token_ids for c in completions],
+        condition,
+        batch,
         batch_size=config.batch_size,
-    )
-    _save_npz(
-        stage_dir / f"{condition.name}.npz",
-        readouts=readout.reshape(len(batch.items), len(_ORDERS)),
-        ppl=ppl,
-    )
-    wp13_readers.write_json(
-        stage_dir / f"{condition.name}.json",
-        {
-            "name": condition.name,
-            "kind": condition.kind,
-            "k": condition.k,
-            "layers": list(condition.layers),
-            "kl_vs_baseline": kl,
-            "distinct_2": wp13_readout.distinct_n(
-                [c.text for c in completions]
-            ),
-            "gate_accuracy": None
-            if gate_result is None
-            else (gate_result["accuracy"]),
-            "gate_n_prompts": None
-            if gate_result is None
-            else (gate_result["n_prompts"]),
-            "n_forced_choice_prompts": len(batch.forced_choice),
-            "n_completions": len(completions),
-            "empty_rate": float(
-                np.mean([len(c.token_ids) == 0 for c in completions])
-            ),
-            "peak_gpu_memory_gib": loading.peak_gpu_memory_gib(gpu),
-            **timings,
-            "completions": [
-                {"text": c.text, "n_tokens": len(c.token_ids)}
-                for c in completions
-            ],
-        },
+        max_new_tokens=config.max_new_tokens,
+        stage_dir=stage_dir,
+        base_logits=base_logits,
+        generate=True,
+        include_token_ids=False,
     )
 
 
@@ -501,25 +634,57 @@ def _finalize(
     }
 
 
-def _baseline_logits(
+def baseline_logits(
     model: transformers.PreTrainedModel,
     tokenizer: transformers.PreTrainedTokenizerBase,
     checkpoint: models.Checkpoint,
-    batch: _Prompts,
-    config: PilotConfig,
+    messages: abc.Sequence[str],
+    *,
+    batch_size: int,
     path: pathlib.Path,
 ) -> np.ndarray:
+    """Computes or loads cached unsteered final logits for ``messages``.
+
+    Args:
+        model: Loaded causal LM in eval mode.
+        tokenizer: Tokenizer matching ``checkpoint``.
+        checkpoint: Active checkpoint.
+        messages: User messages.
+        batch_size: Prompts per forward pass.
+        path: Cache ``.npy`` file path.
+
+    Returns:
+        Float32 logits array of shape ``(len(messages), vocab)``.
+    """
     if path.exists():
         return np.load(path)
     logits = wp13_readout.final_logits(
         model,
         tokenizer,
         checkpoint,
-        [it.text for it in batch.items],
-        batch_size=config.batch_size,
+        messages,
+        batch_size=batch_size,
     )
     wp13_readers.atomic_write(path, lambda tmp: np.save(tmp, logits))
     return logits
+
+
+def _baseline_logits(
+    model: transformers.PreTrainedModel,
+    tokenizer: transformers.PreTrainedTokenizerBase,
+    checkpoint: models.Checkpoint,
+    batch: PromptBatch,
+    config: PilotConfig,
+    path: pathlib.Path,
+) -> np.ndarray:
+    return baseline_logits(
+        model,
+        tokenizer,
+        checkpoint,
+        [it.text for it in batch.items],
+        batch_size=config.batch_size,
+        path=path,
+    )
 
 
 def run_pilot(

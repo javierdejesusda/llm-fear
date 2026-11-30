@@ -274,6 +274,8 @@ def variance_matched_random_directions(
     n: int,
     seed: int,
     rel_tol: float = 0.10,
+    *,
+    max_attempts: int = 64,
 ) -> np.ndarray:
     """Draws unit directions whose projection variance matches a target.
 
@@ -283,7 +285,8 @@ def variance_matched_random_directions(
     ``ref_acts @ unit(a * unit(g) + (1 - a) * unit(z))`` is within
     ``rel_tol`` of ``target_var``. An endpoint already within ``rel_tol`` is
     returned as is; otherwise the target must lie strictly between the two
-    endpoint variances.
+    endpoint variances. If a single draw of ``(g, z)`` does not bracket
+    ``target_var``, up to ``max_attempts`` draws are tried before raising.
 
     Args:
         ref_acts: Reference activations of shape ``(m, hidden)``.
@@ -291,17 +294,20 @@ def variance_matched_random_directions(
         n: Number of directions.
         seed: Seed for ``numpy.random.default_rng``.
         rel_tol: Allowed relative deviation from ``target_var``.
+        max_attempts: Maximum ``(g, z)`` draws per requested direction.
 
     Returns:
         Float64 array of shape ``(n, hidden)`` with unit-norm rows.
 
     Raises:
         ValueError: If ``target_var`` is not positive, ``ref_acts`` is not 2D
-            with at least two rows, or the target variance is unreachable for
-            a sample.
+            with at least two rows, ``max_attempts`` is less than 1, or the
+            target variance is unreachable for a sample.
     """
     if not target_var > 0:
         raise ValueError(f"target_var must be positive: {target_var}.")
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be at least 1: {max_attempts}.")
     acts = np.asarray(ref_acts, dtype=np.float64)
     if acts.ndim != 2 or acts.shape[0] < 2:
         raise ValueError(f"ref_acts must be 2D with >= 2 rows: {acts.shape}.")
@@ -319,33 +325,38 @@ def variance_matched_random_directions(
 
     out = np.empty((n, acts.shape[1]), dtype=np.float64)
     for idx in range(n):
-        g = _unit(rng.standard_normal(acts.shape[0]) @ centered)
-        z = _unit(rng.standard_normal(acts.shape[1]))
-        v_lo, v_hi = variance(z), variance(g)
-        if within_tol(v_lo):
-            out[idx] = z
-            continue
-        if within_tol(v_hi):
-            out[idx] = g
-            continue
-        if not min(v_lo, v_hi) < target_var < max(v_lo, v_hi):
-            raise ValueError(f"Target variance {target_var} is unreachable.")
-        lo, hi = 0.0, 1.0
-        lo_below = v_lo < target_var
-        mid = 0.5
-        for _ in range(100):
-            mid = 0.5 * (lo + hi)
-            v_mid = variance(mix(mid, g, z))
-            if within_tol(v_mid):
+        found: np.ndarray | None = None
+        for _ in range(max_attempts):
+            g = _unit(rng.standard_normal(acts.shape[0]) @ centered)
+            z = _unit(rng.standard_normal(acts.shape[1]))
+            v_lo, v_hi = variance(z), variance(g)
+            if within_tol(v_lo):
+                found = z
                 break
-            if (v_mid < target_var) == lo_below:
-                lo = mid
-            else:
-                hi = mid
-        direction = mix(mid, g, z)
-        if not within_tol(variance(direction)):
+            if within_tol(v_hi):
+                found = g
+                break
+            if not min(v_lo, v_hi) < target_var < max(v_lo, v_hi):
+                continue
+            lo, hi = 0.0, 1.0
+            lo_below = v_lo < target_var
+            mid = 0.5
+            for _ in range(100):
+                mid = 0.5 * (lo + hi)
+                v_mid = variance(mix(mid, g, z))
+                if within_tol(v_mid):
+                    break
+                if (v_mid < target_var) == lo_below:
+                    lo = mid
+                else:
+                    hi = mid
+            direction = mix(mid, g, z)
+            if within_tol(variance(direction)):
+                found = direction
+                break
+        if found is None:
             raise ValueError(f"Target variance {target_var} is unreachable.")
-        out[idx] = direction
+        out[idx] = found
     return out
 
 

@@ -207,3 +207,69 @@ def test_compare_with_saved_rejects_layer_count_mismatch(
 
     with pytest.raises(ValueError, match="layer count"):
         wp13_readers.compare_with_saved(recon, short_path, band=(2, 3))
+
+
+def test_fit_emobank_valence_all_layers_matches_primary_layer_vad(
+    tiny_main_pass: tuple,
+) -> None:
+    model, tokenizer, paths, _, _ = tiny_main_pass
+    checkpoint = models.CHECKPOINTS["qwen3-4b"]
+    recon = wp13_readers.reconstruct_readers(
+        model, tokenizer, checkpoint, paths, batch_size=8
+    )
+
+    val_dirs = wp13_readers.fit_emobank_valence_all_layers(
+        model, tokenizer, checkpoint, paths.emobank, batch_size=8
+    )
+
+    assert val_dirs.shape == (4, 12)
+    np.testing.assert_allclose(np.linalg.norm(val_dirs, axis=1), 1.0, atol=1e-6)
+    np.testing.assert_allclose(
+        val_dirs[recon.primary_layer - 1], recon.valence_direction, atol=1e-6
+    )
+
+
+def test_orthogonalize_directions_removes_reference_component_per_layer() -> (
+    None
+):
+    rng = np.random.default_rng(7)
+    ref = rng.standard_normal((4, 12))
+    ref /= np.linalg.norm(ref, axis=1, keepdims=True)
+    raw = rng.standard_normal((4, 12))
+    raw /= np.linalg.norm(raw, axis=1, keepdims=True)
+
+    orth = wp13_readers.orthogonalize_directions(raw, ref)
+
+    assert orth.shape == (4, 12)
+    np.testing.assert_allclose(np.linalg.norm(orth, axis=1), 1.0, atol=1e-12)
+    dots = np.einsum("lh,lh->l", orth, ref)
+    np.testing.assert_allclose(dots, 0.0, atol=1e-12)
+
+    with pytest.raises(ValueError, match="collinear"):
+        wp13_readers.orthogonalize_directions(ref, ref)
+
+
+def test_capture_val_scenarios_matches_fear_val_stats(
+    tiny_main_pass: tuple,
+) -> None:
+    model, tokenizer, paths, _, _ = tiny_main_pass
+    checkpoint = models.CHECKPOINTS["qwen3-4b"]
+    recon = wp13_readers.reconstruct_readers(
+        model, tokenizer, checkpoint, paths, batch_size=8, include_valence=False
+    )
+
+    va_acts = wp13_readers.capture_val_scenarios(
+        model, tokenizer, checkpoint, paths.scenarios, batch_size=8
+    )
+
+    assert va_acts.ndim == 3
+    assert va_acts.shape[1:] == (4, 12)
+    projs = np.einsum(
+        "nlh,lh->nl", va_acts.astype(np.float64), recon.fear_directions
+    )
+    np.testing.assert_allclose(
+        projs.mean(axis=0), recon.fear_val_means, rtol=1e-5
+    )
+    np.testing.assert_allclose(
+        projs.std(axis=0, ddof=1), recon.fear_val_sds, rtol=1e-5
+    )
