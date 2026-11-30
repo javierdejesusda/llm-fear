@@ -15,7 +15,12 @@ Implements S17(b) per model:
   norm-matched readout-only random directions at the same sign AND the maximum
   of all 20 KL-matched random directions (rank p = 1/21, reporting how many
   are ``within_tolerance`` per S17 l); ablation must exceed the 95th
-  percentile of the 100 variance-matched random ablations.
+  percentile of the 100 variance-matched random ablations. Every random set
+  must have the count the run's ``config`` records (``n_readout_random``,
+  ``n_gen_random``, ``n_ablate_random``), and every KL-matched entry must
+  have readouts; any mismatch raises ``ValueError``.
+- Optional ``--frame-split``: the analyzed frames must equal the S5 test
+  frames (``wp13_readers.verify_frame_split``).
 - Emotion-control specificity: ``w_fear`` effect minus each control effect
   (anger, sadness, valence; raw and orthogonalized for steering, raw for
   ablation), one-sided sign-flip with Holm across controls.
@@ -56,6 +61,10 @@ DEFAULT_STAGE1_MODELS: tuple[str, ...] = ("qwen3-8b", "qwen3-4b")
 DEFAULT_N_FLIPS = 10_000
 DEFAULT_ALPHA = 0.05
 ANALYSIS_SEED_SPAWN_KEY: tuple[int, ...] = (5,)
+_NORM_COUNT_KEYS: dict[str, str] = {
+    "ro_random": "n_readout_random",
+    "random": "n_gen_random",
+}
 
 _CELLS = wp13_readout.READOUT_CELLS
 _SD_IDX = _CELLS.index("S-D")
@@ -63,6 +72,11 @@ _SP_IDX = _CELLS.index("S-P")
 _OD_IDX = _CELLS.index("O-D")
 _OP_IDX = _CELLS.index("O-P")
 _CONTROL_DIRECTIONS: tuple[str, ...] = ("anger", "sadness", "valence")
+RANDOM_COUNT_KEYS: tuple[str, ...] = (
+    "n_gen_random",
+    "n_readout_random",
+    "n_ablate_random",
+)
 
 ALLOWED_READINGS: dict[str, dict[str, str]] = {
     "causal_specific": {
@@ -157,6 +171,48 @@ def _effect_vector(
     raise ValueError(f"Unknown effect kind {kind!r}.")
 
 
+def random_counts(summary: abc.Mapping[str, Any]) -> dict[str, int]:
+    """Reads the run's random-direction counts from ``summary["config"]``.
+
+    Args:
+        summary: Stage 1 ``summary.json`` payload, whose ``config`` block is
+            the verified ``config.json`` written by ``wp13_stage1``.
+
+    Returns:
+        Mapping from each key in ``RANDOM_COUNT_KEYS`` to its count.
+
+    Raises:
+        ValueError: If the config block or any count is missing or is not a
+            positive integer.
+    """
+    config = summary.get("config")
+    if not isinstance(config, abc.Mapping):
+        raise ValueError(
+            "summary.json has no config block with the random counts "
+            f"{RANDOM_COUNT_KEYS}."
+        )
+    counts: dict[str, int] = {}
+    for key in RANDOM_COUNT_KEYS:
+        value = config.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(
+                f"summary.json config.{key} must be a positive integer, got "
+                f"{value!r}."
+            )
+        counts[key] = value
+    return counts
+
+
+def _check_count(
+    names: abc.Sequence[str], expected: int, *, what: str, count_key: str
+) -> None:
+    if len(names) != expected:
+        raise ValueError(
+            f"Found {len(names)} {what} conditions in readouts, but the run "
+            f"config says {count_key} = {expected}."
+        )
+
+
 def _matched_indexed_names(
     available: abc.Iterable[str],
     pattern: str,
@@ -197,14 +253,31 @@ def _kl_max_benchmark(
     null_means: list[float],
     kl_names: abc.Sequence[str],
     kl_meta: abc.Mapping[str, abc.Mapping[str, Any]],
+    *,
+    sign: int,
+    n_expected: int,
 ) -> dict[str, Any]:
     arr = np.asarray(null_means, dtype=np.float64)
     if arr.size == 0:
         raise ValueError("KL-matched benchmark requires at least one entry.")
+    _check_count(
+        kl_names, n_expected, what="KL-matched random", count_key="n_gen_random"
+    )
     missing_kl = [name for name in kl_names if name not in kl_meta]
     if missing_kl:
         raise ValueError(
             f"summary.json kl_matched is missing entries for: {missing_kl[:5]}"
+        )
+    sign_entries = {
+        name
+        for name, entry in kl_meta.items()
+        if int(entry.get("sign", 0)) == sign
+    }
+    unread = sorted(sign_entries - set(kl_names))
+    if unread:
+        raise ValueError(
+            f"summary.json kl_matched entries with sign {sign:+d} have no "
+            f"readouts: {unread[:5]}"
         )
     max_val = float(arr.max())
     n_ge = int(np.sum(arr >= observed_mean))
@@ -216,7 +289,7 @@ def _kl_max_benchmark(
     return {
         "n": int(arr.size),
         "within_tolerance": int(within_tol),
-        "all_used": True,
+        "all_used": sign_entries == set(kl_names),
         "mean": float(arr.mean()),
         "median": float(np.median(arr)),
         "p95": float(np.percentile(arr, 95)),
@@ -337,10 +410,19 @@ def _evaluate_steering_randoms(
     k_val: float,
     norm_prefix: str,
     kl_meta: abc.Mapping[str, abc.Mapping[str, Any]],
+    counts: abc.Mapping[str, int],
 ) -> dict[str, Any]:
-    label_esc = re.escape(wp13_pilot.k_label(k_val))
+    label = wp13_pilot.k_label(k_val)
+    label_esc = re.escape(label)
     norm_names = _matched_indexed_names(
         grids.keys(), rf"{norm_prefix}(\d+)_k{label_esc}"
+    )
+    norm_key = _NORM_COUNT_KEYS[norm_prefix]
+    _check_count(
+        norm_names,
+        counts[norm_key],
+        what=f"norm-matched random ({norm_prefix}*_k{label})",
+        count_key=norm_key,
     )
     kl_names = _matched_indexed_names(
         grids.keys(), rf"random(\d+)_kl_k{label_esc}"
@@ -354,7 +436,14 @@ def _evaluate_steering_randoms(
         for name in kl_names
     ]
     norm_bench = _p95_benchmark(observed_mean, norm_means)
-    kl_bench = _kl_max_benchmark(observed_mean, kl_means, kl_names, kl_meta)
+    kl_bench = _kl_max_benchmark(
+        observed_mean,
+        kl_means,
+        kl_names,
+        kl_meta,
+        sign=1 if k_val > 0 else -1,
+        n_expected=counts["n_gen_random"],
+    )
     return {
         "norm_matched": norm_bench,
         "kl_matched": kl_bench,
@@ -368,10 +457,17 @@ def _evaluate_ablation_randoms(
     observed_mean: float,
     base_grid: np.ndarray,
     effect_kind: str,
+    counts: abc.Mapping[str, int],
 ) -> dict[str, Any] | None:
     abl_names = _matched_indexed_names(grids.keys(), r"ro_ablate(\d+)")
     if not abl_names:
         return None
+    _check_count(
+        abl_names,
+        counts["n_ablate_random"],
+        what="variance-matched random ablation (ro_ablate*)",
+        count_key="n_ablate_random",
+    )
     abl_means = [
         float(_effect_vector(base_grid, grids[name], effect_kind).mean())
         for name in abl_names
@@ -388,6 +484,7 @@ def _evaluate_measure_suite(
     *,
     k_max: abc.Mapping[str, float | None],
     kl_meta: abc.Mapping[str, abc.Mapping[str, Any]],
+    counts: abc.Mapping[str, int],
     measure_prefix: str,
     norm_prefix: str,
     require_ablation_randoms: bool,
@@ -433,6 +530,7 @@ def _evaluate_measure_suite(
         observed_mean=float(stats_a1["mean"]),
         base_grid=base_grid,
         effect_kind="a1",
+        counts=counts,
     )
     if require_ablation_randoms and abl_bench is None:
         raise ValueError(
@@ -481,6 +579,7 @@ def _evaluate_measure_suite(
             observed_mean=float(stats_fc_abl["mean"]),
             base_grid=base_grid,
             effect_kind="four_cell_ablate",
+            counts=counts,
         ),
     }
 
@@ -523,6 +622,7 @@ def _evaluate_measure_suite(
             k_val=k_val,
             norm_prefix=norm_prefix,
             kl_meta=kl_meta,
+            counts=counts,
         )
         ctrl_names = [
             name
@@ -571,6 +671,7 @@ def _evaluate_measure_suite(
                 k_val=k_val,
                 norm_prefix=norm_prefix,
                 kl_meta=kl_meta,
+                counts=counts,
             ),
         }
 
@@ -849,6 +950,7 @@ def _exploratory_status(
 def _kl_tolerance_summary(
     kl_meta: abc.Mapping[str, abc.Mapping[str, Any]],
     k_max: abc.Mapping[str, float | None],
+    n_expected: int,
 ) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for sign_name, sign_val in (("positive", 1), ("negative", -1)):
@@ -863,6 +965,12 @@ def _kl_tolerance_summary(
             for entry in kl_meta.values()
             if int(entry.get("sign", 0)) == sign_val
         ]
+        _check_count(
+            entries,
+            n_expected,
+            what=f"summary.json kl_matched {sign_name}",
+            count_key="n_gen_random",
+        )
         out[sign_name] = {
             "status": "tested",
             "n_total": len(entries),
@@ -871,7 +979,7 @@ def _kl_tolerance_summary(
                 for entry in entries
                 if bool(entry.get("within_tolerance", False))
             ),
-            "all_used": True,
+            "all_used": len(entries) == n_expected,
         }
     return out
 
@@ -883,6 +991,7 @@ def analyze_stage1_model(
     require_judge: bool = True,
     n_flips: int = DEFAULT_N_FLIPS,
     alpha: float = DEFAULT_ALPHA,
+    frame_split_path: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Runs the full S14 and S17(a, b, e, h, i, j, l) Pillar A analysis.
 
@@ -895,13 +1004,18 @@ def analyze_stage1_model(
             ``judge_labels.jsonl`` is missing.
         n_flips: Number of permutation sign flips (default 10,000).
         alpha: One-sided familywise significance level (default 0.05).
+        frame_split_path: Optional S5 ``frame_split.json``; when given, the
+            analyzed frames must equal its test frames
+            (``wp13_readers.verify_frame_split``).
 
     Returns:
         JSON-serializable Pillar A analysis report dictionary.
 
     Raises:
+        FileNotFoundError: If ``frame_split_path`` is given but missing.
         ValueError: If required Stage 1 files, conditions, or arguments are
-            missing or invalid.
+            missing or invalid, or the analyzed frames differ from the
+            split's test frames.
     """
     if n_flips < 1:
         raise ValueError(f"n_flips must be positive, got {n_flips}.")
@@ -937,6 +1051,7 @@ def analyze_stage1_model(
             )
     k_max: dict[str, float | None] = dict(summary["k_max"])
     kl_meta: dict[str, dict[str, Any]] = dict(summary.get("kl_matched", {}))
+    counts = random_counts(summary)
 
     exploratory, exploratory_reasons = _exploratory_status(summary, kmax_doc)
     dropped_signs = [
@@ -944,12 +1059,18 @@ def analyze_stage1_model(
     ]
 
     ordered_frames, readout_grids = _load_readout_grids(readouts_path)
+    split_info = (
+        wp13_readers.verify_frame_split(frame_split_path, ordered_frames)
+        if frame_split_path is not None
+        else None
+    )
     seeds_used: dict[str, int] = {}
 
     primary, four_cell_readout, half_readout = _evaluate_measure_suite(
         readout_grids,
         k_max=k_max,
         kl_meta=kl_meta,
+        counts=counts,
         measure_prefix="primary",
         norm_prefix="ro_random",
         require_ablation_randoms=True,
@@ -976,6 +1097,7 @@ def analyze_stage1_model(
             obj_grids,
             k_max=k_max,
             kl_meta=kl_meta,
+            counts=counts,
             measure_prefix="judge_object",
             norm_prefix="random",
             require_ablation_randoms=False,
@@ -992,6 +1114,7 @@ def analyze_stage1_model(
             lex_grids,
             k_max=k_max,
             kl_meta=kl_meta,
+            counts=counts,
             measure_prefix="lexicon_fear",
             norm_prefix="random",
             require_ablation_randoms=False,
@@ -1021,6 +1144,7 @@ def analyze_stage1_model(
         "model": str(summary.get("model", stage1_dir.name)),
         "stage1_dir": str(stage1_dir),
         "n_test_frames": len(ordered_frames),
+        "frame_split": split_info,
         "n_flips": int(n_flips),
         "alpha": float(alpha),
         "k_max": k_max,
@@ -1036,7 +1160,10 @@ def analyze_stage1_model(
         "exploratory": exploratory,
         "reporting_status": "exploratory" if exploratory else "confirmatory",
         "exploratory_reasons": exploratory_reasons,
-        "kl_tolerance_summary": _kl_tolerance_summary(kl_meta, k_max),
+        "random_counts": counts,
+        "kl_tolerance_summary": _kl_tolerance_summary(
+            kl_meta, k_max, counts["n_gen_random"]
+        ),
         "primary": primary,
         "secondary": {
             "four_cell_mean": four_cell_readout,
@@ -1109,6 +1236,15 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow readout-only analysis when judge_labels.jsonl is absent.",
     )
+    parser.add_argument(
+        "--frame-split",
+        type=pathlib.Path,
+        default=None,
+        help=(
+            "Optional S5 frame_split.json; when given, the analyzed frames "
+            "must equal its test frames."
+        ),
+    )
     return parser
 
 
@@ -1163,6 +1299,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
             require_judge=not args.no_judge,
             n_flips=args.n_flips,
             alpha=args.alpha,
+            frame_split_path=args.frame_split,
         )
         out_path.parent.mkdir(parents=True, exist_ok=True)
         wp13_readers.write_json(out_path, report)

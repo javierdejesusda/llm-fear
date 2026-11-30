@@ -454,71 +454,7 @@ def load_reference_gap(
     )
 
 
-def verify_frame_split(
-    frame_split_path: pathlib.Path,
-    observed_test_frame_ids: Sequence[str],
-) -> dict[str, Any]:
-    """Verifies that Pillar B test frame IDs match ``frame_split.json``.
-
-    Reuses ``wp13_readers.frame_split`` to verify the split's determinism and
-    seed metadata before checking exact test-frame equality.
-
-    Args:
-        frame_split_path: Path to the S5 ``frame_split.json``.
-        observed_test_frame_ids: Test frame IDs observed in Pillar B outputs.
-
-    Returns:
-        Metadata dictionary with ``path``, ``sha256``, ``seed``,
-        ``n_calibration``, and ``n_test``.
-
-    Raises:
-        FileNotFoundError: If ``frame_split_path`` does not exist.
-        ValueError: If the split file is malformed, disagrees with
-            ``wp13_readers.frame_split``, or does not match
-            ``observed_test_frame_ids``.
-    """
-    if not frame_split_path.is_file():
-        raise FileNotFoundError(f"Missing frame split file: {frame_split_path}")
-    split_sha = main_pass._sha256_file(frame_split_path)
-    raw = json.loads(frame_split_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"{frame_split_path}: expected JSON object.")
-    for key in ("seed", "n_calibration", "calibration", "test"):
-        if key not in raw:
-            raise ValueError(
-                f"{frame_split_path}: missing required key {key!r}."
-            )
-    if int(raw["seed"]) != wp13_readers.FRAME_SPLIT_SEED:
-        raise ValueError(
-            f"{frame_split_path}: unexpected seed {raw['seed']!r}, expected "
-            f"{wp13_readers.FRAME_SPLIT_SEED}."
-        )
-    if int(raw["n_calibration"]) != wp13_readers.N_CALIBRATION_FRAMES:
-        raise ValueError(
-            f"{frame_split_path}: unexpected n_calibration "
-            f"{raw['n_calibration']!r}."
-        )
-    cal_ids = [str(x) for x in raw["calibration"]]
-    test_ids = [str(x) for x in raw["test"]]
-    recomputed = wp13_readers.frame_split(cal_ids + test_ids)
-    if recomputed["calibration"] != cal_ids or recomputed["test"] != test_ids:
-        raise ValueError(
-            f"{frame_split_path}: contents do not match "
-            "wp13_readers.frame_split."
-        )
-    obs = [str(x) for x in observed_test_frame_ids]
-    if len(set(obs)) != len(obs) or set(obs) != set(test_ids):
-        raise ValueError(
-            "Observed Pillar B test frame IDs do not match "
-            f"frame_split.json test frames ({len(obs)} vs {len(test_ids)})."
-        )
-    return {
-        "path": str(frame_split_path),
-        "sha256": split_sha,
-        "seed": wp13_readers.FRAME_SPLIT_SEED,
-        "n_calibration": len(cal_ids),
-        "n_test": len(test_ids),
-    }
+verify_frame_split = wp13_readers.verify_frame_split
 
 
 def _as_finite_1d(values: ArrayLike, name: str) -> np.ndarray:
@@ -1995,7 +1931,7 @@ def analyze_pillar_b(
     ):
         test_frame_ids = _extract_canonical_test_frame_ids(b12_npz)
         split_info = (
-            verify_frame_split(frame_split_path, test_frame_ids)
+            wp13_readers.verify_frame_split(frame_split_path, test_frame_ids)
             if frame_split_path is not None
             else None
         )

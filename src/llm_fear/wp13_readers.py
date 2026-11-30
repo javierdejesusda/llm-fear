@@ -646,3 +646,69 @@ def write_frame_split(
         },
     )
     return split
+
+
+def verify_frame_split(
+    frame_split_path: pathlib.Path,
+    observed_test_frame_ids: abc.Sequence[str],
+) -> dict[str, Any]:
+    """Verifies that observed test frame IDs match ``frame_split.json``.
+
+    Recomputes the split with ``frame_split`` to verify its determinism and
+    seed metadata before checking exact test-frame set equality.
+
+    Args:
+        frame_split_path: Path to the S5 ``frame_split.json``.
+        observed_test_frame_ids: Test frame IDs observed in analysis inputs.
+
+    Returns:
+        Metadata dictionary with ``path``, ``sha256``, ``seed``,
+        ``n_calibration``, and ``n_test``.
+
+    Raises:
+        FileNotFoundError: If ``frame_split_path`` does not exist.
+        ValueError: If the split file is malformed, disagrees with
+            ``frame_split``, or does not match ``observed_test_frame_ids``.
+    """
+    if not frame_split_path.is_file():
+        raise FileNotFoundError(f"Missing frame split file: {frame_split_path}")
+    split_sha = main_pass._sha256_file(frame_split_path)
+    raw = json.loads(frame_split_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{frame_split_path}: expected JSON object.")
+    for key in ("seed", "n_calibration", "calibration", "test"):
+        if key not in raw:
+            raise ValueError(
+                f"{frame_split_path}: missing required key {key!r}."
+            )
+    if int(raw["seed"]) != FRAME_SPLIT_SEED:
+        raise ValueError(
+            f"{frame_split_path}: unexpected seed {raw['seed']!r}, expected "
+            f"{FRAME_SPLIT_SEED}."
+        )
+    if int(raw["n_calibration"]) != N_CALIBRATION_FRAMES:
+        raise ValueError(
+            f"{frame_split_path}: unexpected n_calibration "
+            f"{raw['n_calibration']!r}."
+        )
+    cal_ids = [str(x) for x in raw["calibration"]]
+    test_ids = [str(x) for x in raw["test"]]
+    recomputed = frame_split(cal_ids + test_ids)
+    if recomputed["calibration"] != cal_ids or recomputed["test"] != test_ids:
+        raise ValueError(
+            f"{frame_split_path}: contents do not match "
+            "wp13_readers.frame_split."
+        )
+    obs = [str(x) for x in observed_test_frame_ids]
+    if len(set(obs)) != len(obs) or set(obs) != set(test_ids):
+        raise ValueError(
+            "Observed test frame IDs do not match frame_split.json test "
+            f"frames ({len(obs)} vs {len(test_ids)})."
+        )
+    return {
+        "path": str(frame_split_path),
+        "sha256": split_sha,
+        "seed": FRAME_SPLIT_SEED,
+        "n_calibration": len(cal_ids),
+        "n_test": len(test_ids),
+    }

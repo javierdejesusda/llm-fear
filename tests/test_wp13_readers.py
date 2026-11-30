@@ -173,6 +173,35 @@ def test_write_frame_split_writes_json_and_refuses_a_different_file(
         wp13_readers.write_frame_split(path, ids[:-1])
 
 
+def test_verify_frame_split_checks_test_frames_and_split_contents(
+    tmp_path: pathlib.Path,
+) -> None:
+    ids = [f"c{idx:03d}" for idx in range(1, 45)]
+    path = tmp_path / "frame_split.json"
+    split = wp13_readers.write_frame_split(path, ids)
+
+    info = wp13_readers.verify_frame_split(path, list(reversed(split["test"])))
+    assert info["n_test"] == len(split["test"])
+    assert info["n_calibration"] == wp13_readers.N_CALIBRATION_FRAMES
+    assert info["seed"] == wp13_readers.FRAME_SPLIT_SEED
+    assert info["sha256"] == main_pass._sha256_file(path)
+
+    with pytest.raises(ValueError, match="test frame"):
+        wp13_readers.verify_frame_split(path, split["test"][:-1])
+    swapped = [*split["test"][:-1], split["calibration"][0]]
+    with pytest.raises(ValueError, match="test frame"):
+        wp13_readers.verify_frame_split(path, swapped)
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["test"] = list(reversed(payload["test"]))
+    tampered = tmp_path / "tampered.json"
+    tampered.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="frame_split"):
+        wp13_readers.verify_frame_split(tampered, payload["test"])
+    with pytest.raises(FileNotFoundError):
+        wp13_readers.verify_frame_split(tmp_path / "missing.json", [])
+
+
 def test_reconstruct_readers_chunks_stay_batch_aligned(
     tiny_main_pass: tuple,
     monkeypatch: pytest.MonkeyPatch,

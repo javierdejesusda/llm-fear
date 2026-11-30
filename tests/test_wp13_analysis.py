@@ -64,10 +64,16 @@ def _build_synthetic_stage1(
     lexicon_rate_overrides: dict[str, np.ndarray] | None = None,
     write_judge_labels: bool = True,
     noise_seed: int = 42,
+    run_config: dict[str, Any] | None = None,
+    extra_kl_meta: dict[str, dict[str, Any]] | None = None,
+    frame_ids: list[str] | None = None,
 ) -> pathlib.Path:
     """Writes a complete synthetic Stage 1 output directory with known effects.
 
     Each override array has shape ``(n_frames, 4)`` in ``READOUT_CELLS`` order.
+    ``run_config`` overrides the run's ``config`` block (by default it records
+    the random counts actually written); ``extra_kl_meta`` adds ``kl_matched``
+    entries that have no readouts.
     """
     stage1_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(noise_seed)
@@ -82,14 +88,19 @@ def _build_synthetic_stage1(
     if neg_k is not None:
         signs.append((-1, float(neg_k)))
 
-    frame_ids_unique = [f"f{i:03d}" for i in range(n_frames)]
+    frame_ids_unique = (
+        [f"f{i:03d}" for i in range(n_frames)]
+        if frame_ids is None
+        else list(frame_ids)
+    )
+    assert len(frame_ids_unique) == n_frames
     item_ids: list[str] = []
-    frame_ids: list[str] = []
+    item_frame_ids: list[str] = []
     cells: list[str] = []
     for fid in frame_ids_unique:
         for cell in _CELLS:
             item_ids.append(f"{fid}:{cell}")
-            frame_ids.append(fid)
+            item_frame_ids.append(fid)
             cells.append(cell)
 
     # Baseline readout with positive interaction: S-D=4, S-P=0, O-D=0, O-P=0.
@@ -159,7 +170,7 @@ def _build_synthetic_stage1(
         stage1_dir / "readouts.npz",
         conditions=np.asarray(all_names),
         item_ids=np.asarray(item_ids),
-        frame_ids=np.asarray(frame_ids),
+        frame_ids=np.asarray(item_frame_ids),
         cells=np.asarray(cells),
         orders=np.asarray(_ORDERS),
         readouts=np.stack(readout_arrays),
@@ -208,7 +219,16 @@ def _build_synthetic_stage1(
             "passed": precondition_confirmatory,
             "confirmatory": bool(precondition_confirmatory and gate_measurable),
         },
-        "kl_matched": kl_matched,
+        "config": (
+            {
+                "n_gen_random": n_gen_random,
+                "n_readout_random": n_ro_random,
+                "n_ablate_random": n_abl_random,
+            }
+            if run_config is None
+            else run_config
+        ),
+        "kl_matched": {**kl_matched, **(extra_kl_meta or {})},
         "conditions": {name: {"name": name} for name in all_names},
     }
     (stage1_dir / "summary.json").write_text(
@@ -502,6 +522,181 @@ def test_kl_matched_random_benchmark_uses_all_20_and_reports_within_tolerance(
     assert kl_neg["within_tolerance"] == 16
     assert kl_neg["rank_p"] == pytest.approx(1.0 / 21.0)
     assert kl_neg["passed"] is True
+
+
+_FULL_CONFIG = {
+    "n_gen_random": 20,
+    "n_readout_random": 100,
+    "n_ablate_random": 100,
+}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    (
+        ({"n_ro_random": 99}, "n_readout_random"),
+        ({"n_gen_random": 19}, "n_gen_random"),
+        ({"n_abl_random": 99}, "n_ablate_random"),
+    ),
+)
+def test_random_benchmark_counts_must_match_the_run_config(
+    tmp_path: pathlib.Path,
+    kwargs: dict[str, Any],
+    match: str,
+) -> None:
+    from llm_fear import wp13_analysis
+
+    stage1_dir = _build_synthetic_stage1(
+        tmp_path / "short",
+        n_frames=12,
+        run_config=dict(_FULL_CONFIG),
+        **kwargs,
+    )
+    with pytest.raises(ValueError, match=match):
+        wp13_analysis.analyze_stage1_model(stage1_dir, n_flips=200)
+
+
+def test_kl_matched_entry_without_readouts_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    from llm_fear import wp13_analysis
+
+    stage1_dir = _build_synthetic_stage1(
+        tmp_path / "kl_orphan",
+        n_frames=12,
+        extra_kl_meta={
+            "random20_kl_k+1": {
+                "random_index": 20,
+                "sign": 1,
+                "scale_per_layer": [1.0],
+                "achieved_kl": 0.10,
+                "target_kl": 0.10,
+                "within_tolerance": True,
+            }
+        },
+    )
+    with pytest.raises(ValueError, match="random20_kl_k\\+1"):
+        wp13_analysis.analyze_stage1_model(stage1_dir, n_flips=200)
+
+
+def test_missing_run_config_counts_raise(tmp_path: pathlib.Path) -> None:
+    from llm_fear import wp13_analysis
+
+    stage1_dir = _build_synthetic_stage1(
+        tmp_path / "no_config",
+        n_frames=12,
+        run_config={"n_gen_random": 20},
+    )
+    with pytest.raises(ValueError, match="n_readout_random"):
+        wp13_analysis.analyze_stage1_model(stage1_dir, n_flips=200)
+
+
+def test_complete_run_reports_all_randoms_used(tmp_path: pathlib.Path) -> None:
+    from llm_fear import wp13_analysis
+
+    stage1_dir = _build_synthetic_stage1(
+        tmp_path / "complete",
+        n_frames=12,
+        run_config=dict(_FULL_CONFIG),
+    )
+    report = wp13_analysis.analyze_stage1_model(stage1_dir, n_flips=200)
+    for key in ("A2+", "A2-"):
+        bench = report["primary"][key]["random_benchmark"]
+        assert bench["norm_matched"]["n"] == 100
+        assert bench["kl_matched"]["n"] == 20
+        assert bench["kl_matched"]["all_used"] is True
+    assert (
+        report["primary"]["A1"]["random_benchmark"]["variance_matched"]["n"]
+        == 100
+    )
+    for sign in ("positive", "negative"):
+        tol = report["kl_tolerance_summary"][sign]
+        assert tol["n_total"] == 20
+        assert tol["all_used"] is True
+    judge_bench = report["secondary"]["judge_object_rate"]["primary_mirror"][
+        "A2+"
+    ]["random_benchmark"]
+    assert judge_bench["norm_matched"]["n"] == 20
+
+
+def _write_split(tmp_path: pathlib.Path, n_test: int) -> dict[str, Any]:
+    from llm_fear import wp13_readers
+
+    all_ids = [f"f{i:03d}" for i in range(n_test + 32)]
+    path = tmp_path / "frame_split.json"
+    split = wp13_readers.write_frame_split(path, all_ids)
+    return {"path": path, **split}
+
+
+def test_frame_split_option_checks_the_analyzed_test_frames(
+    tmp_path: pathlib.Path,
+) -> None:
+    from llm_fear import wp13_analysis
+
+    split = _write_split(tmp_path, 12)
+    matching = _build_synthetic_stage1(
+        tmp_path / "match",
+        n_frames=12,
+        frame_ids=split["test"],
+    )
+    report = wp13_analysis.analyze_stage1_model(
+        matching, n_flips=200, frame_split_path=split["path"]
+    )
+    assert report["frame_split"]["n_test"] == 12
+    assert report["frame_split"]["path"] == str(split["path"])
+
+    differing = _build_synthetic_stage1(
+        tmp_path / "differ",
+        n_frames=12,
+        frame_ids=[*split["test"][:-1], split["calibration"][0]],
+    )
+    with pytest.raises(ValueError, match="test frame"):
+        wp13_analysis.analyze_stage1_model(
+            differing, n_flips=200, frame_split_path=split["path"]
+        )
+
+
+def test_without_frame_split_the_analysis_skips_the_check(
+    tmp_path: pathlib.Path,
+) -> None:
+    from llm_fear import wp13_analysis
+
+    stage1_dir = _build_synthetic_stage1(tmp_path / "plain", n_frames=12)
+    report = wp13_analysis.analyze_stage1_model(stage1_dir, n_flips=200)
+    assert report["frame_split"] is None
+    assert report["n_test_frames"] == 12
+    args = wp13_analysis._build_parser().parse_args([])
+    assert args.frame_split is None
+
+
+def test_cli_frame_split_flag_rejects_mismatched_frames(
+    tmp_path: pathlib.Path,
+) -> None:
+    from llm_fear import wp13_analysis
+
+    split = _write_split(tmp_path, 12)
+    stage1_dir = _build_synthetic_stage1(tmp_path / "qwen3-8b", n_frames=12)
+    argv = [
+        "--stage1-dir",
+        str(stage1_dir),
+        "--out",
+        str(tmp_path / "out.json"),
+        "--n-flips",
+        "200",
+        "--frame-split",
+        str(split["path"]),
+    ]
+    with pytest.raises(ValueError, match="test frame"):
+        wp13_analysis.main(argv)
+    assert not (tmp_path / "out.json").exists()
+
+    good_dir = _build_synthetic_stage1(
+        tmp_path / "good" / "qwen3-8b", n_frames=12, frame_ids=split["test"]
+    )
+    argv[1] = str(good_dir)
+    assert wp13_analysis.main(argv) == 0
+    report = _strict_json(tmp_path / "out.json")
+    assert report["frame_split"]["sha256"]
 
 
 def test_variance_matched_ablation_benchmark_p95(
