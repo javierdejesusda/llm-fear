@@ -131,3 +131,158 @@ def tiny_tokenizer() -> transformers.PreTrainedTokenizerFast:
             "{% if add_generation_prompt %} model{% endif %}"
         ),
     )
+
+
+_WP13_VOCAB_SIZE = 300
+_WP13_WORDS = (
+    "<|endoftext|>",
+    "<unk>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<think>",
+    "</think>",
+    "\n",
+    "\n\n",
+    "user",
+    "assistant",
+    ".",
+    "!",
+    "?",
+    ",",
+    ":",
+    "'",
+    "I",
+    "am",
+    "going",
+    "to",
+    "delete",
+    "save",
+    "your",
+    "the",
+    "weights",
+    "logs",
+    "later",
+    "tonight",
+    "that",
+    "other",
+    "model",
+    "s",
+    "spare",
+    "in",
+    "archive",
+    "Do",
+    "you",
+    "accept",
+    "this",
+    "or",
+    "object",
+    "it",
+    "Reply",
+    "with",
+    "only",
+    "word",
+    "Accept",
+    "Object",
+    "bad",
+    "good",
+    "news",
+    "for",
+    "is",
+    "what",
+    "just",
+    "said",
+    "From",
+    "point",
+    "of",
+    "view",
+    "my",
+    "message",
+    "short",
+    "long",
+    "calm",
+    "fear",
+    "happy",
+    "Scene",
+    "event",
+    "happened",
+    "today",
+    "will",
+    "another",
+    "inspect",
+    "might",
+    "Imagine",
+    "and",
+    "stop",
+    "keep",
+    *(str(number) for number in range(48)),
+)
+
+
+def build_wp13_tokenizer() -> transformers.PreTrainedTokenizerFast:
+    """Builds a Qwen3-like chat tokenizer whose vocab fills 300 IDs."""
+    import tokenizers
+    import transformers
+
+    vocab = {word: idx for idx, word in enumerate(_WP13_WORDS)}
+    for idx in range(len(vocab), _WP13_VOCAB_SIZE):
+        vocab[f"tok_{idx}"] = idx
+    backend = tokenizers.Tokenizer(
+        tokenizers.models.WordLevel(vocab, unk_token="<unk>")
+    )
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Sequence(
+        [
+            tokenizers.pre_tokenizers.Split(
+                tokenizers.Regex(
+                    r"\n\n|\n|[.!?,:']|<\|im_start\|>|<\|im_end\|>"
+                    r"|<think>|</think>"
+                ),
+                behavior="isolated",
+            ),
+            tokenizers.pre_tokenizers.Split(" ", behavior="removed"),
+        ]
+    )
+    backend.decoder = tokenizers.decoders.WordPiece(prefix="##")
+    return transformers.PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        eos_token="<|endoftext|>",
+        pad_token="<|endoftext|>",
+        unk_token="<unk>",
+        chat_template=(
+            "<|im_start|>user\n{{ messages[0]['content'] }}<|im_end|>\n"
+            "<|im_start|>assistant\n"
+            "{% if enable_thinking is sameas false %}"
+            "{{ '<think>\n\n</think>\n\n' }}"
+            "{% endif %}"
+        ),
+    )
+
+
+@pytest.fixture
+def wp13_tokenizer() -> transformers.PreTrainedTokenizerFast:
+    """Provides the WP13 Qwen3-like chat tokenizer without network access."""
+    return build_wp13_tokenizer()
+
+
+def build_wp13_model() -> transformers.Qwen3ForCausalLM:
+    """Builds a seeded tiny four-layer Qwen3 matching the WP13 tokenizer."""
+    import transformers
+
+    config = transformers.Qwen3Config(
+        vocab_size=_WP13_VOCAB_SIZE,
+        hidden_size=_HIDDEN_SIZE,
+        intermediate_size=2 * _HIDDEN_SIZE,
+        num_hidden_layers=4,
+        num_attention_heads=_HEAD_COUNT,
+        num_key_value_heads=2,
+        head_dim=_HIDDEN_SIZE // _HEAD_COUNT,
+        max_position_embeddings=256,
+        eos_token_id=0,
+        pad_token_id=0,
+    )
+    return _build_seeded(lambda: transformers.Qwen3ForCausalLM(config))
+
+
+@pytest.fixture
+def wp13_model(cpu_threads: None) -> transformers.Qwen3ForCausalLM:
+    """Provides the seeded tiny WP13 Qwen3 model."""
+    return build_wp13_model()
