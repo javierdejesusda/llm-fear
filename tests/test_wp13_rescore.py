@@ -116,9 +116,11 @@ def _write_synthetic_pilot(
                 ("f01:O-D", "calm day bright sky clear water", 6),
             ],
             "fear_k-1": [
-                # Empty completion on 2/3 items -> median ref PPL ratio = inf.
+                # Blank text on 2/3 items -> median ref PPL ratio = inf. Only
+                # the zero-token one is empty under the pilot rule; the
+                # newline loop still has tokens and counts as blank only.
                 ("f01:S-D", "", 0),
-                ("f01:S-P", "   ", 0),
+                ("f01:S-P", "\n\n\n", 3),
                 ("f01:O-D", "the quick fox jumps over clear water", 7),
             ],
             "fear_ablate": [
@@ -174,7 +176,7 @@ def _write_synthetic_pilot(
             "kl_vs_baseline": 0.25,
             "distinct_2": 0.50,
             "gate_accuracy": 0.90,
-            "empty_rate": 2 / 3,
+            "empty_rate": 1 / 3,
             "median_ppl": 1.50,
             "fluency": {"median_ppl_ratio": None, "passed": False},
         },
@@ -341,7 +343,8 @@ def test_rescore_cli_end_to_end_outputs_k_max_and_sha256(
     assert k2["truncated_rate"] == pytest.approx(2 / 3)
 
     km1 = rescore["conditions"]["fear_k-1"]
-    assert km1["empty_rate"] == pytest.approx(2 / 3)
+    assert km1["empty_rate"] == pytest.approx(1 / 3)
+    assert km1["blank_rate"] == pytest.approx(2 / 3)
     assert km1["median_ref_ppl_ratio"] is None
     assert km1["degradation"]["median_ref_ppl_ratio"] is None
     assert km1["degradation"]["ref_ppl_ok"] is False

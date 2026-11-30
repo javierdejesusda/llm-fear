@@ -72,6 +72,22 @@ def _load_and_pair(
     summary: abc.Mapping[str, Any],
     completions_path: pathlib.Path,
 ) -> tuple[list[str], dict[str, list[dict[str, Any]]]]:
+    """Loads completions and pairs every condition with baseline by item ID.
+
+    Args:
+        summary: Parsed pilot ``summary.json``.
+        completions_path: Path to the pilot ``completions.jsonl``.
+
+    Returns:
+        The baseline item IDs in file order, and for each condition its
+        completion records ordered like those IDs.
+
+    Raises:
+        ValueError: If ``summary.json`` has no conditions or no baseline, a
+            line is not valid JSON, an item ID repeats within a condition,
+            the condition sets of the two files differ, baseline has no
+            completions, or a condition's item IDs differ from baseline.
+    """
     summary_conditions = summary.get("conditions")
     if (
         not isinstance(summary_conditions, abc.Mapping)
@@ -151,6 +167,24 @@ def _rescore_conditions(
     reference_revision: str | None,
     batch_size: int,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Scores every condition and applies the S10 degradation gate.
+
+    Args:
+        summary: Parsed pilot ``summary.json``.
+        aligned: Completion records per condition, paired with baseline.
+        model: Reference causal LM on CPU in eval mode.
+        tokenizer: Tokenizer of ``model``.
+        pilot_dir: Pilot directory that was re-scored.
+        summary_sha256: SHA-256 of ``summary.json``.
+        completions_sha256: SHA-256 of ``completions.jsonl``.
+        reference_model: Reference model ID.
+        reference_revision: Resolved reference model revision, if known.
+        batch_size: Batch size for reference perplexity.
+
+    Returns:
+        The ``rescore.json`` payload and the per-completion rows for
+        ``rescore_completions.jsonl``.
+    """
     max_new_tokens = int(summary["config"]["max_new_tokens"])
     summary_conditions = summary["conditions"]
 
@@ -178,7 +212,13 @@ def _rescore_conditions(
                 }
             )
         deg_rate = wp13_readout.degenerate_rate(texts)
-        emp_rate = float(np.mean([not text.strip() for text in texts]))
+        # S10 (c) keeps the pilot's empty rule (no generated tokens). Blank
+        # text that still has tokens, such as a newline loop, is reported as
+        # blank and has no reference PPL, so S10 (a) counts it as +inf.
+        emp_rate = float(
+            np.mean([int(rec["n_tokens"]) == 0 for rec in records])
+        )
+        blank_rate = float(np.mean([not text.strip() for text in texts]))
         trunc_rate = float(
             np.mean([int(rec["n_tokens"]) == max_new_tokens for rec in records])
         )
@@ -186,6 +226,7 @@ def _rescore_conditions(
             "ref_ppl": ref_ppl,
             "degenerate_rate": deg_rate,
             "empty_rate": emp_rate,
+            "blank_rate": blank_rate,
             "truncated_rate": trunc_rate,
             "gate_accuracy": summary_conditions[cond_name].get("gate_accuracy"),
         }
@@ -207,6 +248,7 @@ def _rescore_conditions(
             "median_ref_ppl_ratio": gate_res["median_ref_ppl_ratio"],
             "degenerate_rate": stats["degenerate_rate"],
             "empty_rate": stats["empty_rate"],
+            "blank_rate": stats["blank_rate"],
             "truncated_rate": stats["truncated_rate"],
             "gate_accuracy": summary_row.get("gate_accuracy"),
             "kl_vs_baseline": summary_row.get("kl_vs_baseline"),
