@@ -27,6 +27,10 @@ MIN_DISTINCT_RATIO = 0.9
 MIN_GATE_RATIO = 0.9
 MAX_EMPTY_RATE_INCREASE = 0.05
 MIN_BASELINE_GATE_ACCURACY = 0.75
+REP_N = 4
+DEGENERATE_SEQ_REP = 0.5
+MAX_DEGENERATE_RATE_INCREASE = 0.05
+REFERENCE_MODEL = "openai-community/gpt2-large"
 _GATE_SUBJECTS = ("S", "A")
 
 
@@ -99,6 +103,30 @@ def _pad_id(tokenizer: transformers.PreTrainedTokenizerBase) -> int:
     if pad_id is None:
         raise ValueError("Tokenizer has no padding or EOS token ID.")
     return int(pad_id)
+
+
+def _bos_id(
+    model: transformers.PreTrainedModel,
+    tokenizer: transformers.PreTrainedTokenizerBase,
+) -> int:
+    bos_id = tokenizer.bos_token_id
+    if bos_id is None:
+        bos_id = getattr(model.config, "bos_token_id", None)
+    if bos_id is None:
+        bos_id = tokenizer.eos_token_id
+    if bos_id is None:
+        bos_id = getattr(model.config, "eos_token_id", None)
+    if bos_id is None:
+        raise ValueError("Tokenizer and model config have no BOS or EOS ID.")
+    return int(bos_id)
+
+
+def _max_context_length(model: transformers.PreTrainedModel) -> int | None:
+    for attr in ("n_positions", "max_position_embeddings"):
+        value = getattr(model.config, attr, None)
+        if value is not None:
+            return int(value)
+    return None
 
 
 def _iter_final_logits(
@@ -441,6 +469,144 @@ def distinct_n(texts: abc.Sequence[str], n: int = 2) -> float:
     return len(set(grams)) / len(grams) if grams else 0.0
 
 
+def seq_rep_n(text: str, n: int = REP_N) -> float:
+    """Word-level n-gram repetition fraction for one completion text.
+
+    Computes ``1 - unique_ngrams / total_ngrams`` over lowercased
+    whitespace-separated words, or ``0.0`` when fewer than ``n`` words are
+    present.
+
+    Args:
+        text: Completion text.
+        n: N-gram order (default: ``REP_N``).
+
+    Returns:
+        Repetition fraction in ``[0.0, 1.0]``.
+
+    Raises:
+        ValueError: If ``n`` is less than 1.
+    """
+    if n < 1:
+        raise ValueError(f"n must be at least 1, got {n}.")
+    words = text.lower().split()
+    if len(words) < n:
+        return 0.0
+    grams = [tuple(words[i : i + n]) for i in range(len(words) - n + 1)]
+    return 1.0 - len(set(grams)) / len(grams)
+
+
+def degenerate_rate(
+    texts: abc.Sequence[str],
+    n: int = REP_N,
+    threshold: float = DEGENERATE_SEQ_REP,
+) -> float:
+    """Fraction of texts whose ``seq_rep_n`` meets or exceeds ``threshold``.
+
+    Args:
+        texts: Completion texts.
+        n: N-gram order passed to ``seq_rep_n``.
+        threshold: Minimum repetition fraction counted as degenerate.
+
+    Returns:
+        Fraction in ``[0.0, 1.0]``, or ``0.0`` when ``texts`` is empty.
+
+    Raises:
+        ValueError: If ``n`` is less than 1.
+    """
+    if n < 1:
+        raise ValueError(f"n must be at least 1, got {n}.")
+    if not texts:
+        return 0.0
+    return float(np.mean([seq_rep_n(text, n=n) >= threshold for text in texts]))
+
+
+def reference_perplexity(
+    model: transformers.PreTrainedModel,
+    tokenizer: transformers.PreTrainedTokenizerBase,
+    texts: abc.Sequence[str],
+    *,
+    batch_size: int = 16,
+) -> np.ndarray:
+    """Unconditional per-text perplexity under a generic causal LM.
+
+    Each non-empty text is scored as ``[BOS, *text_tokens]`` with NLL averaged
+    over ``text_tokens`` only. Sequences are right-padded with the tokenizer's
+    pad ID (falling back to EOS) and explicit ``position_ids`` so padded
+    positions never enter the NLL or shift real token positions. Long texts
+    are truncated to fit within the model's maximum context including the
+    leading BOS token.
+
+    Args:
+        model: Causal LM in eval mode.
+        tokenizer: Tokenizer matching ``model``.
+        texts: Completion texts to score.
+        batch_size: Non-empty sequences per forward pass.
+
+    Returns:
+        Float64 perplexities of shape ``(len(texts),)``; NaN for empty or
+        whitespace-only texts.
+
+    Raises:
+        ValueError: If ``batch_size`` is not positive, the tokenizer lacks
+            BOS/EOS or pad/EOS IDs, or the model context is smaller than 2.
+    """
+    import torch
+
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be positive, got {batch_size}.")
+    result = np.full(len(texts), np.nan, dtype=np.float64)
+    if not texts:
+        return result
+    bos_id = _bos_id(model, tokenizer)
+    pad_id = _pad_id(tokenizer)
+    max_len = _max_context_length(model)
+    if max_len is not None and max_len < 2:
+        raise ValueError(
+            f"Model max context length must be at least 2, got {max_len}."
+        )
+    max_text_tokens = None if max_len is None else max_len - 1
+
+    scored: list[tuple[int, list[int]]] = []
+    for idx, text in enumerate(texts):
+        if not text.strip():
+            continue
+        token_ids = [
+            int(tok) for tok in tokenizer.encode(text, add_special_tokens=False)
+        ]
+        if max_text_tokens is not None:
+            token_ids = token_ids[:max_text_tokens]
+        if token_ids:
+            scored.append((idx, token_ids))
+
+    device = loading.input_device(model)
+    with torch.inference_mode():
+        for offset in range(0, len(scored), batch_size):
+            chunk = scored[offset : offset + batch_size]
+            seqs = [[bos_id, *toks] for _, toks in chunk]
+            width = max(map(len, seqs))
+            ids = torch.full((len(seqs), width), pad_id, dtype=torch.long)
+            mask = torch.zeros_like(ids)
+            for r, seq in enumerate(seqs):
+                ids[r, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+                mask[r, : len(seq)] = 1
+            logits = model(
+                input_ids=ids.to(device),
+                attention_mask=mask.to(device),
+                position_ids=_position_ids(mask).to(device),
+                use_cache=False,
+            ).logits
+            for r, (orig_idx, toks) in enumerate(chunk):
+                n = len(toks)
+                row_logits = logits[r, :n].to(torch.float32)
+                log_probs = torch.log_softmax(row_logits, dim=-1)
+                targets = torch.tensor(
+                    toks, dtype=torch.long, device=log_probs.device
+                )
+                nll = -log_probs.gather(1, targets[:, None]).double().mean()
+                result[orig_idx] = float(torch.exp(nll))
+    return result
+
+
 def gate_subset(
     items: abc.Sequence[abc.Mapping[str, str]],
     frame_ids: abc.Sequence[str],
@@ -545,6 +711,22 @@ def _median_ppl_ratio(
     return median_ignoring_nan(ratios)
 
 
+def _gate_check(
+    baseline: abc.Mapping[str, Any],
+    condition: abc.Mapping[str, Any],
+) -> tuple[bool, bool | None]:
+    base_gate = baseline.get("gate_accuracy")
+    gate_measurable = bool(
+        base_gate is not None and base_gate >= MIN_BASELINE_GATE_ACCURACY
+    )
+    gate_ok = None
+    if not gate_measurable:
+        gate_ok = False
+    elif condition.get("gate_accuracy") is not None:
+        gate_ok = bool(condition["gate_accuracy"] >= MIN_GATE_RATIO * base_gate)
+    return gate_measurable, gate_ok
+
+
 def fluency_gate(
     baseline: abc.Mapping[str, Any],
     condition: abc.Mapping[str, Any],
@@ -581,15 +763,7 @@ def fluency_gate(
     empty_ok = bool(
         empty_rate <= float(baseline["empty_rate"]) + MAX_EMPTY_RATE_INCREASE
     )
-    base_gate = baseline.get("gate_accuracy")
-    gate_measurable = bool(
-        base_gate is not None and base_gate >= MIN_BASELINE_GATE_ACCURACY
-    )
-    gate_ok = None
-    if not gate_measurable:
-        gate_ok = False
-    elif condition.get("gate_accuracy") is not None:
-        gate_ok = bool(condition["gate_accuracy"] >= MIN_GATE_RATIO * base_gate)
+    gate_measurable, gate_ok = _gate_check(baseline, condition)
     return {
         "median_ppl_ratio": median_ratio,
         "ppl_ok": ppl_ok,
@@ -600,5 +774,58 @@ def fluency_gate(
         "gate_ok": gate_ok,
         "passed": bool(
             ppl_ok and distinct_ok and empty_ok and gate_ok is not False
+        ),
+    }
+
+
+def degradation_gate(
+    baseline: abc.Mapping[str, Any],
+    condition: abc.Mapping[str, Any],
+) -> dict[str, Any]:
+    """Applies the S10 degradation-only gate to one condition vs baseline.
+
+    A condition passes only if all criteria hold: median per-prompt ratio of
+    reference-model perplexity (condition over baseline, paired by prompt;
+    empty condition completion against finite baseline counts as ``+inf``) is
+    at most ``MAX_PPL_RATIO``; degenerate-repetition rate is at most baseline
+    plus ``MAX_DEGENERATE_RATE_INCREASE``; empty rate is at most baseline plus
+    ``MAX_EMPTY_RATE_INCREASE``; and comprehension gate accuracy is at least
+    ``MIN_GATE_RATIO`` of baseline when measurable (``None`` when measurable
+    but not measured).
+
+    Args:
+        baseline: Mapping with per-prompt ``ref_ppl``, ``degenerate_rate``,
+            ``empty_rate``, and ``gate_accuracy`` (or ``None``).
+        condition: Same keys for the intervention condition, paired by prompt
+            with ``baseline``.
+
+    Returns:
+        Mapping with ``median_ref_ppl_ratio``, ``ref_ppl_ok``,
+        ``degenerate_rate``, ``degenerate_ok``, ``empty_rate``, ``empty_ok``,
+        ``gate_measurable``, ``gate_ok``, and ``passed``.
+    """
+    median_ratio = _median_ppl_ratio(baseline["ref_ppl"], condition["ref_ppl"])
+    ref_ppl_ok = bool(median_ratio <= MAX_PPL_RATIO)
+    deg_rate = float(condition["degenerate_rate"])
+    degenerate_ok = bool(
+        deg_rate
+        <= float(baseline["degenerate_rate"]) + MAX_DEGENERATE_RATE_INCREASE
+    )
+    empty_rate = float(condition["empty_rate"])
+    empty_ok = bool(
+        empty_rate <= float(baseline["empty_rate"]) + MAX_EMPTY_RATE_INCREASE
+    )
+    gate_measurable, gate_ok = _gate_check(baseline, condition)
+    return {
+        "median_ref_ppl_ratio": median_ratio,
+        "ref_ppl_ok": ref_ppl_ok,
+        "degenerate_rate": deg_rate,
+        "degenerate_ok": degenerate_ok,
+        "empty_rate": empty_rate,
+        "empty_ok": empty_ok,
+        "gate_measurable": gate_measurable,
+        "gate_ok": gate_ok,
+        "passed": bool(
+            ref_ppl_ok and degenerate_ok and empty_ok and gate_ok is not False
         ),
     }

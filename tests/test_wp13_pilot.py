@@ -460,9 +460,52 @@ def test_recommended_k_max_stops_at_first_failing_level() -> None:
         "fluency": {"passed": True},
     }
 
-    assert wp13_pilot._recommended_k_max(rows) == {
+    assert wp13_pilot.recommended_k_max(rows) == {
         "positive": 1,
         "negative": None,
+    }
+
+
+def test_recommended_k_max_supports_custom_gate_key() -> None:
+    def row(k: float, fluency: bool, degradation: bool) -> dict[str, object]:
+        return {
+            "name": f"fear_k{k:+g}",
+            "k": k,
+            "fluency": {"passed": fluency},
+            "degradation": {"passed": degradation},
+        }
+
+    rows = {
+        r["name"]: r
+        for r in (
+            row(1, False, True),
+            row(2, False, True),
+            row(4, False, False),
+            row(8, False, True),
+            row(-1, False, True),
+            row(-2, False, False),
+        )
+    }
+    rows["baseline"] = {
+        "name": "baseline",
+        "k": None,
+        "fluency": {"passed": True},
+        "degradation": {"passed": True},
+    }
+    rows["random0_k+8"] = {
+        "name": "random0_k+8",
+        "k": 8,
+        "fluency": {"passed": True},
+        "degradation": {"passed": True},
+    }
+
+    assert wp13_pilot.recommended_k_max(rows) == {
+        "positive": None,
+        "negative": None,
+    }
+    assert wp13_pilot.recommended_k_max(rows, gate_key="degradation") == {
+        "positive": 2,
+        "negative": -1,
     }
 
 

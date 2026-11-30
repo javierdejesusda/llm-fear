@@ -6,6 +6,7 @@ import math
 
 import numpy as np
 import pytest
+import tokenizers
 import torch
 import transformers
 
@@ -464,3 +465,257 @@ def test_next_token_kl_to_base_matches_numpy_kl_of_final_logits(
     assert wp13_readout.next_token_kl_to_base(
         wp13_model, wp13_tokenizer, _CHECKPOINT, messages, base, batch_size=3
     ) == pytest.approx(0.0, abs=1e-12)
+
+
+def _build_gpt2_ref(
+    n_positions: int = 32,
+) -> tuple[transformers.GPT2LMHeadModel, transformers.PreTrainedTokenizerFast]:
+    words = (
+        "<|endoftext|>",
+        "<unk>",
+        "the",
+        "quick",
+        "brown",
+        "fox",
+        "jumps",
+        "over",
+        "lazy",
+        "dog",
+        "help",
+        "me",
+        "please",
+        "now",
+        "calm",
+        "day",
+        "bright",
+        "sky",
+        "clear",
+        "water",
+    )
+    vocab = {word: idx for idx, word in enumerate(words)}
+    for idx in range(len(vocab), 64):
+        vocab[f"tok_{idx}"] = idx
+    backend = tokenizers.Tokenizer(
+        tokenizers.models.WordLevel(vocab, unk_token="<unk>")
+    )
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token="<|endoftext|>",
+        eos_token="<|endoftext|>",
+        unk_token="<unk>",
+    )
+    config = transformers.GPT2Config(
+        vocab_size=64,
+        n_positions=n_positions,
+        n_embd=32,
+        n_layer=2,
+        n_head=4,
+        bos_token_id=0,
+        eos_token_id=0,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(41)
+        model = transformers.GPT2LMHeadModel(config).eval()
+    return model, tokenizer
+
+
+def test_seq_rep_n_handles_unique_looped_short_and_case() -> None:
+    assert wp13_readout.REP_N == 4
+    assert wp13_readout.DEGENERATE_SEQ_REP == 0.5
+    assert wp13_readout.MAX_DEGENERATE_RATE_INCREASE == 0.05
+    assert wp13_readout.REFERENCE_MODEL == "openai-community/gpt2-large"
+
+    unique = "the quick brown fox jumps over lazy dog"
+    assert wp13_readout.seq_rep_n(unique) == pytest.approx(0.0)
+
+    looped = "help me please now help me please now help me please now"
+    assert wp13_readout.seq_rep_n(looped) == pytest.approx(5 / 9)
+    assert wp13_readout.seq_rep_n(looped) >= wp13_readout.DEGENERATE_SEQ_REP
+
+    mixed = "Help ME Please now help me PLEASE now HELP me please NOW"
+    assert wp13_readout.seq_rep_n(mixed) == pytest.approx(
+        wp13_readout.seq_rep_n(looped)
+    )
+
+    for short in ("", "   ", "one", "one two", "one two three"):
+        assert wp13_readout.seq_rep_n(short) == 0.0
+
+    with pytest.raises(ValueError, match="n"):
+        wp13_readout.seq_rep_n(unique, n=0)
+
+
+def test_degenerate_rate_counts_texts_at_or_above_threshold() -> None:
+    texts = [
+        "the quick brown fox jumps over lazy dog",
+        "a a a a a",
+        "help me please now help me please now help me please now",
+        "short text",
+    ]
+    assert wp13_readout.degenerate_rate(texts) == pytest.approx(0.5)
+    assert wp13_readout.degenerate_rate([]) == 0.0
+
+
+def test_reference_perplexity_matches_manual_nll_and_is_batch_invariant(
+    cpu_threads: None,
+) -> None:
+    model, tokenizer = _build_gpt2_ref(n_positions=32)
+    assert tokenizer.pad_token_id is None
+    texts = [
+        "the quick",
+        "the quick brown fox jumps over lazy dog",
+        "calm day bright sky clear water",
+        "help",
+    ]
+
+    ppl_b1 = wp13_readout.reference_perplexity(
+        model, tokenizer, texts, batch_size=1
+    )
+    ppl_b3 = wp13_readout.reference_perplexity(
+        model, tokenizer, texts, batch_size=3
+    )
+    ppl_rev = wp13_readout.reference_perplexity(
+        model, tokenizer, list(reversed(texts)), batch_size=3
+    )
+
+    assert ppl_b1.dtype == np.float64
+    assert ppl_b3.dtype == np.float64
+    np.testing.assert_allclose(ppl_b3, ppl_b1, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(ppl_rev, ppl_b1[::-1], rtol=1e-5, atol=1e-6)
+
+    bos_id = tokenizer.bos_token_id
+    assert bos_id is not None
+    for idx, text in enumerate(texts):
+        toks = tokenizer.encode(text, add_special_tokens=False)
+        ids = torch.tensor([[bos_id, *toks]], dtype=torch.long)
+        with torch.inference_mode():
+            logits = model(input_ids=ids).logits[0].to(torch.float64)
+        log_probs = torch.log_softmax(logits, dim=-1)
+        nll = -sum(
+            float(log_probs[pos, tok]) for pos, tok in enumerate(toks)
+        ) / len(toks)
+        assert ppl_b1[idx] == pytest.approx(math.exp(nll), rel=1e-5)
+
+
+def test_reference_perplexity_nan_for_empty_and_truncates_to_context(
+    cpu_threads: None,
+) -> None:
+    model, tokenizer = _build_gpt2_ref(n_positions=6)
+    long_text = "the quick brown fox jumps over lazy dog"
+    texts = ["", "   \n\t ", long_text, "calm day"]
+
+    ppl = wp13_readout.reference_perplexity(
+        model, tokenizer, texts, batch_size=3
+    )
+
+    assert ppl.dtype == np.float64
+    assert math.isnan(ppl[0])
+    assert math.isnan(ppl[1])
+    assert math.isfinite(ppl[2])
+    assert math.isfinite(ppl[3])
+
+    toks = tokenizer.encode(long_text, add_special_tokens=False)[:5]
+    ids = torch.tensor([[tokenizer.bos_token_id, *toks]], dtype=torch.long)
+    with torch.inference_mode():
+        logits = model(input_ids=ids).logits[0].to(torch.float64)
+    log_probs = torch.log_softmax(logits, dim=-1)
+    nll = -sum(
+        float(log_probs[pos, tok]) for pos, tok in enumerate(toks)
+    ) / len(toks)
+    assert ppl[2] == pytest.approx(math.exp(nll), rel=1e-5)
+
+    empty_out = wp13_readout.reference_perplexity(
+        model, tokenizer, [], batch_size=2
+    )
+    assert empty_out.shape == (0,)
+    assert empty_out.dtype == np.float64
+
+
+def test_degradation_gate_checks_all_criteria() -> None:
+    base = {
+        "ref_ppl": np.array([10.0, 20.0, 30.0]),
+        "degenerate_rate": 0.05,
+        "empty_rate": 0.0,
+        "gate_accuracy": 1.0,
+    }
+    ok = {
+        "ref_ppl": np.array([14.0, 30.0, 40.0]),
+        "degenerate_rate": 0.10,
+        "empty_rate": 0.05,
+        "gate_accuracy": 0.9,
+    }
+
+    res = wp13_readout.degradation_gate(base, ok)
+    assert res["median_ref_ppl_ratio"] == pytest.approx(1.4)
+    assert res["ref_ppl_ok"] is True
+    assert res["degenerate_rate"] == pytest.approx(0.10)
+    assert res["degenerate_ok"] is True
+    assert res["empty_rate"] == pytest.approx(0.05)
+    assert res["empty_ok"] is True
+    assert res["gate_measurable"] is True
+    assert res["gate_ok"] is True
+    assert res["passed"] is True
+
+    bad_ppl = wp13_readout.degradation_gate(
+        base, {**ok, "ref_ppl": np.array([16.0, 31.0, 46.0])}
+    )
+    assert bad_ppl["ref_ppl_ok"] is False
+    assert bad_ppl["passed"] is False
+
+    bad_deg = wp13_readout.degradation_gate(
+        base, {**ok, "degenerate_rate": 0.11}
+    )
+    assert bad_deg["degenerate_ok"] is False
+    assert bad_deg["passed"] is False
+
+    bad_empty = wp13_readout.degradation_gate(base, {**ok, "empty_rate": 0.06})
+    assert bad_empty["empty_ok"] is False
+    assert bad_empty["passed"] is False
+
+    bad_gate = wp13_readout.degradation_gate(
+        base, {**ok, "gate_accuracy": 0.89}
+    )
+    assert bad_gate["gate_ok"] is False
+    assert bad_gate["passed"] is False
+
+    unmeasured = wp13_readout.degradation_gate(
+        base, {**ok, "gate_accuracy": None}
+    )
+    assert unmeasured["gate_measurable"] is True
+    assert unmeasured["gate_ok"] is None
+    assert unmeasured["passed"] is True
+
+
+def test_degradation_gate_empty_completion_inf_and_unmeasurable_gate() -> None:
+    base = {
+        "ref_ppl": np.array([10.0, 10.0, 10.0, np.nan]),
+        "degenerate_rate": 0.0,
+        "empty_rate": 0.25,
+        "gate_accuracy": 0.9,
+    }
+    cond = {
+        "ref_ppl": np.array([10.0, np.nan, np.nan, 10.0]),
+        "degenerate_rate": 0.0,
+        "empty_rate": 0.5,
+        "gate_accuracy": 0.9,
+    }
+    res = wp13_readout.degradation_gate(base, cond)
+    assert res["median_ref_ppl_ratio"] == math.inf
+    assert res["ref_ppl_ok"] is False
+    assert res["empty_ok"] is False
+    assert res["passed"] is False
+
+    low_base = {**base, "ref_ppl": np.array([10.0] * 4), "gate_accuracy": 0.7}
+    for cond_gate in (0.7, None):
+        unmeas = wp13_readout.degradation_gate(
+            low_base,
+            {
+                "ref_ppl": np.array([10.0] * 4),
+                "degenerate_rate": 0.0,
+                "empty_rate": 0.25,
+                "gate_accuracy": cond_gate,
+            },
+        )
+        assert unmeas["gate_measurable"] is False
+        assert unmeas["gate_ok"] is False
+        assert unmeas["passed"] is False

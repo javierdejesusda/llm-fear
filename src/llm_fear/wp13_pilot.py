@@ -351,9 +351,24 @@ def _run_condition(
     )
 
 
-def _recommended_k_max(
+def recommended_k_max(
     results: abc.Mapping[str, dict[str, Any]],
+    gate_key: str = "fluency",
 ) -> dict[str, float | None]:
+    """Selects the largest monotone passing steering level per sign.
+
+    Considers ``fear_k*`` conditions ordered by ``abs(k)`` per sign and stops
+    at the first level whose ``row[gate_key]["passed"]`` is false.
+
+    Args:
+        results: Condition summary rows keyed by condition name.
+        gate_key: Key within each condition row holding a gate dictionary with
+            a boolean ``passed`` field.
+
+    Returns:
+        Mapping with ``positive`` and ``negative`` recommended ``k`` values, or
+        ``None`` when the smallest level of a sign fails or is absent.
+    """
     levels: dict[str, list[tuple[float, float, bool]]] = {
         "positive": [],
         "negative": [],
@@ -363,7 +378,7 @@ def _recommended_k_max(
         if k is None or not row["name"].startswith("fear_k"):
             continue
         sign = "positive" if k > 0 else "negative"
-        levels[sign].append((abs(k), k, bool(row["fluency"]["passed"])))
+        levels[sign].append((abs(k), k, bool(row[gate_key]["passed"])))
     best: dict[str, float | None] = {}
     for sign, rows in levels.items():
         best[sign] = None
@@ -468,7 +483,7 @@ def _finalize(
         "gate_measurable": base_meta["fluency"]["gate_measurable"],
         "precondition": precondition,
         "conditions": rows,
-        "recommended_k_max": _recommended_k_max(rows),
+        "recommended_k_max": recommended_k_max(rows),
         "throughput": {
             "forward_prompts_per_second": pilot_capture._prompts_per_second(
                 base_meta["n_forced_choice_prompts"],
