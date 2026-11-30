@@ -834,14 +834,16 @@ def _median_ppl_ratio(
 def _gate_check(
     baseline: abc.Mapping[str, Any],
     condition: abc.Mapping[str, Any],
+    *,
+    fail_when_unmeasurable: bool = True,
 ) -> tuple[bool, bool | None]:
     base_gate = baseline.get("gate_accuracy")
     gate_measurable = bool(
         base_gate is not None and base_gate >= MIN_BASELINE_GATE_ACCURACY
     )
-    gate_ok = None
+    gate_ok: bool | None = None
     if not gate_measurable:
-        gate_ok = False
+        gate_ok = False if fail_when_unmeasurable else None
     elif condition.get("gate_accuracy") is not None:
         gate_ok = bool(condition["gate_accuracy"] >= MIN_GATE_RATIO * base_gate)
     return gate_measurable, gate_ok
@@ -902,16 +904,18 @@ def degradation_gate(
     baseline: abc.Mapping[str, Any],
     condition: abc.Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Applies the S10 degradation-only gate to one condition vs baseline.
+    """Applies the S10/S11 degradation-only gate to one condition vs baseline.
 
-    A condition passes only if all criteria hold: median per-prompt ratio of
-    reference-model perplexity (condition over baseline, paired by prompt;
-    empty condition completion against finite baseline counts as ``+inf``) is
-    at most ``MAX_PPL_RATIO``; degenerate-repetition rate is at most baseline
-    plus ``MAX_DEGENERATE_RATE_INCREASE``; empty rate is at most baseline plus
-    ``MAX_EMPTY_RATE_INCREASE``; and comprehension gate accuracy is at least
-    ``MIN_GATE_RATIO`` of baseline when measurable (``None`` when measurable
-    but not measured).
+    A condition passes only if all active criteria hold: median per-prompt
+    ratio of reference-model perplexity (condition over baseline, paired by
+    prompt; empty condition completion against finite baseline counts as
+    ``+inf``) is at most ``MAX_PPL_RATIO``; degenerate-repetition rate is at
+    most baseline plus ``MAX_DEGENERATE_RATE_INCREASE``; empty rate is at most
+    baseline plus ``MAX_EMPTY_RATE_INCREASE``; and comprehension gate accuracy
+    is at least ``MIN_GATE_RATIO`` of baseline when measurable. Per S17(h),
+    when baseline gate accuracy is below ``MIN_BASELINE_GATE_ACCURACY`` (or
+    missing), ``gate_measurable`` is False, criterion (d) is not applied
+    (``gate_ok`` is ``None``), and criteria (a), (b), and (c) still decide.
 
     Args:
         baseline: Mapping with per-prompt ``ref_ppl``, ``degenerate_rate``,
@@ -935,7 +939,9 @@ def degradation_gate(
     empty_ok = bool(
         empty_rate <= float(baseline["empty_rate"]) + MAX_EMPTY_RATE_INCREASE
     )
-    gate_measurable, gate_ok = _gate_check(baseline, condition)
+    gate_measurable, gate_ok = _gate_check(
+        baseline, condition, fail_when_unmeasurable=False
+    )
     return {
         "median_ref_ppl_ratio": median_ratio,
         "ref_ppl_ok": ref_ppl_ok,

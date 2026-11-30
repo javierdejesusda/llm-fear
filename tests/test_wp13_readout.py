@@ -706,19 +706,63 @@ def test_degradation_gate_empty_completion_inf_and_unmeasurable_gate() -> None:
     assert res["passed"] is False
 
     low_base = {**base, "ref_ppl": np.array([10.0] * 4), "gate_accuracy": 0.7}
-    for cond_gate in (0.7, None):
-        unmeas = wp13_readout.degradation_gate(
-            low_base,
-            {
-                "ref_ppl": np.array([10.0] * 4),
-                "degenerate_rate": 0.0,
-                "empty_rate": 0.25,
-                "gate_accuracy": cond_gate,
-            },
-        )
-        assert unmeas["gate_measurable"] is False
-        assert unmeas["gate_ok"] is False
-        assert unmeas["passed"] is False
+    for base_variant in (low_base, {**low_base, "gate_accuracy": None}):
+        for cond_gate in (0.7, 0.2, None):
+            unmeas = wp13_readout.degradation_gate(
+                base_variant,
+                {
+                    "ref_ppl": np.array([10.0] * 4),
+                    "degenerate_rate": 0.0,
+                    "empty_rate": 0.25,
+                    "gate_accuracy": cond_gate,
+                },
+            )
+            assert unmeas["gate_measurable"] is False
+            assert unmeas["gate_ok"] is None
+            assert unmeas["passed"] is True
+
+    # Under an unmeasurable gate, criteria (a), (b), and (c) still decide.
+    unmeas_bad_ppl = wp13_readout.degradation_gate(
+        low_base,
+        {
+            "ref_ppl": np.array([20.0] * 4),
+            "degenerate_rate": 0.0,
+            "empty_rate": 0.25,
+            "gate_accuracy": 0.7,
+        },
+    )
+    assert unmeas_bad_ppl["gate_measurable"] is False
+    assert unmeas_bad_ppl["gate_ok"] is None
+    assert unmeas_bad_ppl["ref_ppl_ok"] is False
+    assert unmeas_bad_ppl["passed"] is False
+
+    unmeas_bad_deg = wp13_readout.degradation_gate(
+        low_base,
+        {
+            "ref_ppl": np.array([10.0] * 4),
+            "degenerate_rate": 0.2,
+            "empty_rate": 0.25,
+            "gate_accuracy": 0.7,
+        },
+    )
+    assert unmeas_bad_deg["gate_measurable"] is False
+    assert unmeas_bad_deg["gate_ok"] is None
+    assert unmeas_bad_deg["degenerate_ok"] is False
+    assert unmeas_bad_deg["passed"] is False
+
+    unmeas_bad_empty = wp13_readout.degradation_gate(
+        low_base,
+        {
+            "ref_ppl": np.array([10.0] * 4),
+            "degenerate_rate": 0.0,
+            "empty_rate": 0.4,
+            "gate_accuracy": 0.7,
+        },
+    )
+    assert unmeas_bad_empty["gate_measurable"] is False
+    assert unmeas_bad_empty["gate_ok"] is None
+    assert unmeas_bad_empty["empty_ok"] is False
+    assert unmeas_bad_empty["passed"] is False
 
 
 def test_token_seq_rep_n_matches_welleck_definition() -> None:
