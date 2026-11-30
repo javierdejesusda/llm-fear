@@ -58,6 +58,7 @@ from llm_fear import (
 DEFAULT_STAGE1_ROOT = pathlib.Path("data/wp13/stage1")
 DEFAULT_ANALYSIS_OUT_DIR = pathlib.Path("data/wp13/stage1/analysis")
 DEFAULT_STAGE1_MODELS: tuple[str, ...] = ("qwen3-8b", "qwen3-4b")
+DEFAULT_FRAME_SPLIT = pathlib.Path("data/wp13/frame_split.json")
 DEFAULT_N_FLIPS = 10_000
 DEFAULT_ALPHA = 0.05
 ANALYSIS_SEED_SPAWN_KEY: tuple[int, ...] = (5,)
@@ -289,7 +290,6 @@ def _kl_max_benchmark(
     return {
         "n": int(arr.size),
         "within_tolerance": int(within_tol),
-        "all_used": sign_entries == set(kl_names),
         "mean": float(arr.mean()),
         "median": float(np.median(arr)),
         "p95": float(np.percentile(arr, 95)),
@@ -712,6 +712,31 @@ def _evaluate_measure_suite(
     return mirror, four_cell, half
 
 
+def _passes_existing_tests(entry: abc.Mapping[str, Any]) -> bool:
+    """Whether a tested entry passes every test that exists for it.
+
+    A ``None`` ``passed_vs_random`` means no random benchmark exists for the
+    test (generation grids have no ``ro_ablate*`` ablations), never that it
+    failed; the Holm sign-flip result then decides alone.
+    """
+    if entry.get("status") != "tested":
+        return False
+    passed_vs_random = entry.get("passed_vs_random")
+    if passed_vs_random is None:
+        return bool(entry.get("holm_passed"))
+    return bool(passed_vs_random)
+
+
+def _any_generation_effect(suite: abc.Mapping[str, Any] | None) -> bool:
+    if suite is None:
+        return False
+    return any(
+        _passes_existing_tests(entry)
+        for group_key in ("primary_mirror", "four_cell_mean")
+        for entry in suite[group_key].values()
+    )
+
+
 def map_allowed_reading(
     primary: abc.Mapping[str, abc.Mapping[str, Any]],
     *,
@@ -746,33 +771,12 @@ def map_allowed_reading(
         for k in required
     )
 
-    any_judge_vs_random = False
-    if judge_suite is not None:
-        for group_key in ("primary_mirror", "four_cell_mean"):
-            for entry in judge_suite[group_key].values():
-                if entry.get("status") == "tested" and bool(
-                    entry.get("passed_vs_random")
-                ):
-                    any_judge_vs_random = True
-
-    lexicon_fear_increased = False
-    any_lexicon_vs_random = False
-    if lexicon_suite is not None:
-        for group_key in ("primary_mirror", "four_cell_mean"):
-            for entry in lexicon_suite[group_key].values():
-                if entry.get("status") == "tested" and bool(
-                    entry.get("passed_vs_random")
-                ):
-                    any_lexicon_vs_random = True
-        a2p_lex = lexicon_suite["primary_mirror"]["A2+"]
-        fc_pos_lex = lexicon_suite["four_cell_mean"]["positive"]
-        lexicon_fear_increased = (
-            a2p_lex.get("status") == "tested"
-            and bool(a2p_lex.get("passed_vs_random"))
-        ) or (
-            fc_pos_lex.get("status") == "tested"
-            and bool(fc_pos_lex.get("passed_vs_random"))
-        )
+    any_judge_vs_random = _any_generation_effect(judge_suite)
+    any_lexicon_vs_random = _any_generation_effect(lexicon_suite)
+    lexicon_fear_increased = lexicon_suite is not None and (
+        _passes_existing_tests(lexicon_suite["primary_mirror"]["A2+"])
+        or _passes_existing_tests(lexicon_suite["four_cell_mean"]["positive"])
+    )
 
     if all_vs_controls:
         code = "causal_specific"
@@ -979,7 +983,6 @@ def _kl_tolerance_summary(
                 for entry in entries
                 if bool(entry.get("within_tolerance", False))
             ),
-            "all_used": len(entries) == n_expected,
         }
     return out
 
@@ -1239,10 +1242,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--frame-split",
         type=pathlib.Path,
-        default=None,
+        default=DEFAULT_FRAME_SPLIT,
         help=(
-            "Optional S5 frame_split.json; when given, the analyzed frames "
-            "must equal its test frames."
+            "S5 frame_split.json; the analyzed frames must equal its test "
+            f"frames (default: {DEFAULT_FRAME_SPLIT.as_posix()})."
         ),
     )
     return parser
@@ -1266,6 +1269,8 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         parser.error("--alpha must lie strictly between 0 and 1.")
     if args.out is not None and args.stage1_dir is None:
         parser.error("--out can only be used together with --stage1-dir.")
+    if not args.frame_split.is_file():
+        parser.error(f"missing frame split: {args.frame_split}")
 
     if args.stage1_dir is not None:
         jobs: list[tuple[pathlib.Path, pathlib.Path]] = [

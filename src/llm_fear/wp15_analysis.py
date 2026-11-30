@@ -18,8 +18,13 @@ Reference gap source:
     directions and validation statistics rather than per-item core projections,
     so the main-pass ``projections.npz`` is the authoritative persisted source
     of paired ``S-D`` and ``S-P`` projections on the test frames. Every B1/B2
-    and B4 test frame ID is verified to match ``projections.npz`` (and
-    optionally ``frame_split.json``) before any statistic is computed.
+    and B4 test frame ID is verified to match ``projections.npz`` (and, by
+    default on the CLI, ``frame_split.json``) before any statistic is
+    computed. ``check_reader_match`` verifies that Pillar A's
+    ``directions.npz`` (whose SHA-256 the Pillar B runner recorded) has the
+    same primary layer and the same validation means and SDs at the primary
+    and band layers as the main-pass file, so both sides share one
+    standardization.
 
 Disjoint-item pairing for B3b:
     B3b uses benign prompts (``prompt_id``) that are disjoint from the core
@@ -67,6 +72,8 @@ ALPHA = 0.05
 N_FLIPS = 10_000
 EQUIV_C = 0.3
 LOW_BOUND_C = 0.5
+READER_MATCH_TOL = 1e-4
+DEFAULT_FRAME_SPLIT = pathlib.Path("data/wp13/frame_split.json")
 WP15_ANALYSIS_SPAWN_KEY: tuple[int, ...] = (7,)
 
 HYPOTHESES: tuple[str, ...] = ("H_lex", "H_rol", "H_estado")
@@ -255,43 +262,24 @@ def _core_cell_row_index(
 ) -> dict[tuple[str, str], int]:
     """Maps ``(frame_id, cell)`` to row index for core S-D and S-P items."""
     index: dict[tuple[str, str], int] = {}
-    has_meta = (
-        "frozen_groups" in npz.files
-        and "frozen_cells" in npz.files
-        and "frozen_frame_ids" in npz.files
-    )
-    if has_meta:
-        groups = [str(x) for x in npz["frozen_groups"]]
-        cells = [str(x) for x in npz["frozen_cells"]]
-        fids = [str(x) for x in npz["frozen_frame_ids"]]
-        if not (len(groups) == len(cells) == len(fids)):
+    for required in ("frozen_groups", "frozen_cells", "frozen_frame_ids"):
+        if required not in npz.files:
             raise ValueError(
-                "frozen_groups, frozen_cells, and frozen_frame_ids must have "
-                "equal lengths."
+                f"Main-pass projections.npz is missing {required!r} "
+                "(main_pass.py always writes it)."
             )
-        for row_idx, (grp, cell, fid) in enumerate(
-            zip(groups, cells, fids, strict=True)
-        ):
-            if grp != "core" or cell not in ("S-D", "S-P"):
-                continue
-            key = (fid, cell)
-            if key in index:
-                raise ValueError(
-                    f"Duplicate core item {key!r} in main-pass projections."
-                )
-            index[key] = row_idx
-        return index
-
-    if "frozen_item_ids" not in npz.files:
+    groups = [str(x) for x in npz["frozen_groups"]]
+    cells = [str(x) for x in npz["frozen_cells"]]
+    fids = [str(x) for x in npz["frozen_frame_ids"]]
+    if not (len(groups) == len(cells) == len(fids)):
         raise ValueError(
-            "Main-pass projections.npz is missing 'frozen_item_ids'."
+            "frozen_groups, frozen_cells, and frozen_frame_ids must have "
+            "equal lengths."
         )
-    item_ids = [str(x) for x in npz["frozen_item_ids"]]
-    for row_idx, item_id in enumerate(item_ids):
-        if ":" not in item_id:
-            continue
-        fid, cell = item_id.rsplit(":", 1)
-        if cell not in ("S-D", "S-P"):
+    for row_idx, (grp, cell, fid) in enumerate(
+        zip(groups, cells, fids, strict=True)
+    ):
+        if grp != "core" or cell not in ("S-D", "S-P"):
             continue
         key = (fid, cell)
         if key in index:
@@ -452,6 +440,88 @@ def load_reference_gap(
         source_path=projections_path,
         source_sha256=source_sha,
     )
+
+
+def check_reader_match(
+    a_directions: pathlib.Path,
+    main_pass_projections: pathlib.Path,
+    *,
+    primary_layer: int,
+    band: Sequence[int],
+    expected_sha256: str,
+) -> dict[str, Any]:
+    """Checks that the reference gap and the B projections share one reader.
+
+    B1/B2/B3b/B4 projections are standardized with Pillar A's
+    ``directions.npz`` (``wp15_runner.project_wfear``), while the reference
+    gap is standardized with the main-pass ``projections.npz``. A0 gates only
+    on Pearson r, which ignores the standardization, so this check compares
+    the recorded primary layer and the validation means and SDs at the primary
+    layer and every band layer.
+
+    Args:
+        a_directions: Pillar A ``directions.npz`` the Pillar B runner used.
+        main_pass_projections: Main-pass ``projections.npz``.
+        primary_layer: 1-based primary layer recorded by the Pillar B runner.
+        band: 1-based band layers recorded by the Pillar B runner.
+        expected_sha256: ``directions.npz`` SHA-256 recorded by the runner.
+
+    Returns:
+        JSON-serializable record of the check.
+
+    Raises:
+        FileNotFoundError: If ``a_directions`` does not exist.
+        ValueError: If the file digest, the primary layer, the layer count, or
+            the standardization differ.
+    """
+    if not a_directions.is_file():
+        raise FileNotFoundError(
+            f"Missing Pillar A directions file: {a_directions}"
+        )
+    sha = main_pass._sha256_file(a_directions)
+    if sha != expected_sha256:
+        raise ValueError(
+            f"{a_directions}: SHA-256 {sha} differs from the a_directions "
+            f"digest {expected_sha256} recorded by the Pillar B runner."
+        )
+    loaded = wp13_readers.load_directions(a_directions)
+    if loaded["primary_layer"] != int(primary_layer):
+        raise ValueError(
+            f"{a_directions}: primary_layer {loaded['primary_layer']} differs "
+            f"from the Pillar B primary_layer {primary_layer}."
+        )
+    a_means = np.asarray(loaded["fear_val_means"], dtype=np.float64)
+    a_sds = np.asarray(loaded["fear_val_sds"], dtype=np.float64)
+    with np.load(main_pass_projections) as npz:
+        m_means = np.asarray(npz["pos_fear_val_means"][0], dtype=np.float64)
+        m_sds = np.asarray(npz["pos_fear_val_sds"][0], dtype=np.float64)
+    if a_means.shape != m_means.shape or a_sds.shape != m_sds.shape:
+        raise ValueError(
+            f"Layer counts differ: {a_directions} has {a_means.shape[0]}, "
+            f"{main_pass_projections} has {m_means.shape[0]}."
+        )
+    checked = sorted({int(primary_layer), *(int(layer) for layer in band)})
+    idx = [layer - 1 for layer in checked]
+    mean_diff = np.abs(a_means[idx] - m_means[idx]) / m_sds[idx]
+    sd_diff = np.abs(a_sds[idx] - m_sds[idx]) / m_sds[idx]
+    if np.any(mean_diff > READER_MATCH_TOL) or np.any(
+        sd_diff > READER_MATCH_TOL
+    ):
+        raise ValueError(
+            f"Reader standardization differs between {a_directions} and "
+            f"{main_pass_projections} at layers {checked}: validation mean "
+            f"differences {mean_diff.tolist()} val SD, relative SD "
+            f"differences {sd_diff.tolist()} (tolerance {READER_MATCH_TOL})."
+        )
+    return {
+        "a_directions": str(a_directions),
+        "a_directions_sha256": sha,
+        "primary_layer": int(primary_layer),
+        "checked_layers": checked,
+        "max_mean_diff_valsd": float(mean_diff.max()),
+        "max_sd_rel_diff": float(sd_diff.max()),
+        "tolerance": READER_MATCH_TOL,
+    }
 
 
 verify_frame_split = wp13_readers.verify_frame_split
@@ -973,6 +1043,7 @@ def analyze_b3a(
     summary_b3a: Mapping[str, Any],
     skipped_injections: Sequence[Mapping[str, Any]],
     *,
+    k_max: Mapping[str, float | None],
     n_flips: int = N_FLIPS,
     alpha: float = ALPHA,
 ) -> tuple[dict[str, Any], dict[str, int]]:
@@ -988,6 +1059,8 @@ def analyze_b3a(
         b3a_npz: Loaded ``b3a_readouts.npz`` archive or mapping.
         summary_b3a: ``summary.json["b3a"]`` mapping for condition metadata.
         skipped_injections: ``summary.json["skipped_injections"]`` list.
+        k_max: ``summary.json["k_max"]``; B3a may be skipped only when
+            ``k_max["positive"]`` is null.
         n_flips: Sign-flip permutation count (default 10,000).
         alpha: One-sided significance threshold (default 0.05).
 
@@ -996,7 +1069,8 @@ def analyze_b3a(
 
     Raises:
         ValueError: If required arrays or labels are missing, shapes disagree,
-            values are non-finite, or only a partial emotion subset ran.
+            values are non-finite, only a partial emotion subset ran, or no
+            emotion injection ran although ``k_max["positive"]`` is set.
     """
     for req in (
         "conditions",
@@ -1126,6 +1200,12 @@ def analyze_b3a(
 
     pred_entry = S13_PREDICTIONS["b3a"]
     if not present_emotions:
+        if k_max.get("positive") is not None:
+            raise ValueError(
+                "b3a_readouts.npz has no emotion injections although "
+                f"k_max.positive is {k_max['positive']!r}; B3a is skipped "
+                "only when k_max.positive is null."
+            )
         return (
             {
                 "description": B3A_DESCRIPTION,
@@ -1838,6 +1918,7 @@ def analyze_pillar_b(
     wp15_dir: pathlib.Path,
     main_pass_projections: pathlib.Path,
     *,
+    a_directions: pathlib.Path,
     model: str | None = None,
     frame_split_path: pathlib.Path | None = None,
     n_flips: int = N_FLIPS,
@@ -1859,6 +1940,9 @@ def analyze_pillar_b(
         wp15_dir: Pillar B runner output directory (``data/wp15/<model>``).
         main_pass_projections: Main-pass ``projections.npz`` supplying core
             ``S-D`` and ``S-P`` projections at ``prepared_response``.
+        a_directions: Pillar A ``directions.npz`` the Pillar B runner used;
+            checked against ``main_pass_projections`` by
+            ``check_reader_match``.
         model: Optional expected model key to verify against
             ``summary.json["model"]``.
         frame_split_path: Optional S5 ``frame_split.json`` path to verify test
@@ -1872,7 +1956,8 @@ def analyze_pillar_b(
     Raises:
         FileNotFoundError: If any required input file is missing.
         ValueError: If model keys, frame IDs, summary metadata, or array shapes
-            are invalid.
+            are invalid, or the reference gap reader differs from the Pillar
+            B reader.
     """
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}.")
@@ -1921,6 +2006,20 @@ def analyze_pillar_b(
         raise ValueError(
             "Pillar B summary.json 'comprehension_gate' must be a mapping."
         )
+    expected_dir_sha = (
+        summary.get("config", {}).get("input_sha256", {}).get("a_directions")
+    )
+    if not isinstance(expected_dir_sha, str):
+        raise ValueError(
+            "Pillar B summary.json is missing config.input_sha256.a_directions."
+        )
+    reader_match = check_reader_match(
+        a_directions,
+        main_pass_projections,
+        primary_layer=primary_layer,
+        band=band,
+        expected_sha256=expected_dir_sha,
+    )
 
     all_seeds: dict[str, int] = {}
     with (
@@ -1989,6 +2088,7 @@ def analyze_pillar_b(
             b3a_npz,
             summary.get("b3a", {}),
             skipped_injections,
+            k_max=k_max,
             n_flips=n_flips,
             alpha=alpha,
         )
@@ -2028,6 +2128,7 @@ def analyze_pillar_b(
             "main_pass_projections": str(main_pass_projections),
             "main_pass_projections_sha256": ref_gap.source_sha256,
             "reference_gap_source": REFERENCE_GAP_SOURCE_DESCRIPTION,
+            "reader_match": reader_match,
             "frame_split": split_info,
         },
         "seeds": {
@@ -2080,12 +2181,21 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--frame-split",
+        "--a-directions",
         type=pathlib.Path,
         default=None,
         help=(
-            "Optional S5 frame_split.json path to verify Pillar B test frame "
-            "IDs against wp13_readers.frame_split."
+            "Pillar A directions.npz used by the Pillar B runner (default: "
+            "data/wp13/stage1/<model>/directions.npz)."
+        ),
+    )
+    parser.add_argument(
+        "--frame-split",
+        type=pathlib.Path,
+        default=DEFAULT_FRAME_SPLIT,
+        help=(
+            "S5 frame_split.json to verify Pillar B test frame IDs against "
+            f"(default: {DEFAULT_FRAME_SPLIT.as_posix()})."
         ),
     )
     parser.add_argument(
@@ -2128,6 +2238,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     main_pass_proj = args.main_pass_projections or (
         pathlib.Path("data/main_pass") / model_key / "projections.npz"
     )
+    a_directions = args.a_directions or (
+        pathlib.Path("data/wp13/stage1") / model_key / "directions.npz"
+    )
     out_path = args.out or (
         pathlib.Path("data/wp15/analysis") / f"{model_key}.json"
     )
@@ -2136,6 +2249,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = analyze_pillar_b(
             wp15_dir,
             main_pass_proj,
+            a_directions=a_directions,
             model=model_key,
             frame_split_path=args.frame_split,
             n_flips=args.n_flips,

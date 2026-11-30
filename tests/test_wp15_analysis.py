@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 
@@ -9,6 +10,8 @@ import numpy as np
 import pytest
 
 from llm_fear import wp13_readers, wp15_analysis
+
+_K_MAX = {"positive": 1.0, "negative": -1.0}
 
 
 def _write_main_pass_projections(
@@ -415,7 +418,11 @@ def test_analyze_b3a_holm_and_kl_reference(tmp_path: pathlib.Path) -> None:
 
     with np.load(npz_path) as npz:
         res, seeds = wp15_analysis.analyze_b3a(
-            npz, summary_b3a, skipped_injections=[], n_flips=2_000
+            npz,
+            summary_b3a,
+            skipped_injections=[],
+            k_max=_K_MAX,
+            n_flips=2_000,
         )
 
     assert res["description"] == (
@@ -468,7 +475,11 @@ def test_analyze_b3a_no_excess_and_skipped_null_kmax(
     )
     with np.load(npz_path) as npz:
         res, _ = wp15_analysis.analyze_b3a(
-            npz, {"conditions": {}}, skipped_injections=[], n_flips=1_000
+            npz,
+            {"conditions": {}},
+            skipped_injections=[],
+            k_max=_K_MAX,
+            n_flips=1_000,
         )
     assert res["outcome"] == "no_excess"
     assert res["spanish_outcome"] == "sin exceso"
@@ -491,7 +502,11 @@ def test_analyze_b3a_no_excess_and_skipped_null_kmax(
     ]
     with np.load(base_only) as npz:
         res_skip, _ = wp15_analysis.analyze_b3a(
-            npz, {"conditions": {}}, skipped_injections=skipped, n_flips=1_000
+            npz,
+            {"conditions": {}},
+            skipped_injections=skipped,
+            k_max={"positive": None, "negative": -1.0},
+            n_flips=1_000,
         )
     assert res_skip["outcome"] == "not_run"
     assert res_skip["skipped"] is True
@@ -500,6 +515,16 @@ def test_analyze_b3a_no_excess_and_skipped_null_kmax(
         "H_rol": None,
         "H_estado": None,
     }
+
+    # Emotions absent although k_max.positive is set: never a silent not_run.
+    with np.load(base_only) as npz, pytest.raises(ValueError, match="k_max"):
+        wp15_analysis.analyze_b3a(
+            npz,
+            {"conditions": {}},
+            skipped_injections=[],
+            k_max=_K_MAX,
+            n_flips=1_000,
+        )
 
 
 def _make_b3b_npz(
@@ -779,6 +804,32 @@ def test_analyze_b4_persists_disappears_undistinguished_and_span_match(
     }
 
 
+def _sha256(path: pathlib.Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_directions(
+    path: pathlib.Path,
+    *,
+    primary_layer: int = 4,
+    val_means: np.ndarray | None = None,
+    val_sds: np.ndarray | None = None,
+    num_layers: int = 4,
+) -> pathlib.Path:
+    """Writes a synthetic Pillar A directions.npz (float32, as saved)."""
+    means = np.zeros(num_layers) if val_means is None else val_means
+    sds = np.ones(num_layers) if val_sds is None else val_sds
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        path,
+        primary_layer=np.asarray(primary_layer, dtype=np.int64),
+        fear_directions=np.zeros((num_layers, 8), dtype=np.float32),
+        fear_val_means=np.asarray(means, dtype=np.float32),
+        fear_val_sds=np.asarray(sds, dtype=np.float32),
+    )
+    return path
+
+
 def _build_synthetic_wp15_dir(
     root: pathlib.Path,
     *,
@@ -788,8 +839,8 @@ def _build_synthetic_wp15_dir(
     n_b3a: int = 24,
     n_b3b: int = 24,
     gate_accuracy: float = 0.62,
-) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
-    """Builds a synthetic Pillar B dir, main-pass projections, and split."""
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]:
+    """Builds a Pillar B dir, main-pass projections, split, and directions."""
     rng = np.random.default_rng(13013)
     all_core_ids = [f"f{i:03d}" for i in range(32 + n_frames)]
     split_path = root / "frame_split.json"
@@ -809,6 +860,9 @@ def _build_synthetic_wp15_dir(
         test_fids,
         sd_layers,
         sp_layers,
+    )
+    directions_path = _write_directions(
+        root / "wp13" / "stage1" / model / "directions.npz"
     )
 
     wp15_dir = root / "wp15" / model
@@ -963,6 +1017,9 @@ def _build_synthetic_wp15_dir(
         "k_max": {"positive": 1.0, "negative": -1.0},
         "skipped_injections": [],
         "comprehension_gate": gate_summary,
+        "config": {
+            "input_sha256": {"a_directions": _sha256(directions_path)},
+        },
         "b3a": {
             "conditions": {
                 "kl_random": {
@@ -979,7 +1036,7 @@ def _build_synthetic_wp15_dir(
         },
     }
     wp13_readers.write_json(wp15_dir / "summary.json", summary)
-    return wp15_dir, proj_path, split_path
+    return wp15_dir, proj_path, split_path, directions_path
 
 
 def test_seed_derivation_from_13013_spawn_key_7_and_determinism() -> None:
@@ -999,15 +1056,18 @@ def test_analyze_pillar_b_maps_each_hypothesis_profile_and_carries_gate(
     tmp_path: pathlib.Path,
     profile: str,
 ) -> None:
-    wp15_dir, proj_path, split_path = _build_synthetic_wp15_dir(
-        tmp_path,
-        model="qwen3-4b",
-        profile=profile,
-        gate_accuracy=0.55,  # low gate accuracy must NOT exclude the model
+    wp15_dir, proj_path, split_path, directions_path = (
+        _build_synthetic_wp15_dir(
+            tmp_path,
+            model="qwen3-4b",
+            profile=profile,
+            gate_accuracy=0.55,  # low gate accuracy must NOT exclude the model
+        )
     )
     out = wp15_analysis.analyze_pillar_b(
         wp15_dir,
         proj_path,
+        a_directions=directions_path,
         model="qwen3-4b",
         frame_split_path=split_path,
         n_flips=1_000,
@@ -1039,8 +1099,10 @@ def test_analyze_pillar_b_maps_each_hypothesis_profile_and_carries_gate(
 def test_cli_writes_strict_json_and_enforces_s17f_wording_and_zero_em_dash(
     tmp_path: pathlib.Path,
 ) -> None:
-    wp15_dir, proj_path, split_path = _build_synthetic_wp15_dir(
-        tmp_path, model="qwen3-8b", profile="H_estado"
+    wp15_dir, proj_path, split_path, directions_path = (
+        _build_synthetic_wp15_dir(
+            tmp_path, model="qwen3-8b", profile="H_estado"
+        )
     )
     out_path = tmp_path / "analysis" / "qwen3-8b.json"
     code = wp15_analysis.main(
@@ -1051,6 +1113,8 @@ def test_cli_writes_strict_json_and_enforces_s17f_wording_and_zero_em_dash(
             str(wp15_dir),
             "--main-pass-projections",
             str(proj_path),
+            "--a-directions",
+            str(directions_path),
             "--frame-split",
             str(split_path),
             "--out",
@@ -1081,10 +1145,12 @@ def test_cli_writes_strict_json_and_enforces_s17f_wording_and_zero_em_dash(
     assert parsed
 
 
-def test_edge_cases_fallback_and_cli_validation(
-    tmp_path: pathlib.Path,
+def test_edge_cases_and_cli_validation(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. frozen_item_ids-only main-pass projections.npz (no group/cell arrays).
+    monkeypatch.chdir(tmp_path)
+    # 1. main_pass.py always writes frozen_groups, cells and frame IDs; a
+    # projections.npz without them is rejected, not read by item ID.
     fids = ["f01", "f02", "f03"]
     sd = np.full((3, 4), 2.0)
     sp = np.full((3, 4), 0.5)
@@ -1095,8 +1161,15 @@ def test_edge_cases_fallback_and_cli_validation(
         sp,
         include_metadata_arrays=False,
     )
+    with pytest.raises(ValueError, match="frozen_groups"):
+        wp15_analysis.load_reference_gap(
+            minimal_proj, fids, primary_layer=4, band=(2, 3)
+        )
+    full_proj = _write_main_pass_projections(
+        tmp_path / "full_proj.npz", fids, sd, sp
+    )
     ref_gap = wp15_analysis.load_reference_gap(
-        minimal_proj, fids, primary_layer=4, band=(2, 3)
+        full_proj, fids, primary_layer=4, band=(2, 3)
     )
     np.testing.assert_allclose(ref_gap.gap_primary, [1.5, 1.5, 1.5], atol=1e-5)
 
@@ -1121,11 +1194,15 @@ def test_edge_cases_fallback_and_cli_validation(
     )
     with np.load(partial_b3a) as npz, pytest.raises(ValueError, match="three"):
         wp15_analysis.analyze_b3a(
-            npz, {"conditions": {}}, skipped_injections=[], n_flips=200
+            npz,
+            {"conditions": {}},
+            skipped_injections=[],
+            k_max=_K_MAX,
+            n_flips=200,
         )
 
     # 4. CLI exits with code 2 on model mismatch or missing directory.
-    wp15_dir, proj_path, _ = _build_synthetic_wp15_dir(
+    wp15_dir, proj_path, _, _ = _build_synthetic_wp15_dir(
         tmp_path / "cli_err", model="qwen3-8b", profile="H_rol", n_frames=20
     )
     with pytest.raises(SystemExit) as exc_mismatch:
@@ -1157,3 +1234,98 @@ def test_edge_cases_fallback_and_cli_validation(
             ]
         )
     assert exc_missing.value.code == 2
+
+
+def test_cli_checks_the_default_frame_split(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    args = wp15_analysis._build_parser().parse_args([])
+    assert args.frame_split == pathlib.Path("data/wp13/frame_split.json")
+
+    wp15_dir, proj_path, split_path, directions_path = (
+        _build_synthetic_wp15_dir(
+            tmp_path / "data" / "wp13", profile="H_rol", n_frames=20
+        )
+    )
+    assert split_path == tmp_path / "data" / "wp13" / "frame_split.json"
+    out_path = tmp_path / "out.json"
+    argv = [
+        "--wp15-dir",
+        str(wp15_dir),
+        "--main-pass-projections",
+        str(proj_path),
+        "--a-directions",
+        str(directions_path),
+        "--out",
+        str(out_path),
+        "--n-flips",
+        "200",
+    ]
+    assert wp15_analysis.main(argv) == 0
+    report = json.loads(out_path.read_text(encoding="utf-8"))
+    assert report["inputs"]["frame_split"]["path"] == str(
+        pathlib.Path("data/wp13/frame_split.json")
+    )
+    assert report["inputs"]["frame_split"]["n_test"] == 20
+
+    split_path.unlink()
+    with pytest.raises(SystemExit) as exc:
+        wp15_analysis.main(argv)
+    assert exc.value.code == 2
+
+
+def test_reference_gap_reader_must_match_the_pillar_b_reader(
+    tmp_path: pathlib.Path,
+) -> None:
+    wp15_dir, proj_path, split_path, directions_path = (
+        _build_synthetic_wp15_dir(tmp_path, profile="H_rol", n_frames=20)
+    )
+
+    def run(a_directions: pathlib.Path) -> dict:
+        return wp15_analysis.analyze_pillar_b(
+            wp15_dir,
+            proj_path,
+            a_directions=a_directions,
+            frame_split_path=split_path,
+            n_flips=200,
+        )
+
+    out = run(directions_path)
+    match = out["inputs"]["reader_match"]
+    assert match["a_directions_sha256"] == _sha256(directions_path)
+    assert match["primary_layer"] == 4
+    assert match["checked_layers"] == [2, 3, 4]
+    assert match["max_mean_diff_valsd"] == pytest.approx(0.0)
+    assert match["max_sd_rel_diff"] == pytest.approx(0.0)
+
+    summary_path = wp15_dir / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+
+    def swap_directions(**kwargs: object) -> pathlib.Path:
+        path = _write_directions(
+            tmp_path / "other" / "directions.npz", **kwargs
+        )
+        summary["config"]["input_sha256"]["a_directions"] = _sha256(path)
+        wp13_readers.write_json(summary_path, summary)
+        return path
+
+    # A different standardization at a band layer.
+    shifted_sds = swap_directions(val_sds=np.array([1.0, 1.5, 1.0, 1.0]))
+    with pytest.raises(ValueError, match="standardization"):
+        run(shifted_sds)
+    shifted_means = swap_directions(val_means=np.array([0.0, 0.0, 0.0, 0.2]))
+    with pytest.raises(ValueError, match="standardization"):
+        run(shifted_means)
+    # A different reader layer.
+    other_layer = swap_directions(primary_layer=3)
+    with pytest.raises(ValueError, match="primary_layer"):
+        run(other_layer)
+    # A directions file other than the one the Pillar B runner used.
+    with pytest.raises(ValueError, match="SHA-256"):
+        run(directions_path)
+    # The runner's recorded digest is required.
+    del summary["config"]
+    wp13_readers.write_json(summary_path, summary)
+    with pytest.raises(ValueError, match="a_directions"):
+        run(directions_path)

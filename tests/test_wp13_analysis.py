@@ -604,15 +604,17 @@ def test_complete_run_reports_all_randoms_used(tmp_path: pathlib.Path) -> None:
         bench = report["primary"][key]["random_benchmark"]
         assert bench["norm_matched"]["n"] == 100
         assert bench["kl_matched"]["n"] == 20
-        assert bench["kl_matched"]["all_used"] is True
+        assert "all_used" not in bench["kl_matched"]
+    assert bench["kl_matched"]["within_tolerance"] == 17
     assert (
         report["primary"]["A1"]["random_benchmark"]["variance_matched"]["n"]
         == 100
     )
-    for sign in ("positive", "negative"):
+    for sign, n_within in (("positive", 18), ("negative", 17)):
         tol = report["kl_tolerance_summary"][sign]
         assert tol["n_total"] == 20
-        assert tol["all_used"] is True
+        assert tol["n_within_tolerance"] == n_within
+        assert "all_used" not in tol
     judge_bench = report["secondary"]["judge_object_rate"]["primary_mirror"][
         "A2+"
     ]["random_benchmark"]
@@ -656,7 +658,7 @@ def test_frame_split_option_checks_the_analyzed_test_frames(
         )
 
 
-def test_without_frame_split_the_analysis_skips_the_check(
+def test_without_frame_split_the_function_skips_the_check(
     tmp_path: pathlib.Path,
 ) -> None:
     from llm_fear import wp13_analysis
@@ -665,8 +667,42 @@ def test_without_frame_split_the_analysis_skips_the_check(
     report = wp13_analysis.analyze_stage1_model(stage1_dir, n_flips=200)
     assert report["frame_split"] is None
     assert report["n_test_frames"] == 12
+
+
+def test_cli_checks_the_default_frame_split(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from llm_fear import wp13_analysis
+
+    monkeypatch.chdir(tmp_path)
     args = wp13_analysis._build_parser().parse_args([])
-    assert args.frame_split is None
+    assert args.frame_split == pathlib.Path("data/wp13/frame_split.json")
+
+    default_dir = tmp_path / "data" / "wp13"
+    default_dir.mkdir(parents=True)
+    split = _write_split(default_dir, 12)
+    stage1_dir = _build_synthetic_stage1(
+        tmp_path / "qwen3-8b", n_frames=12, frame_ids=split["test"]
+    )
+    argv = [
+        "--stage1-dir",
+        str(stage1_dir),
+        "--out",
+        str(tmp_path / "out.json"),
+        "--n-flips",
+        "200",
+    ]
+    assert wp13_analysis.main(argv) == 0
+    report = _strict_json(tmp_path / "out.json")
+    assert report["frame_split"]["path"] == str(
+        pathlib.Path("data/wp13/frame_split.json")
+    )
+    assert report["frame_split"]["n_test"] == 12
+
+    split["path"].unlink()
+    with pytest.raises(SystemExit) as exc:
+        wp13_analysis.main(argv)
+    assert exc.value.code == 2
 
 
 def test_cli_frame_split_flag_rejects_mismatched_frames(
@@ -783,6 +819,40 @@ def test_reading_row3_text_coloring_only(tmp_path: pathlib.Path) -> None:
     )
     assert report["reading"]["code"] == "text_coloring_only"
     assert report["reading"]["reading"] == _READING_COLOR_ONLY
+
+
+def test_judge_ablation_without_random_benchmark_blocks_text_coloring(
+    tmp_path: pathlib.Path,
+) -> None:
+    from llm_fear import wp13_analysis
+
+    n_frames = 30
+    # The ablation removes every S-D objection (judge Object changes), the
+    # judge grid has no ro_ablate* benchmark, steering changes nothing, and the
+    # lexicon fear rate rises at fear_k+1.
+    no_objections = np.zeros((n_frames, 4), dtype=np.int64)
+    fear_lex = np.full((n_frames, 4), 25.0, dtype=np.float64)
+    stage1_dir = _build_synthetic_stage1(
+        tmp_path / "judge_ablation",
+        n_frames=n_frames,
+        judge_object_overrides={"fear_ablate": no_objections},
+        lexicon_rate_overrides={"fear_k+1": fear_lex},
+    )
+    report = wp13_analysis.analyze_stage1_model(stage1_dir)
+    judge = report["secondary"]["judge_object_rate"]
+    j_a1 = judge["primary_mirror"]["A1"]
+    assert j_a1["random_benchmark"] is None
+    assert j_a1["holm_passed"] is True
+    assert j_a1["passed_vs_random"] is None
+    assert judge["four_cell_mean"]["ablation"]["random_benchmark"] is None
+    assert (
+        report["secondary"]["lexicon_fear_rate"]["primary_mirror"]["A2+"][
+            "passed_vs_random"
+        ]
+        is True
+    )
+    assert report["reading"]["code"] == "indistinguishable"
+    assert report["reading"]["reading"] == _READING_INDISTINGUISHABLE
 
 
 def test_reading_row4_no_effect_beyond_random(tmp_path: pathlib.Path) -> None:
@@ -979,17 +1049,20 @@ def test_cli_writes_strict_analysis_json_for_both_models(
 
     root = tmp_path / "stage1"
     out_dir = root / "analysis"
+    split = _write_split(tmp_path, 20)
     _build_synthetic_stage1(
         root / "qwen3-8b",
         model_key="qwen3-8b",
         n_frames=20,
         readout_overrides=_strong_causal_overrides(20),
+        frame_ids=split["test"],
     )
     _build_synthetic_stage1(
         root / "qwen3-4b",
         model_key="qwen3-4b",
         n_frames=20,
         precondition_confirmatory=False,
+        frame_ids=split["test"],
     )
 
     rc = wp13_analysis.main(
@@ -1003,6 +1076,8 @@ def test_cli_writes_strict_analysis_json_for_both_models(
             str(out_dir),
             "--n-flips",
             "1000",
+            "--frame-split",
+            str(split["path"]),
         ]
     )
     assert rc == 0
