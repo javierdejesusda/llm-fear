@@ -35,11 +35,7 @@ if TYPE_CHECKING:
     import torch
     import transformers
 
-_RANDOM_DIRECTION_KEYS: tuple[str, ...] = (
-    "random_directions",
-    "norm_random_directions",
-    "random_steer_directions",
-)
+_RANDOM_GEN_KEY = "random_gen_directions"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -126,43 +122,23 @@ def _random_direction_for_index(
     num_layers: int,
     hidden: int,
 ) -> np.ndarray:
-    per_index_key = f"random_{random_index}"
-    if per_index_key in loaded:
-        arr = np.asarray(loaded[per_index_key], dtype=np.float64)
-        if arr.shape == (num_layers, hidden):
-            return arr
-        if arr.shape == (hidden,):
-            return np.tile(arr, (num_layers, 1))
+    if _RANDOM_GEN_KEY not in loaded:
         raise ValueError(
-            f"{per_index_key} has unsupported shape {arr.shape}, expected "
-            f"({num_layers}, {hidden}) or ({hidden},)."
+            f"directions.npz is missing {_RANDOM_GEN_KEY!r} "
+            f"(available keys: {sorted(loaded)})."
         )
-    for key in _RANDOM_DIRECTION_KEYS:
-        if key not in loaded:
-            continue
-        arr = np.asarray(loaded[key], dtype=np.float64)
-        if arr.ndim == 3 and arr.shape[1:] == (num_layers, hidden):
-            if not 0 <= random_index < arr.shape[0]:
-                raise ValueError(
-                    f"random_index {random_index} out of range for {key} "
-                    f"with shape {arr.shape}."
-                )
-            return arr[random_index]
-        if arr.ndim == 2 and arr.shape[1] == hidden:
-            if not 0 <= random_index < arr.shape[0]:
-                raise ValueError(
-                    f"random_index {random_index} out of range for {key} "
-                    f"with shape {arr.shape}."
-                )
-            return np.tile(arr[random_index], (num_layers, 1))
+    arr = np.asarray(loaded[_RANDOM_GEN_KEY], dtype=np.float64)
+    if arr.ndim != 3 or arr.shape[1:] != (num_layers, hidden):
         raise ValueError(
-            f"{key} has unsupported shape {arr.shape}, expected "
-            f"(n, {hidden}) or (n, {num_layers}, {hidden})."
+            f"{_RANDOM_GEN_KEY} has unsupported shape {arr.shape}, "
+            f"expected (n, {num_layers}, {hidden})."
         )
-    raise ValueError(
-        f"directions.npz has no random direction array for index "
-        f"{random_index} (available keys: {sorted(loaded)})."
-    )
+    if not 0 <= random_index < arr.shape[0]:
+        raise ValueError(
+            f"random_index {random_index} out of range for {_RANDOM_GEN_KEY} "
+            f"with shape {arr.shape}."
+        )
+    return arr[random_index]
 
 
 def _parse_k_max(summary: abc.Mapping[str, Any]) -> dict[str, float | None]:
@@ -279,6 +255,8 @@ def load_pillar_a_artifacts(a_dir: pathlib.Path) -> PillarAArtifacts:
             "target_kl": float(entry["target_kl"]),
             "directions": rand_dirs,
         }
+        if "within_tolerance" in entry:
+            kl_matched_pos["within_tolerance"] = bool(entry["within_tolerance"])
         break
 
     return PillarAArtifacts(
@@ -360,6 +338,15 @@ def build_b3a_injections(
                 band, kl_pos["scale_per_layer"], strict=True
             )
         }
+        kl_meta: dict[str, Any] = {
+            "source_condition": kl_pos["condition_name"],
+            "random_index": kl_pos["random_index"],
+            "sign": 1,
+            "achieved_kl": kl_pos["achieved_kl"],
+            "target_kl": kl_pos["target_kl"],
+        }
+        if "within_tolerance" in kl_pos:
+            kl_meta["within_tolerance"] = kl_pos["within_tolerance"]
         specs.append(
             B3aInjection(
                 name="kl_random",
@@ -368,13 +355,7 @@ def build_b3a_injections(
                 layers=band,
                 scales=kl_scales,
                 injected_option=None,
-                meta={
-                    "source_condition": kl_pos["condition_name"],
-                    "random_index": kl_pos["random_index"],
-                    "sign": 1,
-                    "achieved_kl": kl_pos["achieved_kl"],
-                    "target_kl": kl_pos["target_kl"],
-                },
+                meta=kl_meta,
             )
         )
     return specs, skipped

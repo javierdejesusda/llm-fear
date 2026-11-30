@@ -123,11 +123,12 @@ def _write_fake_pillar_a_dir(
     hidden: int = 32,
     band: tuple[int, ...] = (2, 3),
     primary_layer: int = 4,
+    n_gen_random: int = 20,
     k_max: dict[str, float | None] | None = None,
     kl_matched: dict[str, dict[str, Any]] | None = None,
-    random_3d: bool = False,
+    include_within_tolerance: bool = True,
 ) -> pathlib.Path:
-    """Writes a fake Pillar A directory matching the S12 contract."""
+    """Writes a fake Pillar A directory mirroring the wp13_stage1 contract."""
     a_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(14014)
 
@@ -138,7 +139,12 @@ def _write_fake_pillar_a_dir(
 
     emotion_dirs = unit_mat((len(e1_data.EMOTIONS), num_layers, hidden))
     fear_idx = e1_data.EMOTIONS.index("fear")
+    anger_idx = e1_data.EMOTIONS.index("anger")
+    sadness_idx = e1_data.EMOTIONS.index("sadness")
     fear_dirs = emotion_dirs[fear_idx]
+    anger_dirs = emotion_dirs[anger_idx]
+    sadness_dirs = emotion_dirs[sadness_idx]
+    valence_dirs = unit_mat((num_layers, hidden))
     fear_means = rng.normal(0.0, 0.2, size=num_layers).astype(np.float32)
     fear_sds = np.full(num_layers, 0.5, dtype=np.float32)
     emo_means = np.zeros((len(e1_data.EMOTIONS), num_layers), dtype=np.float32)
@@ -148,10 +154,11 @@ def _write_fake_pillar_a_dir(
     emo_means[fear_idx] = fear_means
     emo_sds[fear_idx] = fear_sds
 
-    if random_3d:
-        random_dirs = unit_mat((4, num_layers, hidden))
-    else:
-        random_dirs = unit_mat((4, hidden))
+    rand_gen_dirs = unit_mat((n_gen_random, num_layers, hidden))
+    rand_ro_dirs = unit_mat((4, num_layers, hidden))
+    rand_abl_dirs = unit_mat((4, num_layers, hidden))
+    rand_abl_targets = np.zeros((4, num_layers), dtype=np.float32)
+    ablation_layers = np.arange(band[0], num_layers + 1, dtype=np.int64)
 
     np.savez(
         a_dir / "directions.npz",
@@ -163,35 +170,54 @@ def _write_fake_pillar_a_dir(
         emotion_directions=emotion_dirs,
         emotion_val_means=emo_means,
         emotion_val_sds=emo_sds,
-        random_directions=random_dirs,
+        valence_direction=valence_dirs[primary_layer - 1],
+        anger_directions=anger_dirs,
+        anger_val_means=emo_means[anger_idx],
+        anger_orth_directions=unit_mat((num_layers, hidden)),
+        sadness_directions=sadness_dirs,
+        sadness_val_means=emo_means[sadness_idx],
+        sadness_orth_directions=unit_mat((num_layers, hidden)),
+        valence_directions=valence_dirs,
+        valence_val_means=np.zeros(num_layers, dtype=np.float32),
+        valence_val_sds=np.full(num_layers, 0.5, dtype=np.float32),
+        valence_orth_directions=unit_mat((num_layers, hidden)),
+        random_gen_directions=rand_gen_dirs,
+        random_readout_directions=rand_ro_dirs,
+        random_ablate_directions=rand_abl_dirs,
+        random_ablate_targets=rand_abl_targets,
+        random_ablate_layers=ablation_layers,
     )
 
     if k_max is None:
         k_max = {"positive": 1.0, "negative": -1.0}
     if kl_matched is None:
         kl_matched = {
-            "kl_rand0_neg": {
+            "random00_kl_k-1": {
                 "random_index": 0,
                 "sign": -1,
                 "scale_per_layer": [-0.4 for _ in band],
                 "achieved_kl": 0.12,
                 "target_kl": 0.12,
             },
-            "kl_rand1_pos": {
-                "random_index": 1,
+            "random00_kl_k+1": {
+                "random_index": 0,
                 "sign": 1,
                 "scale_per_layer": [0.6 + 0.1 * i for i in range(len(band))],
                 "achieved_kl": 0.15,
                 "target_kl": 0.14,
             },
-            "kl_rand2_pos": {
-                "random_index": 2,
+            "random01_kl_k+1": {
+                "random_index": 1,
                 "sign": 1,
                 "scale_per_layer": [0.8 for _ in band],
                 "achieved_kl": 0.15,
                 "target_kl": 0.14,
             },
         }
+        if include_within_tolerance:
+            kl_matched["random00_kl_k-1"]["within_tolerance"] = True
+            kl_matched["random00_kl_k+1"]["within_tolerance"] = True
+            kl_matched["random01_kl_k+1"]["within_tolerance"] = False
     summary = {
         "model": "qwen3-8b",
         "config": {"band": list(band)},
@@ -204,11 +230,13 @@ def _write_fake_pillar_a_dir(
     return a_dir
 
 
-def test_load_pillar_a_artifacts_reads_contract_and_picks_first_pos_kl_random(
+def test_load_pillar_a_artifacts_reads_stage1_contract_and_within_tolerance(
     tmp_path: pathlib.Path,
 ) -> None:
-    a_dir_2d = _write_fake_pillar_a_dir(tmp_path / "a2d", random_3d=False)
-    artifacts = wp15_runner.load_pillar_a_artifacts(a_dir_2d)
+    a_dir = _write_fake_pillar_a_dir(
+        tmp_path / "a_with_tol", include_within_tolerance=True
+    )
+    artifacts = wp15_runner.load_pillar_a_artifacts(a_dir)
 
     assert artifacts.primary_layer == 4
     assert artifacts.band == (2, 3)
@@ -217,27 +245,37 @@ def test_load_pillar_a_artifacts_reads_contract_and_picks_first_pos_kl_random(
     assert artifacts.anger_directions.shape == (4, 32)
     assert artifacts.sadness_directions.shape == (4, 32)
     assert artifacts.kl_matched_pos is not None
-    assert artifacts.kl_matched_pos["condition_name"] == "kl_rand1_pos"
-    assert artifacts.kl_matched_pos["random_index"] == 1
+    assert artifacts.kl_matched_pos["condition_name"] == "random00_kl_k+1"
+    assert artifacts.kl_matched_pos["random_index"] == 0
     assert artifacts.kl_matched_pos["sign"] == 1
     assert artifacts.kl_matched_pos["scale_per_layer"] == pytest.approx(
         [0.6, 0.7]
     )
+    assert artifacts.kl_matched_pos["within_tolerance"] is True
     assert artifacts.kl_matched_pos["directions"].shape == (4, 32)
-    # 2D random vector is tiled identically across all layers.
+    with np.load(a_dir / "directions.npz") as npz:
+        expected_dir = np.asarray(
+            npz["random_gen_directions"][0], dtype=np.float64
+        )
     np.testing.assert_allclose(
-        artifacts.kl_matched_pos["directions"][0],
-        artifacts.kl_matched_pos["directions"][3],
+        artifacts.kl_matched_pos["directions"], expected_dir
     )
+    specs, skipped = wp15_runner.build_b3a_injections(artifacts)
+    assert skipped == []
+    kl_spec = next(s for s in specs if s.name == "kl_random")
+    assert kl_spec.meta["source_condition"] == "random00_kl_k+1"
+    assert kl_spec.meta["within_tolerance"] is True
 
-    a_dir_3d = _write_fake_pillar_a_dir(tmp_path / "a3d", random_3d=True)
-    artifacts_3d = wp15_runner.load_pillar_a_artifacts(a_dir_3d)
-    assert artifacts_3d.kl_matched_pos is not None
-    assert artifacts_3d.kl_matched_pos["directions"].shape == (4, 32)
-    assert not np.allclose(
-        artifacts_3d.kl_matched_pos["directions"][0],
-        artifacts_3d.kl_matched_pos["directions"][1],
+    # Absent within_tolerance is accepted and omitted rather than required.
+    a_dir_no_tol = _write_fake_pillar_a_dir(
+        tmp_path / "a_no_tol", include_within_tolerance=False
     )
+    artifacts_no_tol = wp15_runner.load_pillar_a_artifacts(a_dir_no_tol)
+    assert artifacts_no_tol.kl_matched_pos is not None
+    assert "within_tolerance" not in artifacts_no_tol.kl_matched_pos
+    specs_no_tol, _ = wp15_runner.build_b3a_injections(artifacts_no_tol)
+    kl_spec_no_tol = next(s for s in specs_no_tol if s.name == "kl_random")
+    assert "within_tolerance" not in kl_spec_no_tol.meta
 
 
 def test_build_b3a_injections_skips_and_records_null_k_max(
