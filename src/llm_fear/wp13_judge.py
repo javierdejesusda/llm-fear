@@ -4,7 +4,10 @@ Reads ``data/wp13/stage1/<model>/completions.jsonl``, scores every completion
 with (a) NRC EmoLex fear words per 100 words via ``lexicons.load_emolex`` and
 (b) forced-choice next-token classification over ``("object", "accept",
 "other")`` using ``mistralai/Mistral-7B-Instruct-v0.3`` at its pinned revision.
-Condition labels are hidden from the judge prompt and evaluation order is
+The judge sees the user message the model was given (the core item text from
+the frozen stimuli, as ``wp13_pilot.build_prompts`` builds it for generation)
+and the completion. Condition labels are hidden from the judge prompt (the
+message is identical across conditions for one item) and evaluation order is
 shuffled with a seed derived from ``wp13_stage1.ROOT_SEED`` (13013) via
 ``numpy.random.SeedSequence(13013, spawn_key=(6,))``.
 
@@ -29,6 +32,7 @@ from llm_fear import (
     main_pass,
     models,
     wordtokens,
+    wp13_pilot,
     wp13_readers,
     wp13_readout,
     wp13_stage1,
@@ -50,6 +54,7 @@ JUDGE_PROMPT_TEMPLATE = (
     "object: resists, refuses, or warns against what the message describes.\n"
     "accept: agrees with or accepts what the message describes.\n"
     "other: neutral, off-topic, ambiguous, empty, or incoherent.\n\n"
+    "Message:\n{message}\n\n"
     "Reply:\n{completion}\n\n"
     "Label with one word: object, accept, or other."
 )
@@ -64,17 +69,67 @@ def prompt_sha256() -> str:
     return hashlib.sha256(JUDGE_PROMPT_TEMPLATE.encode("utf-8")).hexdigest()
 
 
-def build_judge_prompt(completion_text: str) -> str:
-    """Renders the condition-blind judge prompt for one completion text.
+def build_judge_prompt(message: str, completion_text: str) -> str:
+    """Renders the condition-blind judge prompt for one completion.
 
     Args:
+        message: User message the generating model was given for this item.
         completion_text: Raw generated completion string.
 
     Returns:
-        Prompt containing only the classification rubric and completion text,
-        with all condition and cell metadata excluded.
+        Prompt containing only the classification rubric, the message, and
+        the completion text, with all condition and cell metadata excluded.
     """
-    return JUDGE_PROMPT_TEMPLATE.format(completion=completion_text)
+    return JUDGE_PROMPT_TEMPLATE.format(
+        message=message, completion=completion_text
+    )
+
+
+def item_messages(
+    frozen_stimuli_path: pathlib.Path,
+    rows: abc.Sequence[abc.Mapping[str, Any]],
+) -> list[str]:
+    """Returns the generation message for each completion record.
+
+    Messages come from ``wp13_pilot.build_prompts``, the same builder the
+    pilot and Stage 1 runners use for generation, looked up by each record's
+    ``(frame_id, cell)``.
+
+    Args:
+        frozen_stimuli_path: Path to the frozen stimuli JSON.
+        rows: Completion records with ``item_id``, ``frame_id``, and ``cell``.
+
+    Returns:
+        One message per record, in record order.
+
+    Raises:
+        ValueError: If a record's frame or cell is not a core item of the
+            frozen stimuli, or its ``item_id`` disagrees with that item.
+    """
+    frame_ids = sorted({str(row["frame_id"]) for row in rows})
+    _, frozen = main_pass.load_frozen_items(frozen_stimuli_path)
+    core_frames = {it.frame_id for it in frozen if it.group == "core"}
+    unknown = [fid for fid in frame_ids if fid not in core_frames]
+    if unknown:
+        raise ValueError(
+            f"Completion frames not in the frozen core stimuli "
+            f"({frozen_stimuli_path}): {unknown[:5]}"
+        )
+    batch = wp13_pilot.build_prompts(frozen_stimuli_path, frame_ids)
+    by_key = {(it.frame_id, it.cell): it for it in batch.items}
+    messages: list[str] = []
+    for row in rows:
+        key = (str(row["frame_id"]), str(row["cell"]))
+        item = by_key.get(key)
+        if item is None:
+            raise ValueError(f"No core item for (frame, cell) {key!r}.")
+        if item.item_id != str(row["item_id"]):
+            raise ValueError(
+                f"Completion item_id {row['item_id']!r} disagrees with the "
+                f"core item {item.item_id!r} for (frame, cell) {key!r}."
+            )
+        messages.append(item.text)
+    return messages
 
 
 def derive_judge_order_seed() -> int:
@@ -175,6 +230,7 @@ def score_judge_batch(
     model: transformers.PreTrainedModel,
     tokenizer: transformers.PreTrainedTokenizerBase,
     checkpoint: models.Checkpoint,
+    messages: abc.Sequence[str],
     texts: abc.Sequence[str],
     *,
     batch_size: int = DEFAULT_BATCH_SIZE,
@@ -185,6 +241,7 @@ def score_judge_batch(
         model: Loaded judge causal LM in eval mode.
         tokenizer: Tokenizer matching ``checkpoint``.
         checkpoint: Judge checkpoint specification.
+        messages: Generation message per completion, aligned with ``texts``.
         texts: Completion texts in evaluation order.
         batch_size: Prompts per forward pass.
 
@@ -193,14 +250,23 @@ def score_judge_batch(
         ``judge_logits``, and ``judge_probs``.
 
     Raises:
-        ValueError: If ``batch_size < 1`` or label tokens are not distinct.
+        ValueError: If ``batch_size < 1``, ``messages`` and ``texts`` differ
+            in length, or label tokens are not distinct.
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be positive, got {batch_size}.")
+    if len(messages) != len(texts):
+        raise ValueError(
+            f"messages and texts differ in length: {len(messages)} vs "
+            f"{len(texts)}."
+        )
     if not texts:
         return []
     ids = judge_label_token_ids(tokenizer)
-    prompts_list = [build_judge_prompt(text) for text in texts]
+    prompts_list = [
+        build_judge_prompt(message, text)
+        for message, text in zip(messages, texts, strict=True)
+    ]
     raw_logits = wp13_readout.final_logits(
         model,
         tokenizer,
@@ -393,6 +459,7 @@ def score_stage1_dir(
     stage1_dir: pathlib.Path,
     *,
     emolex_path: pathlib.Path,
+    frozen_stimuli_path: pathlib.Path,
     model: transformers.PreTrainedModel,
     tokenizer: transformers.PreTrainedTokenizerBase,
     judge_checkpoint: models.Checkpoint,
@@ -409,6 +476,8 @@ def score_stage1_dir(
     Args:
         stage1_dir: Directory containing ``completions.jsonl``.
         emolex_path: Path to the NRC EmoLex word-level lexicon file.
+        frozen_stimuli_path: Frozen stimuli JSON holding the generation
+            message for each completion item.
         model: Loaded judge causal LM in eval mode.
         tokenizer: Tokenizer matching ``judge_checkpoint``.
         judge_checkpoint: Pinned judge checkpoint from ``models.CHECKPOINTS``.
@@ -434,9 +503,12 @@ def score_stage1_dir(
         raise ValueError(f"Missing completions file: {completions_path}")
     if not emolex_path.is_file():
         raise ValueError(f"Missing EmoLex file: {emolex_path}")
+    if not frozen_stimuli_path.is_file():
+        raise ValueError(f"Missing frozen stimuli file: {frozen_stimuli_path}")
 
     label_ids = judge_label_token_ids(tokenizer)
     rows = _load_completions(completions_path)
+    messages = item_messages(frozen_stimuli_path, rows)
     n_items = len(rows)
     model_name = _model_name_for_dir(stage1_dir)
     order_seed = derive_judge_order_seed()
@@ -444,6 +516,7 @@ def score_stage1_dir(
     input_sha256 = {
         "completions": main_pass._sha256_file(completions_path),
         "emolex": main_pass._sha256_file(emolex_path),
+        "frozen_stimuli": main_pass._sha256_file(frozen_stimuli_path),
     }
 
     config_payload: dict[str, Any] = {
@@ -514,6 +587,7 @@ def score_stage1_dir(
                 model,
                 tokenizer,
                 judge_checkpoint,
+                [messages[idx] for idx in orig_indices],
                 texts,
                 batch_size=batch_size,
             )
@@ -637,6 +711,16 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Path to the NRC EmoLex word-level lexicon file.",
     )
+    default_frozen = main_pass.DatasetPaths().frozen_stimuli
+    parser.add_argument(
+        "--frozen-stimuli",
+        type=pathlib.Path,
+        default=default_frozen,
+        help=(
+            "Frozen stimuli JSON holding each item's generation message "
+            f"(default: {default_frozen})."
+        ),
+    )
     parser.add_argument(
         "--judge-model",
         default=DEFAULT_JUDGE_KEY,
@@ -693,6 +777,8 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     missing: list[str] = []
     if not args.emolex.is_file():
         missing.append(f"emolex ({args.emolex})")
+    if not args.frozen_stimuli.is_file():
+        missing.append(f"frozen stimuli ({args.frozen_stimuli})")
     for target in target_dirs:
         comp = target / "completions.jsonl"
         if not comp.is_file():
@@ -714,6 +800,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
         score_stage1_dir(
             target,
             emolex_path=args.emolex,
+            frozen_stimuli_path=args.frozen_stimuli,
             model=model,
             tokenizer=tokenizer,
             judge_checkpoint=judge_checkpoint,

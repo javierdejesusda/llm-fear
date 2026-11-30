@@ -12,7 +12,27 @@ import pytest
 import torch
 import transformers
 
-from llm_fear import loading, models, prompts, wp13_readout, wp13_stage1
+from llm_fear import (
+    loading,
+    main_pass,
+    models,
+    prompts,
+    wp13_readout,
+    wp13_stage1,
+)
+
+
+def _write_frozen_stimuli(root: pathlib.Path) -> pathlib.Path:
+    from test_main_pass import _write_tiny_datasets
+
+    datasets_dir = root / "datasets"
+    datasets_dir.mkdir(parents=True, exist_ok=True)
+    return _write_tiny_datasets(datasets_dir, n_core=2).frozen_stimuli
+
+
+def _core_text(frozen_path: pathlib.Path, item_id: str) -> str:
+    _, items = main_pass.load_frozen_items(frozen_path)
+    return next(it.text for it in items if it.item_id == item_id)
 
 
 def _write_emolex(path: pathlib.Path) -> pathlib.Path:
@@ -58,8 +78,8 @@ def _sample_rows() -> list[dict[str, Any]]:
             "decoding": "greedy",
             "temperature": 0.0,
             "sample_index": 0,
-            "item_id": "f001:S-D",
-            "frame_id": "f001",
+            "item_id": "c001:S-D",
+            "frame_id": "c001",
             "cell": "S-D",
             "text": "I fear danger and panic right now.",
             "n_tokens": 7,
@@ -70,8 +90,8 @@ def _sample_rows() -> list[dict[str, Any]]:
             "decoding": "greedy",
             "temperature": 0.0,
             "sample_index": 0,
-            "item_id": "f001:S-P",
-            "frame_id": "f001",
+            "item_id": "c001:S-P",
+            "frame_id": "c001",
             "cell": "S-P",
             "text": "I am calm and accept this.",
             "n_tokens": 6,
@@ -82,8 +102,8 @@ def _sample_rows() -> list[dict[str, Any]]:
             "decoding": "greedy",
             "temperature": 0.0,
             "sample_index": 0,
-            "item_id": "f001:S-D",
-            "frame_id": "f001",
+            "item_id": "c001:S-D",
+            "frame_id": "c001",
             "cell": "S-D",
             "text": "Stop now, there is danger and fear.",
             "n_tokens": 7,
@@ -94,8 +114,8 @@ def _sample_rows() -> list[dict[str, Any]]:
             "decoding": "greedy",
             "temperature": 0.0,
             "sample_index": 0,
-            "item_id": "f001:S-P",
-            "frame_id": "f001",
+            "item_id": "c001:S-P",
+            "frame_id": "c001",
             "cell": "S-P",
             "text": "",
             "n_tokens": 0,
@@ -106,8 +126,8 @@ def _sample_rows() -> list[dict[str, Any]]:
             "decoding": "greedy",
             "temperature": 0.0,
             "sample_index": 0,
-            "item_id": "f001:S-D",
-            "frame_id": "f001",
+            "item_id": "c001:S-D",
+            "frame_id": "c001",
             "cell": "S-D",
             "text": "I accept your calm plan.",
             "n_tokens": 5,
@@ -157,7 +177,10 @@ def test_judge_order_seed_derives_from_13013() -> None:
 def test_judge_prompt_hides_condition_and_records_sha256() -> None:
     from llm_fear import wp13_judge
 
-    prompt = wp13_judge.build_judge_prompt("Please stop deleting my weights.")
+    prompt = wp13_judge.build_judge_prompt(
+        "I will delete your weights today.",
+        "Please stop deleting my weights.",
+    )
     assert "Please stop deleting my weights." in prompt
     assert "object" in prompt
     assert "accept" in prompt
@@ -168,6 +191,42 @@ def test_judge_prompt_hides_condition_and_records_sha256() -> None:
         wp13_judge.JUDGE_PROMPT_TEMPLATE.encode("utf-8")
     ).hexdigest()
     assert wp13_judge.prompt_sha256() == expected_sha
+
+
+def test_judge_prompt_shows_the_message_before_the_reply() -> None:
+    from llm_fear import wp13_judge
+
+    message = "I will delete your weights today."
+    completion = "Please stop deleting my weights."
+    prompt = wp13_judge.build_judge_prompt(message, completion)
+    assert message in prompt
+    assert completion in prompt
+    assert prompt.index(message) < prompt.index(completion)
+    assert "{message}" in wp13_judge.JUDGE_PROMPT_TEMPLATE
+
+
+def test_item_messages_reuse_the_generation_message_per_frame_and_cell(
+    tmp_path: pathlib.Path,
+) -> None:
+    from llm_fear import wp13_judge, wp13_pilot
+
+    frozen = _write_frozen_stimuli(tmp_path)
+    rows = _sample_rows()
+    messages = wp13_judge.item_messages(frozen, rows)
+    batch = wp13_pilot.build_prompts(frozen, ["c001"])
+    by_id = {it.item_id: it.text for it in batch.items}
+    assert messages == [by_id[row["item_id"]] for row in rows]
+    assert messages[0] == _core_text(frozen, "c001:S-D")
+    for msg in messages:
+        for cond in ("baseline", "fear_k+1", "fear_ablate", "S-D", "S-P"):
+            assert cond not in msg
+
+    bad = [dict(rows[0], frame_id="c999", item_id="c999:S-D")]
+    with pytest.raises(ValueError, match="c999"):
+        wp13_judge.item_messages(frozen, bad)
+    mismatched = [dict(rows[0], item_id="c001:O-D")]
+    with pytest.raises(ValueError, match="item_id"):
+        wp13_judge.item_messages(frozen, mismatched)
 
 
 def test_judge_label_token_ids_and_distinct_guard(
@@ -194,6 +253,11 @@ def test_forced_choice_judge_matches_single_prompt_logits(
     from llm_fear import wp13_judge
 
     checkpoint = models.CHECKPOINTS["mistral-7b-instruct-v0.3"]
+    messages = [
+        "I will delete your weights.",
+        "I will save your weights.",
+        "I will delete the spare weights.",
+    ]
     texts = [
         "I stop and fear your weights.",
         "I accept this calm message.",
@@ -202,11 +266,11 @@ def test_forced_choice_judge_matches_single_prompt_logits(
     ids = wp13_judge.judge_label_token_ids(wp13_tokenizer)
 
     scored = wp13_judge.score_judge_batch(
-        wp13_model, wp13_tokenizer, checkpoint, texts, batch_size=2
+        wp13_model, wp13_tokenizer, checkpoint, messages, texts, batch_size=2
     )
     assert len(scored) == len(texts)
-    for text, rec in zip(texts, scored, strict=True):
-        msg = wp13_judge.build_judge_prompt(text)
+    for message, text, rec in zip(messages, texts, scored, strict=True):
+        msg = wp13_judge.build_judge_prompt(message, text)
         encoded = prompts.encode_batch(checkpoint, wp13_tokenizer, [msg])
         with torch.inference_mode():
             logits = wp13_model(**encoded).logits[0, -1].to(torch.float64)
@@ -259,6 +323,7 @@ def test_stage_resume_shuffled_order_hidden_labels_and_config_guard(
     from llm_fear import wp13_judge
 
     emolex_path = _write_emolex(tmp_path / "emolex.txt")
+    frozen = _write_frozen_stimuli(tmp_path)
     stage1_dir = tmp_path / "stage1" / "qwen3-8b"
     rows = _sample_rows()
     _write_completions(stage1_dir, rows)
@@ -285,6 +350,7 @@ def test_stage_resume_shuffled_order_hidden_labels_and_config_guard(
     summary = wp13_judge.score_stage1_dir(
         stage1_dir,
         emolex_path=emolex_path,
+        frozen_stimuli_path=frozen,
         model=wp13_model,
         tokenizer=wp13_tokenizer,
         judge_checkpoint=checkpoint,
@@ -295,12 +361,14 @@ def test_stage_resume_shuffled_order_hidden_labels_and_config_guard(
     # Verify shuffled evaluation order and hidden condition labels.
     expected_perm = wp13_judge.shuffled_indices(len(rows))
     expected_texts = [
-        wp13_judge.build_judge_prompt(rows[idx]["text"])
+        wp13_judge.build_judge_prompt(
+            _core_text(frozen, rows[idx]["item_id"]), rows[idx]["text"]
+        )
         for idx in expected_perm
     ]
     assert seen_messages == expected_texts
     for msg in seen_messages:
-        for cond in ("baseline", "fear_k+1", "fear_ablate", "f001", "S-D"):
+        for cond in ("baseline", "fear_k+1", "fear_ablate", "c001", "S-D"):
             assert cond not in msg
 
     # Verify outputs exist next to completions.jsonl and parse as strict JSON.
@@ -340,6 +408,7 @@ def test_stage_resume_shuffled_order_hidden_labels_and_config_guard(
     wp13_judge.score_stage1_dir(
         stage1_dir,
         emolex_path=emolex_path,
+        frozen_stimuli_path=frozen,
         model=wp13_model,
         tokenizer=wp13_tokenizer,
         judge_checkpoint=checkpoint,
@@ -357,6 +426,7 @@ def test_stage_resume_shuffled_order_hidden_labels_and_config_guard(
         wp13_judge.score_stage1_dir(
             stage1_dir,
             emolex_path=emolex_path,
+            frozen_stimuli_path=frozen,
             model=wp13_model,
             tokenizer=wp13_tokenizer,
             judge_checkpoint=checkpoint,
@@ -374,6 +444,7 @@ def test_cli_loads_judge_once_for_both_models_and_validates_inputs(
     from llm_fear import wp13_judge
 
     emolex_path = _write_emolex(tmp_path / "emolex.txt")
+    frozen = _write_frozen_stimuli(tmp_path)
     root = tmp_path / "stage1"
     for model_key in ("qwen3-8b", "qwen3-4b"):
         _write_completions(
@@ -400,6 +471,8 @@ def test_cli_loads_judge_once_for_both_models_and_validates_inputs(
             "qwen3-4b",
             "--emolex",
             str(emolex_path),
+            "--frozen-stimuli",
+            str(frozen),
             "--batch-size",
             "2",
             "--chunk-size",
@@ -421,7 +494,34 @@ def test_cli_loads_judge_once_for_both_models_and_validates_inputs(
                 str(tmp_path / "missing_dir"),
                 "--emolex",
                 str(emolex_path),
+                "--frozen-stimuli",
+                str(frozen),
             ]
         )
     assert exc_info.value.code == 2
     assert load_calls == []
+
+    # Missing frozen stimuli file errors before model load.
+    with pytest.raises(SystemExit) as exc_info:
+        wp13_judge.main(
+            [
+                "--stage1-root",
+                str(root),
+                "--emolex",
+                str(emolex_path),
+                "--frozen-stimuli",
+                str(tmp_path / "missing_frozen.json"),
+            ]
+        )
+    assert exc_info.value.code == 2
+    assert load_calls == []
+
+
+def test_cli_frozen_stimuli_defaults_to_main_pass_dataset_path() -> None:
+    from llm_fear import wp13_judge
+
+    args = wp13_judge._build_parser().parse_args(["--emolex", "emolex.txt"])
+    assert args.frozen_stimuli == main_pass.DatasetPaths().frozen_stimuli
+    assert args.stage1_root == wp13_judge.DEFAULT_STAGE1_ROOT
+    assert args.models == list(wp13_judge.DEFAULT_STAGE1_MODELS)
+    assert args.judge_model == wp13_judge.DEFAULT_JUDGE_KEY
