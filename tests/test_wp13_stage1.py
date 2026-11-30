@@ -1119,6 +1119,36 @@ def test_evaluate_precondition_sign_flip_and_confirmatory_rules() -> None:
     assert res_fail["confirmatory"] is False
 
 
+def test_precondition_gates_confirmatory_only_for_qwen3_4b() -> None:
+    # S17(e): the calibration precondition gates Qwen3-4B only; 8B reports
+    # the same test, and only an unmeasurable gate makes 8B exploratory.
+    neg = np.zeros((32, 4, 2), dtype=np.float64)
+    neg[:, 0, :] = -2.0
+    res_8b = wp13_stage1.evaluate_precondition(
+        neg.reshape(32 * 4, 2),
+        32,
+        gate_measurable=True,
+        gates_confirmatory=False,
+    )
+    assert res_8b["passed"] is False
+    assert res_8b["confirmatory"] is True
+    res_8b_unmeas = wp13_stage1.evaluate_precondition(
+        neg.reshape(32 * 4, 2),
+        32,
+        gate_measurable=False,
+        gates_confirmatory=False,
+    )
+    assert res_8b_unmeas["confirmatory"] is False
+    assert wp13_stage1.precondition_gates_model("qwen3-4b") is True
+    assert wp13_stage1.precondition_gates_model("qwen3-8b") is False
+    assert wp13_stage1.is_confirmatory(
+        passed=False, gate_measurable=True, model_key="qwen3-8b"
+    )
+    assert not wp13_stage1.is_confirmatory(
+        passed=False, gate_measurable=True, model_key="qwen3-4b"
+    )
+
+
 def test_stage1_8b_freezes_cal_precondition_no_cal_gen_and_unmeasurable_gate(
     stage1_env: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,

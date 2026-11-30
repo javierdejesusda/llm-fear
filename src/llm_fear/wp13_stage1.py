@@ -128,6 +128,7 @@ DEFAULT_KL_MAX_STEPS = 8
 DEFAULT_KL_REL_TOL = 0.10
 DEFAULT_REF_BATCH_SIZE = 16
 PRECONDITION_N_FLIPS = 10_000
+PRECONDITION_GATED_MODEL = "qwen3-4b"
 PRECONDITION_ALPHA = 0.05
 _PRECONDITION_KEYS: frozenset[str] = frozenset(
     ("mean", "p", "n_frames", "passed", "confirmatory")
@@ -745,11 +746,45 @@ def _build_and_save_stage1_directions(
     return wp13_readers.load_directions(path)
 
 
+def precondition_gates_model(model_key: str) -> bool:
+    """Returns whether the S17(e) precondition gates a model's Pillar A.
+
+    Args:
+        model_key: Checkpoint key, for example ``"qwen3-4b"``.
+
+    Returns:
+        True only for the model the precondition applies to (Qwen3-4B).
+    """
+    return model_key == PRECONDITION_GATED_MODEL
+
+
+def is_confirmatory(
+    *, passed: bool, gate_measurable: bool, model_key: str
+) -> bool:
+    """Returns whether a model's Pillar A results are confirmatory.
+
+    An unmeasurable comprehension gate makes any model exploratory (S17 h);
+    a failed calibration precondition does so only for the gated model (S17 e).
+
+    Args:
+        passed: Whether the calibration precondition passed.
+        gate_measurable: Whether the comprehension gate is measurable.
+        model_key: Checkpoint key.
+
+    Returns:
+        True when the results are confirmatory.
+    """
+    return bool(
+        gate_measurable and (passed or not precondition_gates_model(model_key))
+    )
+
+
 def evaluate_precondition(
     baseline_readouts: np.ndarray,
     n_frames: int,
     *,
     gate_measurable: bool,
+    gates_confirmatory: bool = True,
     n_flips: int = PRECONDITION_N_FLIPS,
     alpha: float = PRECONDITION_ALPHA,
     seed: int | None = None,
@@ -767,6 +802,8 @@ def evaluate_precondition(
         n_frames: Number of frames represented in ``baseline_readouts``.
         gate_measurable: Whether the comprehension gate is measurable
             (baseline gate accuracy >= 0.75).
+        gates_confirmatory: Whether a failed precondition makes the results
+            exploratory (True only for Qwen3-4B, S17 e).
         n_flips: Number of random sign flips (default 10,000).
         alpha: One-sided significance threshold (default 0.05).
         seed: Optional integer seed; defaults to
@@ -795,7 +832,9 @@ def evaluate_precondition(
         "p": float(p_value),
         "n_frames": int(per_frame.size),
         "passed": passed,
-        "confirmatory": bool(passed and gate_measurable),
+        "confirmatory": bool(
+            gate_measurable and (passed or not gates_confirmatory)
+        ),
     }
 
 
@@ -930,6 +969,7 @@ def _calibrate_k_max(
         cal_base_readouts,
         cal_batch.n_frames,
         gate_measurable=cal_gate_measurable,
+        gates_confirmatory=precondition_gates_model(checkpoint.key),
     )
     return {
         "model": checkpoint.key,
@@ -1427,7 +1467,11 @@ def _finalize_stage1(
         "p": float(frozen_pre["p"]),
         "n_frames": int(frozen_pre["n_frames"]),
         "passed": bool(frozen_pre["passed"]),
-        "confirmatory": bool(frozen_pre["passed"] and gate_measurable),
+        "confirmatory": is_confirmatory(
+            passed=bool(frozen_pre["passed"]),
+            gate_measurable=gate_measurable,
+            model_key=checkpoint.key,
+        ),
     }
 
     peaks = [
@@ -1581,6 +1625,7 @@ def run_stage1(
             cal_base_readouts,
             cal_n_frames,
             gate_measurable=cal_gate_measurable,
+            gates_confirmatory=precondition_gates_model(checkpoint.key),
         )
         kmax_doc = {
             "model": checkpoint.key,
