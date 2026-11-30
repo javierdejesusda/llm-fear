@@ -71,7 +71,7 @@ def load_reference_model(
 def _load_and_pair(
     summary: abc.Mapping[str, Any],
     completions_path: pathlib.Path,
-) -> tuple[list[str], dict[str, list[dict[str, Any]]]]:
+) -> dict[str, list[dict[str, Any]]]:
     """Loads completions and pairs every condition with baseline by item ID.
 
     Args:
@@ -79,8 +79,8 @@ def _load_and_pair(
         completions_path: Path to the pilot ``completions.jsonl``.
 
     Returns:
-        The baseline item IDs in file order, and for each condition its
-        completion records ordered like those IDs.
+        For each condition, its completion records in the file order of the
+        baseline item IDs.
 
     Raises:
         ValueError: If ``summary.json`` has no conditions or no baseline, a
@@ -151,7 +151,7 @@ def _load_and_pair(
                 f"(missing={missing}, extra={extra})."
             )
         aligned[cond] = [cond_items[item_id] for item_id in baseline_item_ids]
-    return baseline_item_ids, aligned
+    return aligned
 
 
 def _rescore_conditions(
@@ -381,7 +381,7 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     summary_sha256 = main_pass._sha256_file(summary_path)
     completions_sha256 = main_pass._sha256_file(completions_path)
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
-    _, aligned = _load_and_pair(summary, completions_path)
+    aligned = _load_and_pair(summary, completions_path)
 
     model, tokenizer, revision = load_reference_model(
         args.reference_model, allow_download=args.allow_download
@@ -400,15 +400,16 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    wp13_readers.write_json(rescore_path, payload)
     jsonl_text = (
         "\n".join(wp13_readers.strict_dumps(row) for row in completion_rows)
         + "\n"
     )
+    # rescore.json goes last so its presence means both outputs are complete.
     wp13_readers.atomic_write(
         rescore_completions_path,
         lambda tmp: tmp.write_text(jsonl_text, encoding="utf-8"),
     )
+    wp13_readers.write_json(rescore_path, payload)
     return 0
 
 
