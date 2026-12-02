@@ -6,6 +6,7 @@ import json
 import pathlib
 
 import numpy as np
+import pytest
 from scipy import stats
 
 from llm_fear import main_analysis, main_pass, models, stimuli
@@ -337,7 +338,8 @@ def test_run_full_analysis_emits_all_tables_from_synthetic_main_pass(
     loaded = json.loads(
         (tables_dir / "all_results.json").read_text(encoding="utf-8")
     )
-    assert loaded["gates"]["K"] in (0, 1, 2, 3)
+    assert loaded["gates"]["K"] == 0
+    assert loaded["labels"]["lexical_cue"]["covariate_ols"] is None
     # Wording rule (S11 / plan 4.4): every reader-facing output keeps the
     # stimulus limitation.
     assert results["outcome_row"]["wording_limitation"] == (
@@ -381,9 +383,17 @@ def test_run_full_analysis_emits_all_tables_from_synthetic_main_pass(
     assert "2026-11-29 23:23 +0100" in d1_csv[0]
 
 
-def test_run_full_analysis_k2_confirmatory_pipeline(
+def _build_k2_main_pass(
     tmp_path: pathlib.Path,
-) -> None:
+) -> tuple[main_pass.DatasetPaths, pathlib.Path]:
+    """Writes a synthetic main pass where two primary models pass all gates.
+
+    Args:
+        tmp_path: Directory for the tiny datasets and the main pass.
+
+    Returns:
+        The dataset paths and the main-pass directory.
+    """
     import sys
 
     tests_dir = str(pathlib.Path(__file__).resolve().parent)
@@ -474,6 +484,13 @@ def test_run_full_analysis_k2_confirmatory_pipeline(
         )
         np.savez(mdir / "projections.npz", **arrays)
 
+    return paths, main_pass_dir
+
+
+def test_run_full_analysis_k2_confirmatory_pipeline(
+    tmp_path: pathlib.Path,
+) -> None:
+    paths, main_pass_dir = _build_k2_main_pass(tmp_path)
     tables_dir = tmp_path / "tables_k2"
     results = main_analysis.run_full_analysis(
         main_pass_dir=main_pass_dir,
@@ -527,3 +544,94 @@ def test_run_full_analysis_k2_confirmatory_pipeline(
     # No em dashes anywhere in generated tables.
     for md_file in tables_dir.glob("*.md"):
         assert "\u2014" not in md_file.read_text(encoding="utf-8")
+
+
+def test_run_full_analysis_stores_go_emotions_intercept_from_cache(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, main_pass_dir = _build_k2_main_pass(tmp_path)
+    # A cached GoEmotions score file stands in for the classifier, so the
+    # GoEmotions path runs without any download.
+    rng = np.random.default_rng(7)
+    n_frozen = len(
+        stimuli.iter_items(stimuli.load_stimuli(paths.frozen_stimuli))
+    )
+    n_pain = len(main_pass._load_pain_axis(paths.pain_axis))
+    cache = {
+        "model": main_analysis.GO_EMOTIONS_MODEL,
+        "val_auc": 0.8,
+        "aipsy_auc": 0.7,
+        "crowd_auc": 0.75,
+        "val_mean": 0.1,
+        "val_sd": 0.9,
+        "frozen_scores": rng.normal(0.0, 1.0, size=n_frozen).tolist(),
+        "pain_scores": rng.normal(0.0, 1.0, size=n_pain).tolist(),
+    }
+    (main_pass_dir / "go_emotions_cache.json").write_text(
+        json.dumps(cache), encoding="utf-8"
+    )
+    fits: list[tuple[np.ndarray, dict[str, np.ndarray]]] = []
+    real_ols = main_analysis.covariate_ols
+
+    def _spy_ols(y: np.ndarray, covariates: dict[str, np.ndarray]) -> dict:
+        fits.append(
+            (
+                np.array(y, dtype=np.float64),
+                {
+                    k: np.array(v, dtype=np.float64)
+                    for k, v in covariates.items()
+                },
+            )
+        )
+        return real_ols(y, covariates)
+
+    monkeypatch.setattr(main_analysis, "covariate_ols", _spy_ols)
+
+    tables_dir = tmp_path / "tables_go"
+    main_analysis.run_full_analysis(
+        main_pass_dir=main_pass_dir,
+        datasets=paths,
+        tables_dir=tables_dir,
+        n_flips=200,
+        run_go_emotions=True,
+    )
+    stored = json.loads(
+        (tables_dir / "all_results.json").read_text(encoding="utf-8")
+    )
+    assert stored["gates"]["K"] == 2
+    lex = stored["labels"]["lexical_cue"]
+    ge_fits = [f for f in fits if list(f[1]) == ["go_emotions"]]
+    assert len(ge_fits) == 1
+    y, covs = ge_fits[0]
+    x = covs["go_emotions"]
+    # The fit uses the pooled interaction and the stored GoEmotions frames.
+    np.testing.assert_allclose(
+        y.mean(), stored["confirmatory"]["pooled_H2"]["mean"], rtol=1e-12
+    )
+    np.testing.assert_array_equal(
+        x, stored["text_baselines"]["go_emotions"]["I_per_frame"]
+    )
+
+    n = y.size
+    x_mat = np.column_stack([np.ones(n), x])
+    xtx_inv = np.linalg.inv(x_mat.T @ x_mat)
+    beta = xtx_inv @ (x_mat.T @ y)
+    s2 = float(np.sum((y - x_mat @ beta) ** 2)) / (n - 2)
+    se = np.sqrt(s2 * np.diag(xtx_inv))
+    t0 = beta[0] / se[0]
+    ge = lex["go_emotions_intercept"]
+    np.testing.assert_allclose(ge["intercept"], beta[0], rtol=1e-10)
+    np.testing.assert_allclose(ge["slope"], beta[1], rtol=1e-10)
+    np.testing.assert_allclose(ge["se"], se[0], rtol=1e-10)
+    np.testing.assert_allclose(ge["t"], t0, rtol=1e-10)
+    np.testing.assert_allclose(
+        ge["p_one_sided"], stats.t.sf(t0, n - 2), rtol=1e-8
+    )
+    assert ge["beyond_classifier"] is bool(ge["p_one_sided"] < 0.05)
+    # With GoEmotions scored, the multi-covariate fit takes all three.
+    assert lex["covariate_ols"]["covariates"] == [
+        "bow_logistic",
+        "static_diffmean",
+        "go_emotions",
+    ]
+    assert lex["covariate_ols"]["df"] == n - 4
