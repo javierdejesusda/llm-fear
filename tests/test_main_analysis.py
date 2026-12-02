@@ -281,6 +281,15 @@ def test_run_full_analysis_emits_all_tables_from_synthetic_main_pass(
         (tables_dir / "all_results.json").read_text(encoding="utf-8")
     )
     assert loaded["gates"]["K"] in (0, 1, 2, 3)
+    # Wording rule (S11 / plan 4.4): every reader-facing output keeps the
+    # stimulus limitation.
+    assert results["outcome_row"]["wording_limitation"] == (
+        "Screened, not validated by people."
+    )
+    t2_text = (tables_dir / "T2_positioning.md").read_text(encoding="utf-8")
+    assert "screened, not validated by people." in t2_text
+    t4_text = (tables_dir / "T4_models_gates.md").read_text(encoding="utf-8")
+    assert "Stimuli were screened, not validated by people." in t4_text
 
 
 def test_run_full_analysis_k2_confirmatory_pipeline(
