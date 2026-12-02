@@ -2900,7 +2900,7 @@ def _emit_all_tables(
     _write_table_bundle(
         tables_dir,
         "T4_models_gates",
-        "Table 4. Model panel, frozen layers, and preregistered gate outcomes",
+        "Table 4. Model panel, frozen layers, and pre-specified gate outcomes",
         [
             "Checkpoint",
             "Repository",
@@ -3436,11 +3436,11 @@ def _emit_all_tables(
         ),
     )
 
-    # ST8: Deviations from preregistration
+    # ST8: Deviations from the pre-specified protocol
     _write_table_bundle(
         tables_dir,
         "ST8_deviations",
-        "Table ST8. Deviations from the preregistered protocol",
+        "Table ST8. Deviations from the pre-specified protocol",
         ["ID", "Stage", "Deviation", "Impact on inference"],
         [
             [
@@ -3448,14 +3448,21 @@ def _emit_all_tables(
                 "WP1 freeze / registration",
                 (
                     "External Zenodo DOI upload and public OSF timestamp "
-                    "deferred until manuscript submission; frozen_stimuli.json "
-                    "(SHA-256 4dcb36ee...), blinded deposit zip, and 17-section"
-                    " preregistration draft were locked locally at git commit "
-                    "a3f132f before any core activation or gate was read."
+                    "deferred until manuscript submission. The stimuli "
+                    "(frozen_stimuli.json, SHA-256 4dcb36ee...) and the blinded"
+                    " deposit zip were frozen locally with code commit a3f132f "
+                    "before any core activation or gate was read. The "
+                    "17-section analysis plan was written before the "
+                    "confirmatory read, but no hash of its text was recorded "
+                    "before the main pass, and the file was last edited "
+                    "afterwards (2026-11-29 23:23 +0100, a documentation pass)."
                 ),
                 (
-                    "None on statistical protocol; external DOI/OSF links are "
-                    "added prior to submission."
+                    "The plan cannot be shown by a third-party time stamp to "
+                    "predate data collection, so the study is reported as "
+                    "pre-specified, not preregistered; the stimulus freeze is "
+                    "shown by its SHA-256; external DOI/OSF links are added "
+                    "before submission."
                 ),
             ],
             [

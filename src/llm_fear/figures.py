@@ -4434,7 +4434,7 @@ def _write_captions(
             f"EmoBank valence/arousal cosines on {disp}; (b) six-emotion "
             f"double dissociation on {disp} (triangles mark peak emotion per "
             "stimulus set); (c) pooled primary double dissociation across "
-            "gated primary models for the preregistered FS check."
+            "gated primary models for the pre-specified FS check."
         ),
         (
             f"- **S8 (S8_read_positions.pdf, 140 mm):** H1 and H2 (val SD, "

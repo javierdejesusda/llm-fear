@@ -205,6 +205,8 @@ def test_generate_all_figures_writes_19_vector_pdfs_and_csvs(
     assert "unless the axis states otherwise" in cap_text
     assert "50% (chance) in white" in cap_text
     assert "lower colorbar extension" not in cap_text
+    assert "for the pre-specified FS check." in cap_text
+    assert "preregistered" not in cap_text.lower()
 
     f5_csv = (figs_dir / "F5_readers_baselines.csv").read_text(encoding="utf-8")
     assert "val_sd" in f5_csv

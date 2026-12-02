@@ -290,6 +290,25 @@ def test_run_full_analysis_emits_all_tables_from_synthetic_main_pass(
     assert "screened, not validated by people." in t2_text
     t4_text = (tables_dir / "T4_models_gates.md").read_text(encoding="utf-8")
     assert "Stimuli were screened, not validated by people." in t4_text
+    # Wording rule (S6): no hash of the analysis plan predates the main pass,
+    # so the protocol is called pre-specified, never preregistered.
+    assert (
+        "Table 4. Model panel, frozen layers, and pre-specified gate outcomes"
+        in t4_text
+    )
+    st8_text = (tables_dir / "ST8_deviations.md").read_text(encoding="utf-8")
+    assert "Table ST8. Deviations from the pre-specified protocol" in st8_text
+    assert "preregistered" not in t4_text.lower()
+    d1_rows = [row for row in st8_text.splitlines() if row.startswith("| D1 ")]
+    assert len(d1_rows) == 1
+    # Only the D1 row may name the word, to say the study is not preregistered.
+    for line in st8_text.splitlines():
+        if line != d1_rows[0]:
+            assert "preregistered" not in line.lower()
+    assert "pre-specified, not preregistered" in d1_rows[0]
+    assert "4dcb36ee" in d1_rows[0]
+    assert "2026-11-29 23:23 +0100" in d1_rows[0]
+    assert "locked locally" not in d1_rows[0]
 
 
 def test_run_full_analysis_k2_confirmatory_pipeline(
