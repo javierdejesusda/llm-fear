@@ -6,6 +6,7 @@ import json
 import pathlib
 
 import numpy as np
+from scipy import stats
 
 from llm_fear import main_analysis, main_pass, models, stimuli
 
@@ -209,6 +210,62 @@ def test_systematic_share_and_partial_spearman_coupling() -> None:
         x, y, cov, n_perms=500, seed=0
     )
     assert psp["partial_rho"] > 0.5 and psp["p_value"] < 0.01
+
+
+def test_covariate_ols_matches_independent_least_squares() -> None:
+    rng = np.random.default_rng(11)
+    n = 40
+    covs = {
+        "bow_logistic": rng.normal(0.0, 1.0, size=n),
+        "static_diffmean": rng.normal(0.0, 0.5, size=n),
+        "go_emotions": rng.normal(0.2, 1.5, size=n),
+    }
+    y = (
+        0.4
+        + 0.3 * covs["bow_logistic"]
+        - 0.2 * covs["static_diffmean"]
+        + 0.1 * covs["go_emotions"]
+        + rng.normal(0.0, 0.25, size=n)
+    )
+
+    got = main_analysis.covariate_ols(y, covs)
+
+    x_mat = np.column_stack([np.ones(n), *covs.values()])
+    xtx_inv = np.linalg.inv(x_mat.T @ x_mat)
+    beta = xtx_inv @ (x_mat.T @ y)
+    df = n - x_mat.shape[1]
+    s2 = float(np.sum((y - x_mat @ beta) ** 2)) / df
+    se = np.sqrt(s2 * np.diag(xtx_inv))
+    t0 = beta[0] / se[0]
+    assert set(got) == {
+        "intercept",
+        "se",
+        "t",
+        "p_one_sided",
+        "df",
+        "n",
+        "covariates",
+        "coefficients",
+    }
+    assert got["covariates"] == [
+        "bow_logistic",
+        "static_diffmean",
+        "go_emotions",
+    ]
+    assert got["n"] == n
+    assert got["df"] == df
+    np.testing.assert_allclose(got["intercept"], beta[0], rtol=1e-10)
+    np.testing.assert_allclose(got["se"], se[0], rtol=1e-10)
+    np.testing.assert_allclose(got["t"], t0, rtol=1e-10)
+    np.testing.assert_allclose(
+        got["p_one_sided"], stats.t.sf(t0, df), rtol=1e-8
+    )
+    assert list(got["coefficients"]) == got["covariates"]
+    for idx, name in enumerate(got["covariates"], start=1):
+        coef = got["coefficients"][name]
+        assert set(coef) == {"beta", "se"}
+        np.testing.assert_allclose(coef["beta"], beta[idx], rtol=1e-10)
+        np.testing.assert_allclose(coef["se"], se[idx], rtol=1e-10)
 
 
 def test_run_full_analysis_emits_all_tables_from_synthetic_main_pass(
@@ -436,6 +493,22 @@ def test_run_full_analysis_k2_confirmatory_pipeline(
         is True
     )
     assert "pooled_nulls" in results["confirmatory"]
+    # The multi-covariate OLS on the pooled interaction is stored, so the
+    # figure summary and the guide can quote one value. GoEmotions is off
+    # here, so only the two lexical baselines enter the model.
+    stored = json.loads(
+        (tables_dir / "all_results.json").read_text(encoding="utf-8")
+    )
+    ols = stored["labels"]["lexical_cue"]["covariate_ols"]
+    assert ols["covariates"] == ["bow_logistic", "static_diffmean"]
+    n_frames = len(stored["text_baselines"]["bow_logistic"]["I_per_frame"])
+    assert ols["n"] == n_frames
+    assert ols["df"] == n_frames - 3
+    for field in ("intercept", "se", "t", "p_one_sided"):
+        assert np.isfinite(ols[field]), field
+    assert list(ols["coefficients"]) == ols["covariates"]
+    for coef in ols["coefficients"].values():
+        assert np.isfinite(coef["beta"]) and np.isfinite(coef["se"])
     assert results["mixed_model"] is not None
     assert results["mixed_model"]["converged"] is True
     assert isinstance(results["outcome_row"]["row"], str)

@@ -332,29 +332,6 @@ def _ols_fit_with_band(
     return xg, yg, 1.96 * se_band
 
 
-def _ols_covariate_intercept(
-    y: np.ndarray, covs: Sequence[np.ndarray]
-) -> dict[str, float]:
-    """Computes OLS intercept, SE, and t-stat controlling for covariates."""
-    yv = np.asarray(y, dtype=np.float64)
-    cols = [np.ones_like(yv)]
-    for c in covs:
-        cols.append(np.asarray(c, dtype=np.float64))
-    x_mat = np.column_stack(cols)
-    beta, _, _, _ = np.linalg.lstsq(x_mat, yv, rcond=None)
-    resid = yv - x_mat @ beta
-    dof = max(1, yv.size - x_mat.shape[1])
-    s2 = float(np.sum(resid**2)) / dof
-    cov_b = s2 * np.linalg.pinv(x_mat.T @ x_mat)
-    se0 = math.sqrt(max(0.0, float(cov_b[0, 0])))
-    t0 = float(beta[0] / se0) if se0 > 1e-12 else 0.0
-    return {
-        "intercept": float(beta[0]),
-        "se": se0,
-        "t": t0,
-    }
-
-
 def _ci_triplet(stats: Mapping[str, Any]) -> tuple[float, float, float]:
     """Reads the mean and 95% CI bounds of a summary-statistics mapping.
 
@@ -2166,10 +2143,10 @@ def _plot_f5_readers_baselines(
     ax_sc.fill_between(
         xg, yg - band, yg + band, color=OKABE_ITO[1], alpha=0.14, linewidth=0.0
     )
-    cov_list = [bow_i, stat_i]
+    ols_covs = {"bow_logistic": bow_i, "static_diffmean": stat_i}
     if "go_emotions" in txt:
-        cov_list.append(
-            np.asarray(txt["go_emotions"]["I_per_frame"], dtype=np.float64)
+        ols_covs["go_emotions"] = np.asarray(
+            txt["go_emotions"]["I_per_frame"], dtype=np.float64
         )
     # Compute pooled 3-covariate OLS when K >= 2, else display model.
     if k_gated >= 2:
@@ -2186,7 +2163,7 @@ def _plot_f5_readers_baselines(
         ols_y = prim_i
         ols_tag = disp
         ratio_num = prim_h2
-    ols_info = _ols_covariate_intercept(ols_y, cov_list)
+    ols_info = main_analysis.covariate_ols(ols_y, ols_covs)
     ratio_x = ratio_num / stat_h2 if abs(stat_h2) > 1e-6 else float("nan")
     ax_sc.axhline(0.0, color=_REF_COLOR, linestyle="--", linewidth=0.55)
     ax_sc.axvline(0.0, color=_REF_COLOR, linestyle="--", linewidth=0.55)
@@ -2199,7 +2176,7 @@ def _plot_f5_readers_baselines(
         0.03,
         0.97,
         f"{ols_tag} neural / static = {ratio_str}\n"
-        f"{ols_tag} {len(cov_list)}-cov OLS intercept: "
+        f"{ols_tag} {len(ols_covs)}-cov OLS intercept: "
         f"{ols_info['intercept']:+.3f} val SD\n"
         f"(t = {ols_info['t']:.1f}; {ols_tag} BoW rho = {bow_rho:.2f})",
         transform=ax_sc.transAxes,

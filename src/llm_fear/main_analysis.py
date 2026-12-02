@@ -864,6 +864,55 @@ def partial_spearman_permutation_test(
     return {"partial_rho": obs, "p_value": float((1 + ge) / (1 + n_perms))}
 
 
+def covariate_ols(
+    y: ArrayLike, covariates: Mapping[str, ArrayLike]
+) -> dict[str, Any]:
+    """Fits an OLS intercept test of ``y`` controlling for named covariates.
+
+    The covariates are entered uncentered, so the intercept is the part of
+    ``y`` that remains when every covariate score is zero. The intercept is
+    tested one-sided (greater than zero) against a t distribution with
+    ``n - 1 - n_covariates`` degrees of freedom.
+
+    Args:
+        y: Outcome per-frame vector (e.g., pooled fear interaction ``I``).
+        covariates: Ordered mapping from covariate name to its per-frame
+            vector (e.g., the text-baseline interactions).
+
+    Returns:
+        Dict with ``intercept``, its ``se``, ``t`` and ``p_one_sided``, the
+        residual ``df``, the number of frames ``n``, the ``covariates`` names
+        in model order, and ``coefficients`` mapping each name to its
+        ``beta`` and ``se``.
+    """
+    yv = np.asarray(y, dtype=np.float64)
+    names = list(covariates)
+    cols = [np.ones_like(yv)]
+    for name in names:
+        cols.append(np.asarray(covariates[name], dtype=np.float64))
+    x_mat = np.column_stack(cols)
+    beta, _, _, _ = np.linalg.lstsq(x_mat, yv, rcond=None)
+    resid = yv - x_mat @ beta
+    dof = max(1, yv.size - x_mat.shape[1])
+    s2 = float(np.sum(resid**2)) / dof
+    cov_b = s2 * np.linalg.pinv(x_mat.T @ x_mat)
+    se = [math.sqrt(max(0.0, float(cov_b[j, j]))) for j in range(len(cols))]
+    t0 = float(beta[0]) / se[0] if se[0] > _EPS else 0.0
+    return {
+        "intercept": float(beta[0]),
+        "se": se[0],
+        "t": t0,
+        "p_one_sided": float(stats.t.sf(t0, df=dof)),
+        "df": dof,
+        "n": int(yv.size),
+        "covariates": names,
+        "coefficients": {
+            name: {"beta": float(beta[j]), "se": se[j]}
+            for j, name in enumerate(names, start=1)
+        },
+    }
+
+
 def compute_text_baselines(
     datasets: main_pass.DatasetPaths,
     *,
@@ -2330,6 +2379,7 @@ def run_full_analysis(
         "static_H2_p": stat_p,
         "flagged": lexical_flagged,
         "go_emotions_intercept": None,
+        "covariate_ols": None,
     }
 
     if k_count > 0:
@@ -2489,22 +2539,21 @@ def run_full_analysis(
                     "beyond_classifier": bool(p_a < 0.05),
                 }
             else:
-                design = np.column_stack([np.ones(x_ctx.size), x_ctx])
-                beta, *_ = np.linalg.lstsq(design, pool_i, rcond=None)
-                resid = pool_i - design @ beta
-                s2 = float(np.sum(resid**2)) / max(1, x_ctx.size - 2)
-                cov_b = s2 * np.linalg.pinv(design.T @ design)
-                se_a = math.sqrt(max(float(cov_b[0, 0]), 0.0))
-                t_a = float(beta[0]) / se_a if se_a > _EPS else 0.0
-                p_a = float(stats.t.sf(t_a, df=max(1, x_ctx.size - 2)))
+                ge_ols = covariate_ols(pool_i, {"go_emotions": x_ctx})
                 labels_out["lexical_cue"]["go_emotions_intercept"] = {
-                    "intercept": float(beta[0]),
-                    "slope": float(beta[1]),
-                    "se": se_a,
-                    "t": t_a,
-                    "p_one_sided": p_a,
-                    "beyond_classifier": bool(p_a < 0.05),
+                    "intercept": ge_ols["intercept"],
+                    "slope": ge_ols["coefficients"]["go_emotions"]["beta"],
+                    "se": ge_ols["se"],
+                    "t": ge_ols["t"],
+                    "p_one_sided": ge_ols["p_one_sided"],
+                    "beyond_classifier": bool(ge_ols["p_one_sided"] < 0.05),
                 }
+
+        # All text baselines together (BoW, static DiffMean, and GoEmotions
+        # when scored): the intercept is the pooled interaction left over.
+        labels_out["lexical_cue"]["covariate_ols"] = covariate_ols(
+            pool_i, text_i_vectors
+        )
 
         # Beyond valence label (pooled orthogonalized fear H2).
         orth_pool_i = _pool_mean(
