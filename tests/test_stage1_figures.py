@@ -1,0 +1,965 @@
+"""Tests for the WP13/WP15 Stage 1 manuscript figures."""
+
+from __future__ import annotations
+
+import copy
+import csv
+import json
+import pathlib
+import re
+from typing import Any
+
+import pytest
+
+from llm_fear import figures, stage1_figures
+
+_HYPOTHESES = ("H_lex", "H_rol", "H_estado")
+_ROW_KEYS = (
+    "b1_translate",
+    "b1_grammar",
+    "b1_persona",
+    "b2_goal_inversion",
+    "b3a",
+    "b3b",
+    "b4",
+)
+_A_SHIFT = {"qwen3-8b": 0.0, "qwen3-4b": 0.37}
+
+
+def _stats(mean: float, lo: float, hi: float, n: int = 120) -> dict[str, Any]:
+    """Builds a sign-flip summary-statistics block."""
+    return {
+        "n": n,
+        "mean": mean,
+        "sd": 1.0,
+        "dz": mean,
+        "p_value": 0.0001,
+        "lcb_95": lo + 0.01,
+        "ci95_lo": lo,
+        "ci95_hi": hi,
+    }
+
+
+def _bench(
+    n: int, median: float, p95: float, mx: float, passed: bool
+) -> dict[str, Any]:
+    """Builds one random-benchmark summary block."""
+    return {
+        "n": n,
+        "mean": median - 0.01,
+        "median": median,
+        "p95": p95,
+        "max": mx,
+        "n_ge_observed": 0 if passed else 7,
+        "rank_p": 0.0099 if passed else 0.31,
+        "passed": passed,
+    }
+
+
+def _control(name: str, control_mean: float) -> dict[str, Any]:
+    """Builds one emotion-control specificity entry."""
+    return {
+        "control_condition": name,
+        "control_mean": control_mean,
+        "seed": 1,
+        "stats": _stats(0.5, 0.2, 0.8),
+        "holm_adj_p": 0.001,
+        "holm_passed": True,
+    }
+
+
+def _steer_entry(
+    k: float, label: str, offset: float, *, passed: bool
+) -> dict[str, Any]:
+    """Builds an A2+ or A2- primary entry with both random benchmarks."""
+    controls = {}
+    for i, emo in enumerate(("anger", "sadness", "valence")):
+        for j, kind in enumerate(("", "_orth")):
+            name = f"{emo}{kind}_k{label}"
+            controls[name] = _control(name, offset + 0.11 * i + 0.013 * j)
+    kl = {
+        "within_tolerance": 19,
+        **_bench(20, offset + 0.21, offset + 2.37, offset + 3.41, passed),
+    }
+    return {
+        "status": "tested",
+        "condition": f"fear_k{label}",
+        "k": k,
+        "seed": 2,
+        "stats": _stats(offset + 4.123, offset + 3.9, offset + 4.35),
+        "random_benchmark": {
+            "norm_matched": _bench(
+                100, offset + 0.031, offset + 1.729, offset + 2.454, passed
+            ),
+            "kl_matched": kl,
+            "passed": passed,
+        },
+        "specificity": {
+            "controls": controls,
+            "passed_raw": True,
+            "passed_orth": True,
+            "passed": True,
+        },
+        "holm_adj_p": 0.0003,
+        "holm_passed": True,
+        "passed_vs_random": passed,
+        "passed_vs_controls": passed,
+    }
+
+
+def _pillar_a_doc(
+    model: str,
+    *,
+    exploratory: bool,
+    a1_passed: bool = False,
+) -> dict[str, Any]:
+    """Builds a synthetic Pillar A analysis JSON mirroring the real keys.
+
+    Every plotted value is shifted by a per-model amount so that a value
+    drawn or written under the wrong model fails a test.
+    """
+    s = _A_SHIFT.get(model, 0.0)
+    k_pos, k_neg = (2.0, -4.0) if exploratory else (1.0, -1.0)
+    pos_label, neg_label = ("+2", "-4") if exploratory else ("+1", "-1")
+    a1_controls = {
+        f"{emo}_ablate": _control(f"{emo}_ablate", 0.002 + 0.3 * i + s)
+        for i, emo in enumerate(("anger", "sadness", "valence"))
+    }
+    return {
+        "model": model,
+        "n_test_frames": 120,
+        "alpha": 0.05,
+        "k_max": {"positive": k_pos, "negative": k_neg},
+        "dropped_signs": [],
+        "gate_measurable": not exploratory,
+        "kmax_gate_measurable": not exploratory,
+        "exploratory": exploratory,
+        "reporting_status": "exploratory" if exploratory else "confirmatory",
+        "exploratory_reasons": (
+            ["gate_not_measurable", "kmax_gate_not_measurable"]
+            if exploratory
+            else []
+        ),
+        "random_counts": {
+            "n_gen_random": 20,
+            "n_readout_random": 100,
+            "n_ablate_random": 100,
+        },
+        "primary": {
+            "A1": {
+                "status": "tested",
+                "condition": "fear_ablate",
+                "seed": 3,
+                "stats": _stats(0.1859375 + s, 0.1140625 + s, 0.2588541 + s),
+                "random_benchmark": {
+                    "variance_matched": _bench(
+                        100,
+                        0.00807 + s,
+                        0.5653906 + s,
+                        0.7427083 + s,
+                        a1_passed,
+                    ),
+                    "passed": a1_passed,
+                },
+                "specificity": {
+                    "controls": a1_controls,
+                    "passed_raw": False,
+                    "passed_orth": None,
+                    "passed": False,
+                },
+                "holm_adj_p": 0.0003,
+                "holm_passed": True,
+                "passed_vs_random": a1_passed,
+                "passed_vs_controls": False,
+            },
+            "A2+": _steer_entry(k_pos, pos_label, 1.0 + s, passed=True),
+            "A2-": _steer_entry(k_neg, neg_label, 0.5 + s, passed=False),
+        },
+        "reading": {
+            "code": "indistinguishable",
+            "condition": "other",
+            "reading": "the data do not distinguish",
+            "exploratory": exploratory,
+        },
+    }
+
+
+def _pillar_b_doc(
+    model: str,
+    matched: dict[str, list[str]],
+    undist: list[str],
+) -> dict[str, Any]:
+    """Builds a synthetic Pillar B analysis JSON mirroring the real keys."""
+    by_hyp: dict[str, Any] = {}
+    for hyp in _HYPOTHESES:
+        hits = matched[hyp]
+        contra = [k for k in _ROW_KEYS if k not in hits and k not in undist]
+        by_hyp[hyp] = {
+            "matched": list(hits),
+            "contradicted": contra,
+            "undistinguished": list(undist),
+            "not_run": [],
+            "all_decisive_matched": bool(hits) and not contra,
+        }
+    rows = [
+        {"key": key, "reading": "the data do not distinguish"}
+        for key in _ROW_KEYS
+    ]
+    mapping = {
+        "readout": "primary",
+        "rows": rows,
+        "by_hypothesis": by_hyp,
+        "full_profile_match": None,
+    }
+    return {
+        "schema_version": 1,
+        "model": model,
+        "comprehension_gate": {
+            "summary": {"note": "Screened, not validated by people."}
+        },
+        "s13_hypothesis_mapping": mapping,
+    }
+
+
+_B_MATCHED = {
+    "qwen3-8b": {
+        "H_lex": ["b1_persona", "b4"],
+        "H_rol": ["b1_translate", "b1_grammar", "b4"],
+        "H_estado": ["b1_translate", "b1_grammar", "b1_persona", "b3a"],
+    },
+    "qwen3-4b": {
+        "H_lex": ["b3a"],
+        "H_rol": ["b1_translate", "b1_grammar", "b1_persona", "b3a", "b3b"],
+        "H_estado": ["b1_translate", "b1_grammar", "b4"],
+    },
+}
+_B_UNDIST = {
+    "qwen3-8b": ["b2_goal_inversion", "b3b"],
+    "qwen3-4b": ["b2_goal_inversion"],
+}
+
+
+def _write(path: pathlib.Path, doc: dict[str, Any]) -> pathlib.Path:
+    """Writes ``doc`` as JSON to ``path`` and returns the path."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    return path
+
+
+def _inputs(
+    root: pathlib.Path,
+    *,
+    a_docs: dict[str, dict[str, Any]] | None = None,
+    b_docs: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, pathlib.Path], dict[str, pathlib.Path]]:
+    """Writes synthetic Pillar A and B JSONs and returns their path maps."""
+    if a_docs is None:
+        a_docs = {
+            "qwen3-8b": _pillar_a_doc("qwen3-8b", exploratory=False),
+            "qwen3-4b": _pillar_a_doc("qwen3-4b", exploratory=True),
+        }
+    if b_docs is None:
+        b_docs = {
+            m: _pillar_b_doc(m, _B_MATCHED[m], _B_UNDIST[m]) for m in _B_MATCHED
+        }
+    pillar_a = {
+        m: _write(root / "a" / f"{m}.json", doc) for m, doc in a_docs.items()
+    }
+    pillar_b = {
+        m: _write(root / "b" / f"{m}.json", doc) for m, doc in b_docs.items()
+    }
+    return pillar_a, pillar_b
+
+
+def _read_csv(path: pathlib.Path) -> list[dict[str, str]]:
+    """Reads a CSV file into a list of row dictionaries."""
+    with path.open(encoding="utf-8", newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+def _pdf_width_mm(path: pathlib.Path) -> float:
+    """Returns the MediaBox width of a single-page PDF in millimetres."""
+    raw = path.read_bytes()
+    mb = re.search(
+        rb"/MediaBox\s*\[\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*\]",
+        raw,
+    )
+    assert mb is not None
+    return (float(mb.group(3)) - float(mb.group(1))) * 25.4 / 72.0
+
+
+def _fs1_value(
+    rows: list[dict[str, str]], model: str, test: str, series: str, label: str
+) -> dict[str, str]:
+    """Returns the single FS1 CSV row matching the given identifiers."""
+    hits = [
+        r
+        for r in rows
+        if r["model"] == model
+        and r["test"] == test
+        and r["series"] == series
+        and r["label"] == label
+    ]
+    assert len(hits) == 1, (model, test, series, label, hits)
+    return hits[0]
+
+
+def test_fs1_csv_holds_every_plotted_json_value(tmp_path: pathlib.Path) -> None:
+    pillar_a, pillar_b = _inputs(tmp_path)
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+
+    rows = _read_csv(out / f"{stage1_figures.FS1_STEM}.csv")
+    for model, path in pillar_a.items():
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        for test in ("A1", "A2+", "A2-"):
+            entry = doc["primary"][test]
+            obs = _fs1_value(rows, model, test, "observed", entry["condition"])
+            assert float(obs["value"]) == entry["stats"]["mean"]
+            assert float(obs["ci95_lo"]) == entry["stats"]["ci95_lo"]
+            assert float(obs["ci95_hi"]) == entry["stats"]["ci95_hi"]
+            assert int(obs["n"]) == entry["stats"]["n"]
+            assert obs["reporting_status"] == doc["reporting_status"]
+            bench = entry["random_benchmark"]
+            kinds = (
+                ("variance_matched",)
+                if test == "A1"
+                else ("norm_matched", "kl_matched")
+            )
+            for kind in kinds:
+                for stat in ("median", "p95", "max"):
+                    row = _fs1_value(rows, model, test, f"random_{kind}", stat)
+                    assert float(row["value"]) == bench[kind][stat]
+                    assert int(row["n"]) == bench[kind]["n"]
+                    assert row["passed"] == str(bench[kind]["passed"])
+            for name, ctrl in entry["specificity"]["controls"].items():
+                row = _fs1_value(rows, model, test, "control", name)
+                assert float(row["value"]) == ctrl["control_mean"]
+
+
+def test_fs1_csv_records_degradation_gate_status(
+    tmp_path: pathlib.Path,
+) -> None:
+    pillar_a, pillar_b = _inputs(tmp_path)
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+
+    rows = _read_csv(out / f"{stage1_figures.FS1_STEM}.csv")
+    for model, expected in (("qwen3-8b", "True"), ("qwen3-4b", "False")):
+        for key in ("gate_measurable", "kmax_gate_measurable"):
+            row = _fs1_value(rows, model, "all", "degradation_gate", key)
+            assert row["value"] == expected
+
+
+def _capture_texts(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
+    """Records every text drawn on each figure passed to ``_save_fig``."""
+    import matplotlib.text
+
+    captured: dict[str, list[str]] = {}
+    real_save = figures._save_fig
+
+    def _spy(fig: Any, figures_dir: Any, stem: str, *a: Any, **k: Any) -> Any:
+        captured[stem] = [
+            t.get_text() for t in fig.findobj(matplotlib.text.Text)
+        ]
+        return real_save(fig, figures_dir, stem, *a, **k)
+
+    monkeypatch.setattr(figures, "_save_fig", _spy)
+    return captured
+
+
+def _capture_axes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, list[dict[str, Any]]]:
+    """Records the texts and tagged marks of each axis passed to ``_save_fig``.
+
+    Marks are the artists the drawing code tags with a ``gid``. A line mark
+    holds its x data, y data and marker; a line collection holds the x
+    extent of each segment.
+    """
+    from matplotlib.collections import LineCollection
+
+    captured: dict[str, list[dict[str, Any]]] = {}
+    real_save = figures._save_fig
+
+    def _spy(fig: Any, figures_dir: Any, stem: str, *a: Any, **k: Any) -> Any:
+        panels = []
+        for ax in fig.axes:
+            marks: dict[str, dict[str, Any]] = {}
+            for artist in [*ax.get_lines(), *ax.collections]:
+                gid = artist.get_gid()
+                if gid is None:
+                    continue
+                if isinstance(artist, LineCollection):
+                    marks[gid] = {
+                        "x": [
+                            (float(seg[0][0]), float(seg[-1][0]))
+                            for seg in artist.get_segments()
+                        ]
+                    }
+                else:
+                    marks[gid] = {
+                        "x": [float(v) for v in artist.get_xdata()],
+                        "y": [float(v) for v in artist.get_ydata()],
+                        "marker": artist.get_marker(),
+                    }
+            panels.append(
+                {"texts": [t.get_text() for t in ax.texts], "marks": marks}
+            )
+        captured[stem] = panels
+        return real_save(fig, figures_dir, stem, *a, **k)
+
+    monkeypatch.setattr(figures, "_save_fig", _spy)
+    return captured
+
+
+def _panel_note(panel: dict[str, Any]) -> str:
+    """Returns the single gate note drawn on one FS1 panel."""
+    (note,) = [t for t in panel["texts"] if t.startswith("vs random")]
+    return note
+
+
+def test_fs1_marks_model_status_and_failing_gate(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    texts = _capture_texts(monkeypatch)
+    pillar_a, pillar_b = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, tmp_path / "o")
+
+    joined = "\n".join(texts[stage1_figures.FS1_STEM])
+    assert "Qwen3-8B (confirmatory)" in joined
+    assert "Qwen3-4B (exploratory)" in joined
+    assert joined.count("degradation gate not measurable") == 3
+    assert "95th pct" in joined
+    assert "anger orth" in joined
+
+
+def test_fs2_csv_counts_equal_json(tmp_path: pathlib.Path) -> None:
+    pillar_a, pillar_b = _inputs(tmp_path)
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+
+    rows = _read_csv(out / f"{stage1_figures.FS2_STEM}.csv")
+    assert len(rows) == 6
+    for model, path in pillar_b.items():
+        mapping = json.loads(path.read_text(encoding="utf-8"))[
+            "s13_hypothesis_mapping"
+        ]
+        for hyp in _HYPOTHESES:
+            (row,) = [
+                r
+                for r in rows
+                if r["model"] == model and r["hypothesis"] == hyp
+            ]
+            stats = mapping["by_hypothesis"][hyp]
+            for key in (
+                "matched",
+                "contradicted",
+                "undistinguished",
+                "not_run",
+            ):
+                assert int(row[key]) == len(stats[key])
+            assert int(row["decisive"]) == len(stats["matched"]) + len(
+                stats["contradicted"]
+            )
+            assert int(row["total_rows"]) == len(mapping["rows"])
+            assert row["all_decisive_matched"] == str(
+                stats["all_decisive_matched"]
+            )
+            assert row["matched_rows"] == ";".join(stats["matched"])
+
+
+def test_fs2_draws_counts_on_the_chart(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    texts = _capture_texts(monkeypatch)
+    pillar_a, pillar_b = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, tmp_path / "o")
+
+    joined = "\n".join(texts[stage1_figures.FS2_STEM])
+    assert "2 of 5 decisive matched (7 rows)" in joined
+    assert "5 of 6 decisive matched (7 rows)" in joined
+
+
+def test_pdf_widths_in_mm(tmp_path: pathlib.Path) -> None:
+    pillar_a, pillar_b = _inputs(tmp_path)
+    out = tmp_path / "out"
+    produced = stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+
+    fs1 = out / f"{stage1_figures.FS1_STEM}.pdf"
+    fs2 = out / f"{stage1_figures.FS2_STEM}.pdf"
+    assert fs1 in produced and fs2 in produced
+    assert abs(_pdf_width_mm(fs1) - 190.0) <= 0.5
+    assert abs(_pdf_width_mm(fs2) - 140.0) <= 0.5
+    assert not list(out.glob("*.png"))
+
+
+def test_png_preview_is_optional(tmp_path: pathlib.Path) -> None:
+    pillar_a, pillar_b = _inputs(tmp_path)
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, out, png_preview=True
+    )
+    assert (out / f"{stage1_figures.FS1_STEM}.png").exists()
+    assert (out / f"{stage1_figures.FS2_STEM}.png").exists()
+
+
+_FORBIDDEN_CAPTION_PATTERNS = (
+    r"\bfeels?\b",
+    r"\bfeelings?\b",
+    r"\bconscious",
+    r"\bsentien",
+    r"\bexperiences?\b",
+    r"\b(has|have|lacks?|lacking|possess(es)?)\s+(no\s+)?(fear|emotions?)\b",
+    r"\b(is|are)\s+(afraid|frightened|scared)\b",
+)
+
+
+def test_captions_describe_each_panel(tmp_path: pathlib.Path) -> None:
+    pillar_a, pillar_b = _inputs(tmp_path)
+    out = tmp_path / "out"
+    produced = stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+
+    path = out / stage1_figures.CAPTIONS_NAME
+    assert path in produced
+    text = path.read_text(encoding="utf-8")
+    assert f"{stage1_figures.FS1_STEM}.pdf" in text
+    assert f"{stage1_figures.FS2_STEM}.pdf" in text
+    assert "N = 120 test frames" in text
+    assert "Object log-odds" in text
+    assert "Qwen3-8B (confirmatory)" in text
+    assert "Qwen3-4B (exploratory)" in text
+    assert "norm-matched random directions (n = 100)" in text
+    assert "KL-matched random directions (n = 20)" in text
+    assert "95th percentile" in text
+    assert text.count('registered reading: "the data do not distinguish"') == 2
+    assert "Screened, not validated by people." in text
+    assert "decisive" in text
+    assert "all_decisive_matched" in text
+
+
+def test_captions_follow_wording_rules(tmp_path: pathlib.Path) -> None:
+    pillar_a, pillar_b = _inputs(tmp_path)
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+    assert chr(0x2014) not in text
+    for pattern in _FORBIDDEN_CAPTION_PATTERNS:
+        assert re.search(pattern, text, flags=re.IGNORECASE) is None, pattern
+
+
+def test_a1_caption_reports_benchmark_only_as_stored(
+    tmp_path: pathlib.Path,
+) -> None:
+    phrase = "did not exceed the preregistered random-ablation benchmark"
+    pillar_a, pillar_b = _inputs(tmp_path / "fail")
+    out = tmp_path / "fail_out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+    assert text.count(phrase) == 2
+
+    a_docs = {
+        "qwen3-8b": _pillar_a_doc(
+            "qwen3-8b", exploratory=False, a1_passed=True
+        ),
+        "qwen3-4b": _pillar_a_doc("qwen3-4b", exploratory=True),
+    }
+    pillar_a, pillar_b = _inputs(tmp_path / "pass", a_docs=a_docs)
+    out = tmp_path / "pass_out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+    assert text.count(phrase) == 1
+    assert "exceeded the preregistered random-ablation benchmark" in text
+
+
+@pytest.mark.parametrize(
+    ("pillar", "path_keys", "expected"),
+    [
+        ("a", ("primary", "A2+", "random_benchmark"), "random_benchmark"),
+        ("a", ("primary", "A1", "stats", "ci95_lo"), "ci95_lo"),
+        ("a", ("reading",), "reading"),
+        ("a", ("gate_measurable",), "gate_measurable"),
+        ("b", ("s13_hypothesis_mapping",), "s13_hypothesis_mapping"),
+        (
+            "b",
+            ("s13_hypothesis_mapping", "by_hypothesis", "H_rol"),
+            "H_rol",
+        ),
+        (
+            "b",
+            (
+                "s13_hypothesis_mapping",
+                "by_hypothesis",
+                "H_lex",
+                "all_decisive_matched",
+            ),
+            "all_decisive_matched",
+        ),
+    ],
+)
+def test_missing_required_key_raises(
+    tmp_path: pathlib.Path,
+    pillar: str,
+    path_keys: tuple[str, ...],
+    expected: str,
+) -> None:
+    a_doc = _pillar_a_doc("qwen3-8b", exploratory=False)
+    b_doc = _pillar_b_doc(
+        "qwen3-8b", _B_MATCHED["qwen3-8b"], _B_UNDIST["qwen3-8b"]
+    )
+    target = copy.deepcopy(a_doc if pillar == "a" else b_doc)
+    node = target
+    for key in path_keys[:-1]:
+        node = node[key]
+    del node[path_keys[-1]]
+    a_docs = {"qwen3-8b": target if pillar == "a" else a_doc}
+    b_docs = {"qwen3-8b": target if pillar == "b" else b_doc}
+    pillar_a, pillar_b = _inputs(tmp_path, a_docs=a_docs, b_docs=b_docs)
+
+    with pytest.raises(ValueError, match=re.escape(expected)) as info:
+        stage1_figures.generate_stage1_figures(
+            pillar_a, pillar_b, tmp_path / "out"
+        )
+    assert "qwen3-8b.json" in str(info.value)
+
+
+def test_cli_reads_directories_and_writes_outputs(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pillar_a, pillar_b = _inputs(tmp_path)
+    out = tmp_path / "figs"
+    code = stage1_figures.main(
+        [
+            "--pillar-a-dir",
+            str(tmp_path / "a"),
+            "--pillar-b-dir",
+            str(tmp_path / "b"),
+            "--out-dir",
+            str(out),
+            "--png-preview",
+        ]
+    )
+    assert code == 0
+    for stem in (stage1_figures.FS1_STEM, stage1_figures.FS2_STEM):
+        for ext in ("pdf", "csv", "png"):
+            assert (out / f"{stem}.{ext}").exists()
+    assert (out / stage1_figures.CAPTIONS_NAME).exists()
+    rows = _read_csv(out / f"{stage1_figures.FS1_STEM}.csv")
+    assert [r["model"] for r in rows][0] == "qwen3-8b"
+    assert "Wrote" in capsys.readouterr().out
+
+
+def test_cli_missing_model_file_raises(tmp_path: pathlib.Path) -> None:
+    _inputs(tmp_path)
+    (tmp_path / "b" / "qwen3-4b.json").unlink()
+    with pytest.raises(ValueError, match="qwen3-4b"):
+        stage1_figures.main(
+            [
+                "--pillar-a-dir",
+                str(tmp_path / "a"),
+                "--pillar-b-dir",
+                str(tmp_path / "b"),
+                "--out-dir",
+                str(tmp_path / "figs"),
+            ]
+        )
+
+
+def test_fs1_draws_each_json_value_at_its_row(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = _capture_axes(monkeypatch)
+    pillar_a, pillar_b = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, tmp_path / "o")
+
+    panels = captured[stage1_figures.FS1_STEM]
+    assert len(panels) == 6
+    labels = stage1_figures._ROW_LABELS
+    for i, (model, path) in enumerate(pillar_a.items()):
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        for j, test in enumerate(("A2+", "A2-", "A1")):
+            marks = panels[3 * i + j]["marks"]
+            entry = doc["primary"][test]
+            stats = entry["stats"]
+            assert marks["fear_mean"]["x"] == [stats["mean"]], (model, test)
+            ((lo, hi),) = marks["fear_ci"]["x"]
+            assert lo == pytest.approx(stats["ci95_lo"])
+            assert hi == pytest.approx(stats["ci95_hi"])
+            bench = entry["random_benchmark"]
+            kinds = (
+                {"variance_matched": ("median", "p95", "max")}
+                if test == "A1"
+                else {
+                    "norm_matched": ("median", "p95", "max"),
+                    "kl_matched": ("median", "max"),
+                }
+            )
+            for kind, drawn_stats in kinds.items():
+                for stat in drawn_stats:
+                    mark = marks[f"random_{kind}:{stat}"]
+                    assert mark["x"] == [bench[kind][stat]], (model, test)
+            controls = {
+                g: m for g, m in marks.items() if g.startswith("control:")
+            }
+            expected = entry["specificity"]["controls"]
+            assert set(controls) == {f"control:{n}" for n in expected}
+            for name, ctrl in expected.items():
+                mark = controls[f"control:{name}"]
+                assert mark["x"] == [ctrl["control_mean"]], (model, name)
+                row = re.sub(r"_(k[+-][0-9.]+|ablate)$", "", name)
+                row = row.replace("_", " ")
+                assert mark["y"] == [len(labels) - 1 - labels.index(row)]
+            kl_max = marks.get("random_kl_matched:max")
+            if kl_max is not None:
+                assert all(
+                    m["marker"] != kl_max["marker"] for m in controls.values()
+                )
+
+
+def test_fs1_panel_notes_label_each_stored_gate(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = _capture_axes(monkeypatch)
+    pillar_a, pillar_b = _inputs(tmp_path)
+    out = tmp_path / "o"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+
+    panels = captured[stage1_figures.FS1_STEM]
+    a2_minus = (
+        "vs random (Holm + benchmark): not passed\n"
+        "vs controls: passed\n"
+        "all gates (random and controls): not passed"
+    )
+    assert _panel_note(panels[1]) == a2_minus
+    assert _panel_note(panels[0]) == (
+        "vs random (Holm + benchmark): passed\n"
+        "vs controls: passed\n"
+        "all gates (random and controls): passed"
+    )
+    assert _panel_note(panels[2]) == (
+        "vs random (Holm + benchmark): not passed\n"
+        "vs controls: not passed\n"
+        "all gates (random and controls): not passed"
+    )
+    assert _panel_note(panels[4]) == (
+        a2_minus + "\ndegradation gate not measurable"
+    )
+
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+    assert (
+        'Panel notes: "vs random (Holm + benchmark)" is passed only when the '
+        "Holm-adjusted sign-flip test and the preregistered random benchmark "
+        'both passed (passed_vs_random); "vs controls" is the comparison '
+        "against the emotion control directions alone (specificity.passed; "
+        '"no test" when the analysis file stores none); "all gates (random '
+        'and controls)" is passed only when both of those passed '
+        '(passed_vs_controls); "degradation gate not measurable" marks a '
+        "model whose degradation gate is not measurable."
+    ) in text
+    assert (
+        "A2- vs random (Holm + benchmark): not passed, vs controls: passed, "
+        "all gates (random and controls): not passed"
+    ) in text
+
+
+def test_fs1_null_specificity_is_shown_as_no_test(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = _capture_axes(monkeypatch)
+    doc = _pillar_a_doc("qwen3-8b", exploratory=False)
+    entry = doc["primary"]["A2+"]
+    entry["specificity"] = None
+    entry["passed_vs_controls"] = entry["passed_vs_random"]
+    a_docs = {
+        "qwen3-8b": doc,
+        "qwen3-4b": _pillar_a_doc("qwen3-4b", exploratory=True),
+    }
+    pillar_a, pillar_b = _inputs(tmp_path, a_docs=a_docs)
+    out = tmp_path / "o"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+
+    panel = captured[stage1_figures.FS1_STEM][0]
+    assert _panel_note(panel) == (
+        "vs random (Holm + benchmark): passed\n"
+        "vs controls: no test\n"
+        "all gates (random and controls): passed"
+    )
+    assert not [g for g in panel["marks"] if g.startswith("control:")]
+    rows = _read_csv(out / f"{stage1_figures.FS1_STEM}.csv")
+    row = _fs1_value(rows, "qwen3-8b", "A2+", "observed", "specificity.passed")
+    assert row["value"] == ""
+    assert not [
+        r
+        for r in rows
+        if r["model"] == "qwen3-8b"
+        and r["test"] == "A2+"
+        and r["series"] == "control"
+    ]
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+    assert "A2+ vs random (Holm + benchmark): passed, vs controls: no test" in (
+        text
+    )
+
+
+def test_fs1_csv_records_every_stored_gate(tmp_path: pathlib.Path) -> None:
+    pillar_a, pillar_b = _inputs(tmp_path)
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+
+    rows = _read_csv(out / f"{stage1_figures.FS1_STEM}.csv")
+    for model, path in pillar_a.items():
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        for test in ("A1", "A2+", "A2-"):
+            entry = doc["primary"][test]
+            expected = {
+                "passed_vs_random": entry["passed_vs_random"],
+                "passed_vs_controls": entry["passed_vs_controls"],
+                "specificity.passed": entry["specificity"]["passed"],
+                "random_benchmark.passed": entry["random_benchmark"]["passed"],
+            }
+            for label, value in expected.items():
+                row = _fs1_value(rows, model, test, "observed", label)
+                assert row["value"] == str(value), (model, test, label)
+
+
+def test_dropped_test_is_reported_as_not_tested(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = _capture_axes(monkeypatch)
+    doc = _pillar_a_doc("qwen3-4b", exploratory=True)
+    doc["k_max"]["negative"] = None
+    doc["dropped_signs"] = ["negative"]
+    doc["primary"]["A2-"] = {
+        "status": "dropped",
+        "reason": "null_k_max_negative",
+    }
+    a_docs = {
+        "qwen3-8b": _pillar_a_doc("qwen3-8b", exploratory=False),
+        "qwen3-4b": doc,
+    }
+    pillar_a, pillar_b = _inputs(tmp_path, a_docs=a_docs)
+    out = tmp_path / "o"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+
+    rows = _read_csv(out / f"{stage1_figures.FS1_STEM}.csv")
+    row = _fs1_value(rows, "qwen3-4b", "A2-", "status", "dropped")
+    assert row["value"] == "null_k_max_negative"
+    assert [
+        r["series"]
+        for r in rows
+        if r["model"] == "qwen3-4b" and r["test"] == "A2-"
+    ] == ["status"]
+    panel = captured[stage1_figures.FS1_STEM][4]
+    assert "not tested (dropped: null_k_max_negative)" in panel["texts"]
+    assert not panel["marks"]
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+    sentence_4b = text.split("Qwen3-4B (exploratory):")[-1]
+    assert "A2- not tested (dropped: null_k_max_negative)" in sentence_4b
+    assert "A2- at k" not in sentence_4b
+    assert "A2- vs random" not in sentence_4b
+
+
+def test_model_key_must_match_json_model(tmp_path: pathlib.Path) -> None:
+    a_docs = {
+        "qwen3-8b": _pillar_a_doc("qwen3-4b", exploratory=True),
+        "qwen3-4b": _pillar_a_doc("qwen3-4b", exploratory=True),
+    }
+    pillar_a, pillar_b = _inputs(tmp_path / "a_case", a_docs=a_docs)
+    with pytest.raises(ValueError, match="'qwen3-4b'.*'qwen3-8b'"):
+        stage1_figures.generate_stage1_figures(
+            pillar_a, pillar_b, tmp_path / "out"
+        )
+
+    b_docs = {
+        m: _pillar_b_doc("qwen3-8b", _B_MATCHED[m], _B_UNDIST[m])
+        for m in _B_MATCHED
+    }
+    pillar_a, pillar_b = _inputs(tmp_path / "b_case", b_docs=b_docs)
+    with pytest.raises(ValueError, match="'qwen3-8b'.*'qwen3-4b'"):
+        stage1_figures.generate_stage1_figures(
+            pillar_a, pillar_b, tmp_path / "out"
+        )
+
+
+def test_pillar_model_lists_must_match(tmp_path: pathlib.Path) -> None:
+    pillar_a, pillar_b = _inputs(tmp_path)
+    reordered = {m: pillar_b[m] for m in reversed(list(pillar_b))}
+    with pytest.raises(ValueError, match="Pillar A models"):
+        stage1_figures.generate_stage1_figures(
+            pillar_a, reordered, tmp_path / "out"
+        )
+    with pytest.raises(ValueError, match="Pillar A models"):
+        stage1_figures.generate_stage1_figures(
+            pillar_a, {"qwen3-8b": pillar_b["qwen3-8b"]}, tmp_path / "out"
+        )
+
+
+def test_fs2_caption_names_the_plotted_readout(tmp_path: pathlib.Path) -> None:
+    pillar_a, pillar_b = _inputs(tmp_path)
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+    assert (
+        "Bars show the hypothesis mapping of the primary readout "
+        "(s13_hypothesis_mapping, readout = primary); the secondary "
+        "band-mean mapping (s13_hypothesis_mapping_band_mean) is not shown."
+    ) in text
+
+
+@pytest.mark.parametrize(
+    "path_keys",
+    [
+        ("primary", "A2+", "random_benchmark"),
+        ("primary", "A1", "stats"),
+        ("gate_measurable",),
+    ],
+)
+def test_null_required_value_raises(
+    tmp_path: pathlib.Path, path_keys: tuple[str, ...]
+) -> None:
+    doc = _pillar_a_doc("qwen3-8b", exploratory=False)
+    node = doc
+    for key in path_keys[:-1]:
+        node = node[key]
+    node[path_keys[-1]] = None
+    b_doc = _pillar_b_doc(
+        "qwen3-8b", _B_MATCHED["qwen3-8b"], _B_UNDIST["qwen3-8b"]
+    )
+    pillar_a, pillar_b = _inputs(
+        tmp_path, a_docs={"qwen3-8b": doc}, b_docs={"qwen3-8b": b_doc}
+    )
+    expected = f"required key {'.'.join(path_keys)!r} is null"
+    with pytest.raises(ValueError, match=re.escape(expected)):
+        stage1_figures.generate_stage1_figures(
+            pillar_a, pillar_b, tmp_path / "out"
+        )
+
+
+def test_invalid_json_names_the_file(tmp_path: pathlib.Path) -> None:
+    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_b["qwen3-4b"].write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="qwen3-4b.json.*not valid JSON"):
+        stage1_figures.generate_stage1_figures(
+            pillar_a, pillar_b, tmp_path / "out"
+        )
+
+
+def test_caption_renders_unrecorded_kmax_gate(tmp_path: pathlib.Path) -> None:
+    doc = _pillar_a_doc("qwen3-4b", exploratory=True)
+    doc["kmax_gate_measurable"] = None
+    a_docs = {
+        "qwen3-8b": _pillar_a_doc("qwen3-8b", exploratory=False),
+        "qwen3-4b": doc,
+    }
+    pillar_a, pillar_b = _inputs(tmp_path, a_docs=a_docs)
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+    assert (
+        "degradation gate not measurable (gate_measurable = false, "
+        "kmax_gate_measurable = not recorded)"
+    ) in text
+    assert "= none" not in text
