@@ -308,7 +308,20 @@ def test_run_full_analysis_emits_all_tables_from_synthetic_main_pass(
     assert "pre-specified, not preregistered" in d1_rows[0]
     assert "4dcb36ee" in d1_rows[0]
     assert "2026-11-29 23:23 +0100" in d1_rows[0]
+    assert "a3f132f" in d1_rows[0]
     assert "locked locally" not in d1_rows[0]
+    t4_tex = (tables_dir / "T4_models_gates.tex").read_text(encoding="utf-8")
+    assert (
+        "Table 4. Model panel, frozen layers, and pre-specified gate outcomes"
+        in t4_tex
+    )
+    st8_tex = (tables_dir / "ST8_deviations.tex").read_text(encoding="utf-8")
+    assert "Table ST8. Deviations from the pre-specified protocol" in st8_tex
+    st8_csv = (tables_dir / "ST8_deviations.csv").read_text(encoding="utf-8")
+    d1_csv = [row for row in st8_csv.splitlines() if row.startswith("D1,")]
+    assert len(d1_csv) == 1
+    assert "pre-specified, not preregistered" in d1_csv[0]
+    assert "2026-11-29 23:23 +0100" in d1_csv[0]
 
 
 def test_run_full_analysis_k2_confirmatory_pipeline(
