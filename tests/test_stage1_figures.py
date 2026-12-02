@@ -429,7 +429,7 @@ def test_fs1_marks_model_status_and_failing_gate(
     joined = "\n".join(texts[stage1_figures.FS1_STEM])
     assert "Qwen3-8B (confirmatory)" in joined
     assert "Qwen3-4B (exploratory)" in joined
-    assert joined.count("degradation gate not measurable") == 3
+    assert joined.count("comprehension gate not measurable") == 3
     assert "95th pct" in joined
     assert "anger orth" in joined
 
@@ -743,7 +743,7 @@ def test_fs1_panel_notes_label_each_stored_gate(
         "vs controls (registered gate): not passed"
     )
     assert _panel_note(panels[4]) == (
-        a2_minus + "\ndegradation gate not measurable"
+        a2_minus + "\ncomprehension gate not measurable"
     )
 
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
@@ -759,8 +759,10 @@ def test_fs1_panel_notes_label_each_stored_gate(
         '(specificity.passed; "no test" when the analysis file stores none) '
         'and is not the registered control gate; "vs controls (registered '
         'gate)" is the registered test against controls, passed only when '
-        'both of those passed (passed_vs_controls); "degradation gate not '
-        'measurable" marks a model whose degradation gate is not measurable.'
+        'both of those passed (passed_vs_controls); "comprehension gate not '
+        'measurable" marks a model whose comprehension gate (criterion d of '
+        "the degradation gate) is not measurable, so criterion (d) is not "
+        "applied."
     ) in text
     assert (
         "A2- vs random (Holm + benchmark): not passed, "
@@ -966,7 +968,7 @@ def test_caption_renders_unrecorded_kmax_gate(tmp_path: pathlib.Path) -> None:
 
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
     assert (
-        "degradation gate not measurable (gate_measurable = false, "
+        "comprehension gate not measurable (gate_measurable = false, "
         "kmax_gate_measurable = not recorded)"
     ) in text
     assert "= none" not in text

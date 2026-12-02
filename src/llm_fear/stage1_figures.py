@@ -188,7 +188,7 @@ class _AModel:
 
     @property
     def gate_failing(self) -> bool:
-        """Whether the JSON records an unmeasurable degradation gate."""
+        """Whether the JSON records an unmeasurable comprehension gate."""
         return (not self.gate_measurable) or self.kmax_gate_measurable is False
 
 
@@ -704,7 +704,7 @@ def _draw_a_panel(
 
     lines = t.gate_notes
     if m.gate_failing:
-        lines.append("degradation gate not measurable")
+        lines.append("comprehension gate not measurable")
     ax.text(
         0.98,
         0.03,
@@ -1056,7 +1056,7 @@ def _fs1_model_sentence(m: _AModel) -> str:
     )
     if m.gate_failing:
         parts.append(
-            "degradation gate not measurable (gate_measurable = "
+            "comprehension gate not measurable (gate_measurable = "
             f"{_flag(m.gate_measurable)}, kmax_gate_measurable = "
             f"{_flag(m.kmax_gate_measurable)})"
         )
@@ -1140,9 +1140,10 @@ def _captions_text(
         '"no test" when the analysis file stores none) and is not the '
         'registered control gate; "vs controls (registered gate)" is the '
         "registered test against controls, passed only when both of those "
-        'passed (passed_vs_controls); "degradation gate not measurable" '
-        "marks a model whose degradation gate is not measurable. "
-        + " ".join(_fs1_model_sentence(m) for m in a_models)
+        'passed (passed_vs_controls); "comprehension gate not measurable" '
+        "marks a model whose comprehension gate (criterion d of the "
+        "degradation gate) is not measurable, so criterion (d) is not "
+        "applied. " + " ".join(_fs1_model_sentence(m) for m in a_models)
     )
     fs2 = (
         f"- **FS2 ({FS2_STEM}.pdf, 140 mm):** Pillar B dissociation rows for "
