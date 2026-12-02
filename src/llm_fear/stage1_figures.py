@@ -163,8 +163,8 @@ class _ATest:
         """
         return [
             f"vs random (Holm + benchmark): {_outcome(self.passed_vs_random)}",
-            f"vs controls: {_outcome(self.controls_passed)}",
-            "all gates (random and controls): "
+            f"control comparisons only: {_outcome(self.controls_passed)}",
+            "vs controls (registered gate): "
             + _outcome(self.passed_vs_controls),
         ]
 
@@ -1131,12 +1131,17 @@ def _captions_text(
         'w_fear. Dashed line: zero. Panel notes: "vs random (Holm + '
         'benchmark)" is passed only when the Holm-adjusted sign-flip test '
         "and the preregistered random benchmark both passed "
-        '(passed_vs_random); "vs controls" is the comparison against the '
-        'emotion control directions alone (specificity.passed; "no test" '
-        'when the analysis file stores none); "all gates (random and '
-        'controls)" is passed only when both of those passed '
-        '(passed_vs_controls); "degradation gate not measurable" marks a '
-        "model whose degradation gate is not measurable. "
+        "(passed_vs_random); for A2+ and A2- the benchmark requires the "
+        "mean effect to exceed both the 95th percentile of the norm-matched "
+        "random directions and the maximum of the KL-matched random "
+        "directions, and for A1 the 95th percentile of the variance-matched "
+        'random ablations; "control comparisons only" is the comparison '
+        "against the emotion control directions alone (specificity.passed; "
+        '"no test" when the analysis file stores none) and is not the '
+        'registered control gate; "vs controls (registered gate)" is the '
+        "registered test against controls, passed only when both of those "
+        'passed (passed_vs_controls); "degradation gate not measurable" '
+        "marks a model whose degradation gate is not measurable. "
         + " ".join(_fs1_model_sentence(m) for m in a_models)
     )
     fs2 = (

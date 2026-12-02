@@ -728,19 +728,19 @@ def test_fs1_panel_notes_label_each_stored_gate(
     panels = captured[stage1_figures.FS1_STEM]
     a2_minus = (
         "vs random (Holm + benchmark): not passed\n"
-        "vs controls: passed\n"
-        "all gates (random and controls): not passed"
+        "control comparisons only: passed\n"
+        "vs controls (registered gate): not passed"
     )
     assert _panel_note(panels[1]) == a2_minus
     assert _panel_note(panels[0]) == (
         "vs random (Holm + benchmark): passed\n"
-        "vs controls: passed\n"
-        "all gates (random and controls): passed"
+        "control comparisons only: passed\n"
+        "vs controls (registered gate): passed"
     )
     assert _panel_note(panels[2]) == (
         "vs random (Holm + benchmark): not passed\n"
-        "vs controls: not passed\n"
-        "all gates (random and controls): not passed"
+        "control comparisons only: not passed\n"
+        "vs controls (registered gate): not passed"
     )
     assert _panel_note(panels[4]) == (
         a2_minus + "\ndegradation gate not measurable"
@@ -750,16 +750,22 @@ def test_fs1_panel_notes_label_each_stored_gate(
     assert (
         'Panel notes: "vs random (Holm + benchmark)" is passed only when the '
         "Holm-adjusted sign-flip test and the preregistered random benchmark "
-        'both passed (passed_vs_random); "vs controls" is the comparison '
-        "against the emotion control directions alone (specificity.passed; "
-        '"no test" when the analysis file stores none); "all gates (random '
-        'and controls)" is passed only when both of those passed '
-        '(passed_vs_controls); "degradation gate not measurable" marks a '
-        "model whose degradation gate is not measurable."
+        "both passed (passed_vs_random); for A2+ and A2- the benchmark "
+        "requires the mean effect to exceed both the 95th percentile of the "
+        "norm-matched random directions and the maximum of the KL-matched "
+        "random directions, and for A1 the 95th percentile of the "
+        'variance-matched random ablations; "control comparisons only" is '
+        "the comparison against the emotion control directions alone "
+        '(specificity.passed; "no test" when the analysis file stores none) '
+        'and is not the registered control gate; "vs controls (registered '
+        'gate)" is the registered test against controls, passed only when '
+        'both of those passed (passed_vs_controls); "degradation gate not '
+        'measurable" marks a model whose degradation gate is not measurable.'
     ) in text
     assert (
-        "A2- vs random (Holm + benchmark): not passed, vs controls: passed, "
-        "all gates (random and controls): not passed"
+        "A2- vs random (Holm + benchmark): not passed, "
+        "control comparisons only: passed, "
+        "vs controls (registered gate): not passed"
     ) in text
 
 
@@ -782,8 +788,8 @@ def test_fs1_null_specificity_is_shown_as_no_test(
     panel = captured[stage1_figures.FS1_STEM][0]
     assert _panel_note(panel) == (
         "vs random (Holm + benchmark): passed\n"
-        "vs controls: no test\n"
-        "all gates (random and controls): passed"
+        "control comparisons only: no test\n"
+        "vs controls (registered gate): passed"
     )
     assert not [g for g in panel["marks"] if g.startswith("control:")]
     rows = _read_csv(out / f"{stage1_figures.FS1_STEM}.csv")
@@ -797,9 +803,10 @@ def test_fs1_null_specificity_is_shown_as_no_test(
         and r["series"] == "control"
     ]
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
-    assert "A2+ vs random (Holm + benchmark): passed, vs controls: no test" in (
-        text
-    )
+    assert (
+        "A2+ vs random (Holm + benchmark): passed, "
+        "control comparisons only: no test"
+    ) in text
 
 
 def test_fs1_csv_records_every_stored_gate(tmp_path: pathlib.Path) -> None:
