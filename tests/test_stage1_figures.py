@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from llm_fear import figures, stage1_figures
+from llm_fear import figures, stage1_figures, wp13_readout
 
 _HYPOTHESES = ("H_lex", "H_rol", "H_estado")
 _ROW_KEYS = (
@@ -1132,6 +1132,13 @@ def test_fs1_caption_omits_degradation_sentence_when_all_pass(
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
 
     assert "fails the degradation check" not in text
+
+
+def test_degenerate_allowance_matches_the_readout_gate() -> None:
+    assert (
+        stage1_figures._DEGENERATE_ALLOWANCE
+        == wp13_readout.MAX_DEGENERATE_RATE_INCREASE
+    )
 
 
 def test_fs1_caption_threshold_adds_allowance_to_baseline_rate(

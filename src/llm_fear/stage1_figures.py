@@ -35,7 +35,8 @@ CAPTIONS_NAME = "stage1_figure_captions.md"
 DEFAULT_MODELS: tuple[str, ...] = ("qwen3-8b", "qwen3-4b")
 DEFAULT_STAGE1_DIR = pathlib.Path("data/wp13/stage1")
 # Mirrors wp13_readout.MAX_DEGENERATE_RATE_INCREASE, which the stored
-# degenerate_ok flag applies on top of the baseline rate (0.0 here).
+# degenerate_ok flag adds to the baseline rate. Not imported, because that
+# module loads torch; a test keeps the two equal.
 _DEGENERATE_ALLOWANCE = 0.05
 
 _A_TESTS: tuple[str, ...] = ("A2+", "A2-", "A1")
@@ -384,10 +385,10 @@ def read_degradation(
     conditions = _require(doc, ("conditions",), path)
     results: dict[str, DegradationResult] = {}
     for name, cond in conditions.items():
-        if _require(cond, ("degradation",), path, allow_null=True) is None:
+        deg = _require(cond, ("degradation",), path, allow_null=True)
+        if deg is None:
             # Readout-only conditions never went through generation.
             continue
-        deg = cond["degradation"]
         results[name] = DegradationResult(
             passed=bool(_require(deg, ("passed",), path)),
             ref_ppl_ok=bool(_require(deg, ("ref_ppl_ok",), path)),
@@ -1167,6 +1168,7 @@ def _fs1_model_sentence(
             f"{_flag(m.gate_measurable)}, kmax_gate_measurable = "
             f"{_flag(m.kmax_gate_measurable)})"
         )
+    failed = []
     for t in m.tests.values():
         if t.status != "tested":
             continue
@@ -1175,19 +1177,23 @@ def _fs1_model_sentence(
                 f"{m.model}: no degradation result for condition "
                 f"{t.condition!r}."
             )
-        result = degradation[t.condition]
-        if not result.passed:
-            if "baseline" not in degradation:
-                raise ValueError(
-                    f"{m.model}: no degradation result for the baseline "
-                    "condition, needed for the degenerate-rate threshold."
-                )
-            threshold = (
-                degradation["baseline"].degenerate_rate + _DEGENERATE_ALLOWANCE
+        if not degradation[t.condition].passed:
+            failed.append(t)
+    if failed:
+        if "baseline" not in degradation:
+            raise ValueError(
+                f"{m.model}: no degradation result for the baseline "
+                "condition, needed for the degenerate-rate threshold."
             )
-            parts.append(
-                _degradation_sentence(t.test, t.condition, result, threshold)
+        threshold = (
+            degradation["baseline"].degenerate_rate + _DEGENERATE_ALLOWANCE
+        )
+        parts.extend(
+            _degradation_sentence(
+                t.test, t.condition, degradation[t.condition], threshold
             )
+            for t in failed
+        )
     a1 = m.tests["A1"]
     if a1.status == "tested":
         verb = "exceeded" if a1.bench_passed else "did not exceed"
@@ -1360,7 +1366,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pillar-a-dir",
         type=pathlib.Path,
-        default=pathlib.Path("data/wp13/stage1/analysis"),
+        default=DEFAULT_STAGE1_DIR / "analysis",
         help="Directory holding the Pillar A <model>.json analysis files.",
     )
     parser.add_argument(
