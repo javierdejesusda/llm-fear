@@ -1090,15 +1090,15 @@ def test_read_degradation_names_missing_summary(tmp_path: pathlib.Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("model", "condition"),
+    ("model", "arm", "condition"),
     [
-        ("qwen3-4b", "fear_k-4"),
-        ("qwen3-8b", "fear_k-1"),
-        ("qwen3-8b", "fear_ablate"),
+        ("qwen3-4b", "A2-", "fear_k-4"),
+        ("qwen3-8b", "A2-", "fear_k-1"),
+        ("qwen3-8b", "A1", "fear_ablate"),
     ],
 )
 def test_fs1_caption_reports_failed_degradation_check(
-    tmp_path: pathlib.Path, model: str, condition: str
+    tmp_path: pathlib.Path, model: str, arm: str, condition: str
 ) -> None:
     pillar_a, pillar_b, stage1 = _inputs(
         tmp_path, stage1_failing={model: condition}
@@ -1108,7 +1108,7 @@ def test_fs1_caption_reports_failed_degradation_check(
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
 
     sentence = (
-        f"{condition} fails the degradation check on test frames "
+        f"{arm} ({condition}) fails the degradation check on test frames "
         "(degenerate rate 0.0542, 26 of 480, above 0.05)"
     )
     assert text.count(sentence) == 1

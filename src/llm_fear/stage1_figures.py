@@ -1094,10 +1094,13 @@ def _bench_counts(m: _AModel, kind: str) -> str:
     return " and ".join(str(s) for s in sizes) if sizes else "none"
 
 
-def _degradation_sentence(condition: str, result: DegradationResult) -> str:
+def _degradation_sentence(
+    arm: str, condition: str, result: DegradationResult
+) -> str:
     """Describes a failed degradation check from the stored flags.
 
     Args:
+        arm: Test arm that uses the condition, such as ``A2-``.
         condition: Condition name, such as ``fear_k-4``.
         result: Stored degradation result of the condition.
 
@@ -1118,7 +1121,7 @@ def _degradation_sentence(condition: str, result: DegradationResult) -> str:
     if not details:
         details.append("passed = false")
     return (
-        f"{condition} fails the degradation check on test frames "
+        f"{arm} ({condition}) fails the degradation check on test frames "
         f"({'; '.join(details)})"
     )
 
@@ -1172,7 +1175,7 @@ def _fs1_model_sentence(
             )
         result = degradation[t.condition]
         if not result.passed:
-            parts.append(_degradation_sentence(t.condition, result))
+            parts.append(_degradation_sentence(t.test, t.condition, result))
     a1 = m.tests["A1"]
     if a1.status == "tested":
         verb = "exceeded" if a1.bench_passed else "did not exceed"
