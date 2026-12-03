@@ -442,6 +442,7 @@ def test_run_full_analysis_emits_all_tables_from_synthetic_main_pass(
     )
     t2_text = (tables_dir / "T2_positioning.md").read_text(encoding="utf-8")
     assert "screened, not validated by people." in t2_text
+    _assert_t2_rows(tables_dir)
     t4_text = (tables_dir / "T4_models_gates.md").read_text(encoding="utf-8")
     assert "Stimuli were screened, not validated by people." in t4_text
     # Wording rule (S6): no hash of the analysis plan predates the main pass,
@@ -478,6 +479,83 @@ def test_run_full_analysis_emits_all_tables_from_synthetic_main_pass(
     assert "2026-11-29 23:23 +0100" in d1_csv[0]
     _assert_st8_rows(tables_dir)
 
+
+_T2_STUDIES = [
+    "Sofroniew et al. (2026, arXiv 2604.07729)",
+    "Tagliabue, Dung & Berg (2026, The Pain Axis, arXiv 2609.16247)",
+    "Li et al. (2026, arXiv 2609.22850)",
+    "Wadhwa et al. (2026, OpenReview Eo8o40F8YQ)",
+    "Ferrara (2026, arXiv 2611.10123)",
+    "Keeman (2026, AIPsy-Affect)",
+    "Sun et al. (2026)",
+    "Present study",
+]
+
+_T2_NOVELTY = (
+    "To our knowledge, the first activation-level ownership factorial "
+    "(own parts, unowned spare copy, another model's parts, possessions) "
+    "with destructive and preserving lexical twins"
+)
+
+
+def _assert_t2_rows(tables_dir: pathlib.Path) -> None:
+    """Checks the T2 positioning rows against the cited abstracts.
+
+    Args:
+        tables_dir: Directory holding the generated T2 bundle.
+    """
+    import csv
+
+    with (tables_dir / "T2_positioning.csv").open(
+        encoding="utf-8", newline=""
+    ) as fh:
+        rows = list(csv.reader(fh))
+    assert rows[0] == [
+        "Study",
+        "Construct & Reader",
+        "Threat Framing",
+        "Lexical & Owner Control",
+        "Difference from Present Study",
+    ]
+    by_study = {row[0]: row for row in rows[1:]}
+    assert [row[0] for row in rows[1:]] == _T2_STUDIES
+    phrases = {
+        "Sofroniew et al. (2026, arXiv 2604.07729)": (
+            "Claude Sonnet 4.5",
+            "reward hacking, blackmail, and sycophancy",
+        ),
+        "Tagliabue, Dung & Berg (2026, The Pain Axis, arXiv 2609.16247)": (
+            "25 open-weight models",
+            "20 direct shutdown items",
+            "another model's weights",
+            "responds to harm targeting the model but not to suffering "
+            "observed in the user",
+        ),
+        "Li et al. (2026, arXiv 2609.22850)": (
+            "maze task",
+            "announced and unannounced histories",
+            "removing it leaves the natural cue effect almost intact",
+        ),
+        "Wadhwa et al. (2026, OpenReview Eo8o40F8YQ)": (
+            "partner agent's activations",
+            "tie-break, not an estimate",
+        ),
+        "Ferrara (2026, arXiv 2611.10123)": (
+            "Open-Weight Masked Introspection",
+            "Sham runs",
+            "decodable",
+        ),
+        "Present study": (_T2_NOVELTY,),
+    }
+    for study, wanted in phrases.items():
+        text = " ".join(by_study[study])
+        for phrase in wanted:
+            assert phrase in text, (study, phrase)
+    for row in rows:
+        for cell in row:
+            assert "\u2014" not in cell
+    md_text = (tables_dir / "T2_positioning.md").read_text(encoding="utf-8")
+    assert _T2_NOVELTY in md_text
 
 _ST8_D2_ROW = [
     "D2",

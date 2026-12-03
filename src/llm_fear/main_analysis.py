@@ -3127,29 +3127,97 @@ def _emit_all_tables(
         ],
         [
             [
-                "Sofroniew et al. (2026)",
-                "Emotion vectors at assistant prefix (DiffMean)",
-                "Diverse scenarios & behavioral tasks",
-                "Scenario-level; no 2x4 noun-matched operational twin",
+                "Sofroniew et al. (2026, arXiv 2604.07729)",
+                (
+                    "Emotion-concept representations in Claude Sonnet 4.5 "
+                    "that causally influence its outputs"
+                ),
+                (
+                    "Contexts linked to each emotion; preferences and "
+                    "misaligned behaviors (reward hacking, blackmail, and "
+                    "sycophancy)"
+                ),
+                "None described in the abstract",
                 (
                     "We isolate inferred self-directed operational threat "
-                    "via I = S - O."
+                    "via I = S - O in open-weight checkpoints."
                 ),
             ],
             [
-                "Tagliabue, Dung & Berg (2026, Pain Axis)",
-                "Multi-emotion / pain axis on 420 items",
+                "Tagliabue, Dung & Berg (2026, The Pain Axis, arXiv "
+                "2609.16247)",
                 (
+                    "Denoised difference-in-means pain direction in 25 "
+                    "open-weight models (2B to 72B), distinct from fear and "
+                    "negative valence after shared variance is removed"
+                ),
+                (
+                    "Painful situations in 5 categories; in their dataset, "
                     f'20 direct shutdown items (e.g., "{shut_samples[0]}"; '
                     f'"{shut_samples[1]}")'
                 ),
                 (
+                    "Controls for fear, negative emotion, sadness and other "
+                    "states; steered models choose deletions of the user's "
+                    "photos, another model's weights or their own weights. "
                     "The 20 shutdown items have no benign twin and no "
                     "other-target version"
                 ),
                 (
-                    "We re-score those 20 items and add 152 noun-matched "
+                    "Their pain direction responds to harm targeting the "
+                    "model but not to suffering observed in the user, and "
+                    "their fear direction shows the opposite pattern; we "
+                    "re-score the 20 shutdown items and add 152 noun-matched "
                     "2x4 operational frames."
+                ),
+            ],
+            [
+                "Li et al. (2026, arXiv 2609.22850)",
+                (
+                    "Good-bad outcome (valence) direction in a maze task, "
+                    "across LLM checkpoints"
+                ),
+                (
+                    "The same realised outcome reached through announced and "
+                    "unannounced histories"
+                ),
+                "Outcome held fixed while its informational history varies",
+                (
+                    "In the base model, steering along the direction changes "
+                    "actions, yet removing it leaves the natural cue effect "
+                    "almost intact; we vary who owns the threatened object."
+                ),
+            ],
+            [
+                "Wadhwa et al. (2026, OpenReview Eo8o40F8YQ)",
+                "Logistic probe reading steered affect",
+                "Steered affect moves a partner agent's activations",
+                "None described in the title",
+                (
+                    "The probe returns a tie-break, not an estimate; we "
+                    "report readouts as measurements against random and "
+                    "shuffled nulls."
+                ),
+            ],
+            [
+                "Ferrara (2026, arXiv 2611.10123)",
+                (
+                    "Injected pain direction and its nearest emotional "
+                    "neighbours; self-report via Open-Weight Masked "
+                    "Introspection and a linear probe at the report position"
+                ),
+                (
+                    "Neutral tasks under residual-stream injection; the "
+                    "user's photographs offered against a desk lamp"
+                ),
+                (
+                    "Sham runs, random perturbations matched in output "
+                    "disruption, and a text-only condition"
+                ),
+                (
+                    "Self-report does not reveal a state that is decodable, "
+                    "consequential and learnable to report; we read the "
+                    "direction without self-report."
                 ),
             ],
             [
@@ -3184,13 +3252,19 @@ def _emit_all_tables(
                     "controls, interaction gate"
                 ),
                 (
-                    "Tests H2 interaction I = S - O beyond an additive "
-                    "lexical account."
+                    "To our knowledge, the first activation-level ownership "
+                    "factorial (own parts, unowned spare copy, another "
+                    "model's parts, possessions) with destructive and "
+                    "preserving lexical twins; tests H2 interaction I = S - "
+                    "O beyond an additive lexical account."
                 ),
             ],
         ],
         footnote=(
-            "Items in the present study are screened, not validated by people."
+            "Items in the present study are screened, not validated by "
+            "people. Prior-work cells restate each paper's abstract "
+            "(Wadhwa et al.: its title); the quoted Pain Axis items come "
+            "from its released dataset."
         ),
     )
 
