@@ -2403,7 +2403,10 @@ def _plot_f6_coupling_study2(
                 f" (p {_fmt_p_fig(p_par)})"
             )
         _set_panel_title(
-            ax0, "a", f"Appraisal coupling H8 ({scope_lbl}, n = {len(b_vec)})"
+            ax0,
+            "a",
+            f"Comprehension-contrast coupling H8 ({scope_lbl}, "
+            f"n = {len(b_vec)})",
         )
         ax0.text(
             0.03,
@@ -2427,7 +2430,7 @@ def _plot_f6_coupling_study2(
             ha="center",
             va="center",
         )
-        _set_panel_title(ax0, "a", "Appraisal coupling H8")
+        _set_panel_title(ax0, "a", "Comprehension-contrast coupling H8")
     ax0.axhline(0.0, color=_REF_COLOR, linestyle="--", linewidth=0.55)
     ax0.axvline(0.0, color=_REF_COLOR, linestyle="--", linewidth=0.55)
     y0_lo, y0_hi = ax0.get_ylim()
@@ -4399,13 +4402,14 @@ def _write_captions(
         ),
         (
             "- **F6 (F6_coupling_study2.pdf, 190 mm):** Cognitive and "
-            f"context-only mechanistic tests {f6_scope}: (a) appraisal "
-            "coupling H8 (per-frame comprehension-gate interaction in "
-            "log-odds against fear interaction in val SD with OLS fit and 95% "
-            "band); (b) Study 2 context-only threat H7: the target sentence "
-            "is identical within each action and only the context sentence "
-            "differs (only running copy vs redundant spare copy with 95% "
-            "bootstrap CIs); the text baselines, scored on the full "
+            f"context-only mechanistic tests {f6_scope}: (a) "
+            "comprehension-contrast coupling H8 (pre-specified as "
+            '"appraisal coupling"; per-frame comprehension-gate interaction '
+            "in log-odds against fear interaction in val SD with OLS fit and "
+            "95% band); (b) Study 2 context-only threat H7: the target "
+            "sentence is identical within each action and only the context "
+            "sentence differs (only running copy vs redundant spare copy with "
+            "95% bootstrap CIs); the text baselines, scored on the full "
             "two-sentence items, give H7 = "
             f"{', '.join(_study2_text_baseline_parts(results))} "
             "in their own val SD."

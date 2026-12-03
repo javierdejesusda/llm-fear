@@ -582,6 +582,18 @@ def test_f6_and_caption_state_the_study2_text_baselines(
         items, "study2", ("only-D", "only-0", "redundant-D", "redundant-0")
     )
     single = {**results, "gates": {**results["gates"], "K": 1}}
+    disp = results["gates"]["display_model"]
+    disp_res = results["models"][disp]
+    no_gate = {
+        **single,
+        "models": {
+            **results["models"],
+            disp: {
+                **disp_res,
+                "gates": {**disp_res["gates"], "comprehension": None},
+            },
+        },
+    }
     expected = [
         f"{label} {results['text_baselines'][name]['study2_H7']['mean']:+.3f}"
         for name, label in (
@@ -591,15 +603,20 @@ def test_f6_and_caption_state_the_study2_text_baselines(
     ]
     figures._apply_pub_style()
     captured = _capture_saved_figures(monkeypatch)
-    for res in (results, single):
+    for res in (results, single, no_gate):
         figures._plot_f6_coupling_study2(
             tmp_path / "figs", res, mp_dir, core_grid, s2_grid, save_png=False
         )
-    assert len(captured) == 2
+    assert len(captured) == 3
     assert "Pooled lift:" in "\n".join(_figure_texts(captured[0]))
     assert "qwen3-8b:" in "\n".join(_figure_texts(captured[1]))
+    titles = [fig.axes[0].get_title(loc="left").strip() for fig in captured]
+    assert titles[0].startswith("Comprehension-contrast coupling H8 (pooled")
+    assert titles[1].startswith(f"Comprehension-contrast coupling H8 ({disp}")
+    assert titles[2] == "Comprehension-contrast coupling H8"
     for fig in captured:
         text = "\n".join(_figure_texts(fig))
+        assert "Appraisal coupling" not in text
         assert "lexical baseline = 0" not in text
         assert "only the context sentence differs" in text
         for part in expected:
@@ -612,4 +629,7 @@ def test_f6_and_caption_state_the_study2_text_baselines(
     assert "only the context sentence differs" in f6_line
     for part in expected:
         assert part in f6_line, part
+    assert "(a) comprehension-contrast coupling H8 (pre-specified" in f6_line
+    assert 'pre-specified as "appraisal coupling"; per-frame ' in f6_line
+    assert "(a) appraisal coupling" not in f6_line.lower()
     assert "preregistered" not in cap.lower()
