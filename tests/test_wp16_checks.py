@@ -100,6 +100,11 @@ def test_directional_ablation_rejects_wrong_size_or_zero_direction(
     with pytest.raises(ValueError, match="zero"):
         with wp16_checks.directional_ablation(wp13_model, np.zeros(hidden)):
             pass
+    bad = np.ones(hidden)
+    bad[0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        with wp16_checks.directional_ablation(wp13_model, bad):
+            pass
 
 
 def test_residual_norms_match_manual_unpadded_forward(
@@ -195,6 +200,22 @@ def test_random_comparison_reports_rank_p_and_z() -> None:
     assert result["z"] == pytest.approx((-3.0 - 0.75) / sd)
     # One random value (3.0) is at least as large in magnitude.
     assert result["p_rank_two_sided"] == pytest.approx(2 / 5)
+    assert result["center"] == 0.0
+
+
+def test_random_comparison_ranks_distance_from_center() -> None:
+    # Gate accuracy: the fear ablation drops comprehension far more than any
+    # random direction, so ranked around the baseline it is the extreme value.
+    randoms = [0.96, 0.95, 0.97, 0.94]
+    result = wp16_checks.random_comparison(0.50, randoms, center=0.97)
+
+    assert result["center"] == 0.97
+    assert result["fear"] == 0.50
+    assert result["random_mean"] == pytest.approx(0.955)
+    assert result["p_rank_two_sided"] == pytest.approx(1 / 5)
+    uncentered = wp16_checks.random_comparison(0.50, randoms)
+    assert uncentered["p_rank_two_sided"] == pytest.approx(1.0)
+    assert result["z"] == pytest.approx(uncentered["z"])
 
 
 def _b3a_slice(choice: dict[str, float]) -> dict[str, Any]:
@@ -373,6 +394,9 @@ def test_run_writes_ablation_dose_and_identification_outputs(
         assert entry["kl_vs_baseline"] > 0.0
         assert 0.0 <= entry["gate_accuracy"] <= 1.0
         assert entry["vs_random"]["interaction"]["n_random"] == 3
+        gate_center = entry["vs_random"]["gate_accuracy"]["center"]
+        assert gate_center == summary["baseline"]["gate_accuracy"]
+        assert entry["vs_random"]["kl_vs_baseline"]["center"] == 0.0
 
     dose = summary["dose"]
     assert [row["k"] for row in dose["sweep"]] == [-1.0, 0.5]

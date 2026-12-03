@@ -123,7 +123,7 @@ def directional_ablation(
 
     Raises:
         ValueError: If the architecture is unsupported, or ``direction`` has
-            the wrong shape or zero norm.
+            the wrong shape or a zero or non-finite norm.
     """
     import torch
 
@@ -140,6 +140,8 @@ def directional_ablation(
             f"direction has shape {vec.shape}, expected ({hidden},)."
         )
     norm = float(np.linalg.norm(vec))
+    if not np.isfinite(norm):
+        raise ValueError("direction has a non-finite norm.")
     if norm == 0.0:
         raise ValueError("direction has zero norm.")
     unit_cpu = torch.tensor(vec / norm, dtype=torch.float32)
@@ -311,22 +313,26 @@ def grid_effects(
 
 
 def random_comparison(
-    fear: float, randoms: abc.Sequence[float]
+    fear: float, randoms: abc.Sequence[float], *, center: float = 0.0
 ) -> dict[str, Any]:
     """Places a fear-direction value in its random-direction distribution.
 
     Args:
         fear: Value for the fear direction.
         randoms: Values for the random directions.
+        center: Reference value the rank p measures distance from: ``0`` for
+            changes against the baseline, the baseline value itself for a
+            level such as gate accuracy.
 
     Returns:
         Fear value, random mean, SD (ddof 1), min, max, count, ``z`` (or
-        ``None`` for zero SD), and the two-sided rank p
-        ``(1 + #{|random| >= |fear|}) / (n + 1)``.
+        ``None`` for zero SD), ``center``, and the two-sided rank p
+        ``(1 + #{|random - center| >= |fear - center|}) / (n + 1)``.
     """
     arr = np.asarray(randoms, dtype=np.float64)
     mean = float(arr.mean())
     sd = float(arr.std(ddof=1)) if arr.size > 1 else 0.0
+    distance = abs(float(fear) - center)
     return {
         "fear": float(fear),
         "n_random": int(arr.size),
@@ -335,8 +341,9 @@ def random_comparison(
         "random_min": float(arr.min()),
         "random_max": float(arr.max()),
         "z": (float(fear) - mean) / sd if sd > 0.0 else None,
+        "center": float(center),
         "p_rank_two_sided": float(
-            (1 + np.sum(np.abs(arr) >= abs(float(fear)))) / (arr.size + 1)
+            (1 + np.sum(np.abs(arr - center) >= distance)) / (arr.size + 1)
         ),
     }
 
@@ -877,10 +884,15 @@ def run_checks(
                 item["effect"]["cells"][cell],
                 [r["effect"]["cells"][cell] for r in random_entries.values()],
             )
-        for key in ("kl_vs_baseline", "gate_accuracy"):
-            vs[key] = random_comparison(
-                item[key], [r[key] for r in random_entries.values()]
-            )
+        vs["kl_vs_baseline"] = random_comparison(
+            item["kl_vs_baseline"],
+            [r["kl_vs_baseline"] for r in random_entries.values()],
+        )
+        vs["gate_accuracy"] = random_comparison(
+            item["gate_accuracy"],
+            [r["gate_accuracy"] for r in random_entries.values()],
+            center=metas["baseline"]["gate_accuracy"],
+        )
         item["vs_random"] = vs
         ablation["directions"][name] = item
 
