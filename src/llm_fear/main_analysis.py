@@ -3595,14 +3595,14 @@ def _emit_all_tables(
             ],
             [
                 "D5",
-                "OSF draft text, before upload",
+                "OSF analysis plan text, before upload",
                 (
                     "On 2026-12-03, before upload, the text of the OSF "
-                    "preregistration draft was corrected: typos, a start "
-                    "time, an item count, wording (pre-specified), and a "
-                    "restored screening sentence. Each correction is listed "
-                    "in the draft's own header line, Corrections before "
-                    "upload (2026-12-03)."
+                    "analysis plan was corrected: typos, a start time, an "
+                    "item count, wording (pre-specified), and a restored "
+                    "screening sentence. Each correction is listed in the "
+                    "plan's own header line, Corrections before upload "
+                    "(2026-12-03)."
                 ),
                 "No analysis rule changed.",
             ],
@@ -3621,6 +3621,31 @@ def _emit_all_tables(
                     "means the contrast G1 - G1b."
                 ),
                 "Describes what was run; no result changes.",
+            ],
+            [
+                "D7",
+                "Analysis code against the main pass",
+                (
+                    "Analysis-code timeline: commits 988ced6 (2026-11-29 "
+                    "13:51 +0100) and 3810cbd (14:31) fall inside the main "
+                    "pass (about 13:40 to 14:47); 5ff16e2 (15:00) came after "
+                    "it. Rerunning the analysis at 988ced6, 3810cbd, c579c81 "
+                    "and 97b1069 changes no gate, effect estimate, raw "
+                    "p-value or pass/fail decision."
+                ),
+                (
+                    "3810cbd changed per-model graphical-procedure adjusted "
+                    "p-values (Qwen3-8B 0.0002 to 0.0003, Gemma-3-4B-IT "
+                    "0.0001 to 0.0003) through the handling of tied "
+                    "rejections; 5ff16e2 fixed the unit of the pooled "
+                    "raw-null percentile (0.49 to 1.0)."
+                ),
+            ],
+            [
+                "D8",
+                "WP14, optional",
+                "WP14, the optional Gemma Scope SAE analysis, was not run.",
+                "No result depends on it.",
             ],
         ],
     )

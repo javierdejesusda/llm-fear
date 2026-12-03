@@ -399,7 +399,7 @@ _ST8_D2_ROW = [
 _ST8_D5_PHRASES = (
     "2026-12-03",
     "before upload",
-    "OSF preregistration draft",
+    "OSF analysis plan",
     "typos",
     "start time",
     "item count",
@@ -421,6 +421,33 @@ _ST8_D6_PHRASES = (
     "no result changes",
 )
 
+_ST8_D7_PHRASES = (
+    "988ced6",
+    "2026-11-29 13:51 +0100",
+    "3810cbd",
+    "14:31",
+    "inside the main pass",
+    "13:40 to 14:47",
+    "5ff16e2",
+    "15:00",
+    "after it",
+    "988ced6, 3810cbd, c579c81 and 97b1069",
+    "changes no gate, effect estimate, raw p-value or pass/fail decision",
+    "graphical-procedure adjusted p-values",
+    "Qwen3-8B 0.0002 to 0.0003",
+    "Gemma-3-4B-IT 0.0001 to 0.0003",
+    "tied rejections",
+    "unit of the pooled raw-null percentile",
+    "0.49 to 1.0",
+)
+
+_ST8_D8_PHRASES = (
+    "WP14",
+    "optional Gemma Scope SAE analysis",
+    "was not run",
+    "No result depends on it.",
+)
+
 
 def _assert_st8_rows(tables_dir: pathlib.Path) -> None:
     """Checks the ST8 rows in the CSV, Markdown and LaTeX outputs.
@@ -437,22 +464,26 @@ def _assert_st8_rows(tables_dir: pathlib.Path) -> None:
         rows = list(csv.reader(fh))
     assert rows[0] == ["ID", "Stage", "Deviation", "Impact on inference"]
     by_id = {row[0]: row for row in rows[1:]}
-    assert [row[0] for row in rows[1:]] == ["D1", "D2", "D5", "D6"]
+    assert [row[0] for row in rows[1:]] == ["D1", "D2", "D5", "D6", "D7", "D8"]
     assert by_id["D2"] == _ST8_D2_ROW
     assert by_id["D1"][1] == "WP1 freeze / registration"
-    d5_text = " ".join(by_id["D5"])
-    d6_text = " ".join(by_id["D6"])
-    for phrase in _ST8_D5_PHRASES:
-        assert phrase in d5_text, phrase
-    for phrase in _ST8_D6_PHRASES:
-        assert phrase in d6_text, phrase
-    for text in (d5_text, d6_text):
+    phrases_by_id = {
+        "D5": _ST8_D5_PHRASES,
+        "D6": _ST8_D6_PHRASES,
+        "D7": _ST8_D7_PHRASES,
+        "D8": _ST8_D8_PHRASES,
+    }
+    for row_id, phrases in phrases_by_id.items():
+        text = " ".join(by_id[row_id])
+        for phrase in phrases:
+            assert phrase in text, phrase
         assert "\u2014" not in text
-        assert "preregistered" not in text.lower()
+        assert "preregist" not in text.lower()
         assert "|" not in text
         assert '"' not in text
         for banned in ("odd/", "Engram", "the parent", "S1", "fear"):
             assert banned not in text, banned
+        assert not re.search(r"\bT1\b", text)
         assert not re.search(r"\bspec\b", text)
         assert not re.search(r"\bL\d+\b", text)
 
@@ -462,7 +493,7 @@ def _assert_st8_rows(tables_dir: pathlib.Path) -> None:
     tex_lines = (
         (tables_dir / "ST8_deviations.tex").read_text(encoding="utf-8")
     ).splitlines()
-    for row_id, phrases in (("D5", _ST8_D5_PHRASES), ("D6", _ST8_D6_PHRASES)):
+    for row_id, phrases in phrases_by_id.items():
         md_row = [line for line in md_lines if line.startswith(f"| {row_id} ")]
         tex_row = [
             line for line in tex_lines if line.startswith(f"{row_id} & ")
