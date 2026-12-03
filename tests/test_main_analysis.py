@@ -432,7 +432,8 @@ _ST8_D7_PHRASES = (
     "15:00",
     "after it",
     "988ced6, 3810cbd, c579c81 and 97b1069",
-    "changes no gate, effect estimate, raw p-value or pass/fail decision",
+    "changes no gate, effect estimate, raw p-value or pass/fail decision "
+    "(compared without the GoEmotions covariate)",
     "graphical-procedure adjusted p-values",
     "Qwen3-8B 0.0002 to 0.0003",
     "Gemma-3-4B-IT 0.0001 to 0.0003",

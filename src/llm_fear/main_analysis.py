@@ -3631,7 +3631,8 @@ def _emit_all_tables(
                     "pass (about 13:40 to 14:47); 5ff16e2 (15:00) came after "
                     "it. Rerunning the analysis at 988ced6, 3810cbd, c579c81 "
                     "and 97b1069 changes no gate, effect estimate, raw "
-                    "p-value or pass/fail decision."
+                    "p-value or pass/fail decision (compared without the "
+                    "GoEmotions covariate)."
                 ),
                 (
                     "3810cbd changed per-model graphical-procedure adjusted "
