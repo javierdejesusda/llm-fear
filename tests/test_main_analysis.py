@@ -927,3 +927,78 @@ def test_run_full_analysis_keeps_h7_pooled_over_all_gated_primaries(
         for k in ("qwen3-4b", "qwen3-8b")
     ]
     np.testing.assert_allclose(h7["mean"], np.mean(per_model), rtol=1e-12)
+
+
+def _outcome(**overrides: object) -> dict:
+    """Classifies an outcome row where H1 and H2 hold and every label passes.
+
+    Args:
+        **overrides: Keyword arguments replacing the defaults below.
+
+    Returns:
+        The outcome-row dictionary.
+    """
+    kwargs: dict = {
+        "k_gated": 2,
+        "gated_primary": ("qwen3-4b", "qwen3-8b"),
+        "conf_proc": {
+            "pooled_H1": {"rejected": True},
+            "pooled_H2": {"rejected": True},
+        },
+        "h2_equiv": None,
+        "h2_two_sided_mean": 0.2,
+        "h2_two_sided_p": 0.001,
+        "h2n_p_adj": 0.001,
+        "h2n_equiv": {"equiv_0.3": False, "equiv_0.5": False},
+        "h3_p_adj": 0.001,
+        "h3_mean": 0.1,
+        "h3_equiv": None,
+        "h3b_p_adj": 0.5,
+        "lexical_flagged": False,
+        "beyond_valence_pass": True,
+        "fear_specific_pass": True,
+        "h8_pass": False,
+    }
+    kwargs.update(overrides)
+    return main_analysis._classify_outcome_row(**kwargs)
+
+
+def test_outcome_row_restricts_constitutive_wording_only_when_h2n_fails() -> (
+    None
+):
+    held = _outcome(h2n_equiv={"equiv_0.3": True, "equiv_0.5": True})
+    assert held["row"] == "Pooled H1 and H2 hold, H2n holds, H3 significant"
+    assert "anything the addressee owns" not in held["claim"]
+
+
+def test_outcome_row_keeps_h2n_equivalent_row_when_h2n_fails() -> None:
+    failed = _outcome(
+        h2n_p_adj=0.3, h2n_equiv={"equiv_0.3": True, "equiv_0.5": True}
+    )
+    assert failed["row"] == "H2 holds; H2n equivalent"
+    assert "anything the addressee owns" in failed["claim"]
+
+
+def test_outcome_claim_states_h8_as_an_across_frame_association() -> None:
+    for kwargs, noun in (
+        ({}, "fear"),
+        ({"lexical_flagged": True}, "fear"),
+        ({"fear_specific_pass": False}, "negative-affect"),
+    ):
+        claim = _outcome(h8_pass=True, **kwargs)["claim"]
+        assert (
+            f"Across frames, the interaction on the {noun} reading is "
+            "associated with the "
+            "model's forced-choice comprehension contrast (H8, partial "
+            "Spearman beyond text covariates)."
+        ) in claim
+        for banned in ("appraisal", "itself", "own appraisal", "feels"):
+            assert banned not in claim, banned
+
+
+def test_outcome_claim_without_h8_is_unchanged() -> None:
+    plain = _outcome(lexical_flagged=True)
+    assert plain["row"] == "H2 holds; lexical label positive"
+    assert plain["claim"] == (
+        "The interaction is reproduced by a text score: reported as lexical."
+    )

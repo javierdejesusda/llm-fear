@@ -1411,7 +1411,14 @@ def _classify_outcome_row(
                 "A negative-affect direction tracks the inferred stake; "
                 "the word fear is not used for the effect."
             )
-        elif h2n_equiv and h2n_equiv.get("equiv_0.3"):
+        elif (
+            h2n_p_adj is not None
+            and h2n_p_adj >= 0.05
+            and h2n_equiv
+            and h2n_equiv.get("equiv_0.3")
+        ):
+            # Plan rule: only an H2n failure with equivalence at c = 0.3
+            # restricts the wording to anything the addressee owns.
             row = "H2 holds; H2n equivalent"
             claim = (
                 "The direction responds to harm to anything the addressee "
@@ -1481,8 +1488,9 @@ def _classify_outcome_row(
     if h8_pass:
         noun_label = "fear" if use_fear_word else "negative-affect"
         claim += (
-            f" Item by item, the {noun_label} reading follows the model's own "
-            "appraisal of harm to itself (H8 beyond text covariates)."
+            f" Across frames, the interaction on the {noun_label} reading is "
+            "associated with the model's forced-choice comprehension "
+            "contrast (H8, partial Spearman beyond text covariates)."
         )
     return {
         "row": row,
