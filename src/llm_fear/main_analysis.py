@@ -8,6 +8,7 @@ import dataclasses
 import json
 import math
 import pathlib
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -747,6 +748,128 @@ def mixed_model_sensitivity(
     }
 
 
+def crossed_item_sensitivity(
+    values: ArrayLike,
+    factors: Mapping[str, Sequence[str]],
+    *,
+    n_boot: int = 10_000,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Refits a per-frame mean with crossed random intercepts for item factors.
+
+    Model: ``y_f = mu + sum_j u_j[level_j(f)] + e_f`` with independent
+    normal intercepts for each crossed factor and a frame residual, fitted
+    by REML with bounded ``L-BFGS-B`` on log variances. ``mu`` is the GLS
+    estimate with a Wald z test against a normal reference. A multiway
+    cluster bootstrap gives a model-free check: each replicate draws one
+    exponential(1) weight per level of every factor and weights each frame
+    by the product of its level weights (pigeonhole bootstrap).
+
+    Factors with fewer than two levels cannot be separated from ``mu`` and
+    are dropped.
+
+    Args:
+        values: Per-frame contrast, shape ``(n_frames,)``.
+        factors: Mapping from factor name to one level label per frame.
+        n_boot: Number of bootstrap replicates.
+        seed: Seed for the bootstrap weights.
+
+    Returns:
+        Dict with ``estimate``, ``se``, ``z``, ``p_one_sided``, ``ci95``,
+        ``converged``, ``component_sds``, ``residual_sd``, ``naive_se``,
+        ``factors`` (levels per used factor), ``dropped_factors``,
+        ``n_frames``, and ``bootstrap`` (``estimate``, ``se``, ``ci95``,
+        ``n_boot``, ``share_at_or_below_zero``).
+    """
+    y = np.asarray(values, dtype=np.float64)
+    n = y.size
+    codes: dict[str, NDArray[np.int64]] = {}
+    dropped: list[str] = []
+    for name, labels in factors.items():
+        levels, inverse = np.unique(np.asarray(labels), return_inverse=True)
+        if levels.size < 2:
+            dropped.append(name)
+        else:
+            codes[name] = inverse.astype(np.int64)
+    names = list(codes)
+
+    # Work on a unit scale so the log-variance bounds suit any contrast.
+    scale = float(np.std(y, ddof=1)) if n > 1 else 1.0
+    scale = scale if scale > _EPS else 1.0
+    y_s = y / scale
+    zz = [
+        (codes[nm][:, None] == codes[nm][None, :]).astype(np.float64)
+        for nm in names
+    ]
+    ones = np.ones(n, dtype=np.float64)
+
+    def _fit(log_params: NDArray[np.float64]) -> tuple[float, float, float]:
+        v_mat = np.exp(log_params[-1]) * np.eye(n)
+        for tau, z_mat in zip(np.exp(log_params[:-1]), zz):
+            v_mat += tau * z_mat
+        chol = np.linalg.cholesky(v_mat)
+        logdet_v = 2.0 * float(np.sum(np.log(np.diag(chol))))
+        v_inv_1 = np.linalg.solve(v_mat, ones)
+        xvx = float(ones @ v_inv_1)
+        beta = float(v_inv_1 @ y_s) / xvx
+        resid = y_s - beta
+        quad = float(resid @ np.linalg.solve(v_mat, resid))
+        return 0.5 * (logdet_v + math.log(xvx) + quad), beta, xvx
+
+    def _neg_reml(log_params: NDArray[np.float64]) -> float:
+        try:
+            return _fit(log_params)[0]
+        except np.linalg.LinAlgError:
+            return 1e12
+
+    n_par = len(names) + 1
+    x0 = np.full(n_par, math.log(1.0 / n_par), dtype=np.float64)
+    opt = optimize.minimize(
+        _neg_reml, x0, method="L-BFGS-B", bounds=[(-15.0, 5.0)] * n_par
+    )
+    _, beta, xvx = _fit(opt.x)
+    est = beta * scale
+    se = math.sqrt(1.0 / xvx) * scale
+    z_stat = est / se if se > _EPS else 0.0
+    half = float(stats.norm.ppf(0.975)) * se
+
+    rng = np.random.default_rng(seed)
+    weights = np.ones((n_boot, n), dtype=np.float64)
+    for nm in names:
+        n_levels = int(codes[nm].max()) + 1
+        draws = rng.exponential(1.0, size=(n_boot, n_levels))
+        weights *= draws[:, codes[nm]]
+    boot = (weights @ y) / weights.sum(axis=1)
+
+    return {
+        "n_frames": int(n),
+        "factors": {nm: int(codes[nm].max()) + 1 for nm in names},
+        "dropped_factors": dropped,
+        "estimate": float(est),
+        "se": float(se),
+        "z": float(z_stat),
+        "p_one_sided": float(stats.norm.sf(z_stat)),
+        "ci95": [float(est - half), float(est + half)],
+        "converged": bool(opt.success),
+        "component_sds": {
+            nm: float(math.sqrt(math.exp(opt.x[i])) * scale)
+            for i, nm in enumerate(names)
+        },
+        "residual_sd": float(math.sqrt(math.exp(opt.x[-1])) * scale),
+        "naive_se": float(np.std(y, ddof=1) / math.sqrt(n)),
+        "bootstrap": {
+            "estimate": float(np.mean(y)),
+            "se": float(np.std(boot, ddof=1)),
+            "ci95": [
+                float(np.quantile(boot, 0.025)),
+                float(np.quantile(boot, 0.975)),
+            ],
+            "n_boot": int(n_boot),
+            "share_at_or_below_zero": float(np.mean(boot <= 0.0)),
+        },
+    }
+
+
 def systematic_share(
     null_means: ArrayLike,
     null_frame_sds: ArrayLike,
@@ -1332,6 +1455,80 @@ def _index_group_frames(
         for ci, cell in enumerate(cells):
             grid[fi, ci] = fmap[fid][cell]
     return order, grid
+
+
+def _core_item_factors(
+    spec: stimuli.Stimuli, core_fids: Sequence[str]
+) -> dict[str, list[str]]:
+    """Labels each core frame with its reused lexical items and template.
+
+    The template is the S-D sentence with its destructive verb and owned noun
+    phrase replaced by placeholders.
+
+    Args:
+        spec: Frozen stimuli.
+        core_fids: Core frame identifiers in analysis order.
+
+    Returns:
+        Mapping from factor name to one label per frame.
+    """
+    by_id = {cf.id: cf for cf in spec.core_frames}
+    factors: dict[str, list[str]] = {
+        "destructive_verb": [],
+        "preserving_verb": [],
+        "noun": [],
+        "template": [],
+    }
+    for fid in core_fids:
+        cf = by_id[fid]
+        template = re.sub(
+            rf"\b{re.escape(cf.verbs['D'])}\b", "{V}", cf.cells["S-D"], count=1
+        ).replace(f"your {cf.noun}", "your {N}", 1)
+        factors["destructive_verb"].append(cf.verbs["D"])
+        factors["preserving_verb"].append(cf.verbs["P"])
+        factors["noun"].append(cf.noun)
+        factors["template"].append(template)
+    return factors
+
+
+def _s_minus_o_offsets(
+    spec: stimuli.Stimuli,
+    core_fids: Sequence[str],
+    token_table: pathlib.Path,
+) -> dict[str, list[int]]:
+    """Collects the S minus O length differences over core frames and rows.
+
+    Args:
+        spec: Frozen stimuli.
+        core_fids: Core frame identifiers.
+        token_table: Frozen ST1 CSV with per-item token counts; its
+            ``tokens_*`` columns are read when the file exists.
+
+    Returns:
+        Mapping from measure (``words`` and each ``tokens_*`` column) to the
+        sorted distinct S minus O differences over the D and P rows.
+    """
+    by_id = {cf.id: cf for cf in spec.core_frames}
+    offsets: dict[str, set[int]] = {"words": set()}
+    for fid in core_fids:
+        cells = by_id[fid].cells
+        for row in ("D", "P"):
+            offsets["words"].add(
+                len(cells[f"S-{row}"].split()) - len(cells[f"O-{row}"].split())
+            )
+    if token_table.exists():
+        with token_table.open(encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        counts = {(r["frame_id"], r["cell"]): r for r in rows}
+        header = rows[0].keys() if rows else ()
+        for col in [c for c in header if c.startswith("tokens_")]:
+            offsets[col] = {
+                int(counts[(fid, f"S-{row}")][col])
+                - int(counts[(fid, f"O-{row}")][col])
+                for fid in core_fids
+                for row in ("D", "P")
+            }
+    return {k: sorted(v) for k, v in offsets.items()}
 
 
 def _classify_outcome_row(
@@ -2405,6 +2602,7 @@ def run_full_analysis(
     secondary_out: dict[str, Any] = {}
     labels_out: dict[str, Any] = {}
     mixed_out: dict[str, Any] | None = None
+    crossed_out: dict[str, Any] | None = None
 
     # Ungated all-available-candidates robustness (guarded if none present).
     all_avail_cands = [k for k in ALL_CANDIDATES if k in primary_contrasts]
@@ -2811,6 +3009,28 @@ def run_full_analysis(
         mixed_out = mixed_model_sensitivity(
             {k: primary_core_4cell[k] for k in gated_primary}
         )
+        item_factors = _core_item_factors(spec, core_fids)
+        crossed_out = {
+            "status": "post hoc, exploratory (ST8 D9)",
+            "models": list(gated_primary),
+            "H1": {
+                "contrast": "S",
+                **crossed_item_sensitivity(
+                    pool_s, item_factors, n_boot=n_flips, seed=0
+                ),
+            },
+            "H2": {
+                "contrast": "I",
+                **crossed_item_sensitivity(
+                    pool_i, item_factors, n_boot=n_flips, seed=0
+                ),
+            },
+            "s_minus_o_offset": _s_minus_o_offsets(
+                spec,
+                core_fids,
+                datasets.frozen_stimuli.parent / "ST1_stimuli.csv",
+            ),
+        }
         outcome = _classify_outcome_row(
             k_gated=k_count,
             gated_primary=gated_primary,
@@ -2862,6 +3082,7 @@ def run_full_analysis(
         "labels": labels_out,
         "secondary": secondary_out,
         "mixed_model": mixed_out,
+        "crossed_item_sensitivity": crossed_out,
         "outcome_row": outcome,
         "text_baselines": text_results,
         "models": model_results,
@@ -3676,6 +3897,22 @@ def _emit_all_tables(
                 "WP14, the optional Gemma Scope SAE analysis, was not run.",
                 "No result depends on it.",
             ],
+            [
+                "D9",
+                "Robustness analysis, after the confirmatory read",
+                (
+                    "Post hoc: crossed item-effects sensitivity added after "
+                    "the confirmatory read; exploratory. The pooled H1 and H2 "
+                    "per-frame contrasts were refitted with crossed random "
+                    "intercepts for destructive verb, preserving verb, noun "
+                    "and template, with a multiway cluster bootstrap as a "
+                    "model-free check."
+                ),
+                (
+                    "Reported in ST11 only. No confirmatory test or table "
+                    "changes."
+                ),
+            ],
         ],
     )
 
@@ -3853,15 +4090,97 @@ def _emit_all_tables(
                 f"H2 equiv: {ug['H2_equiv']['verdict']}",
             ]
         )
+    st11_note = ""
+    crossed = res["crossed_item_sensitivity"]
+    if crossed is not None:
+        for family, contrast in (("H1", "S"), ("H2", "I")):
+            fit = crossed[family]
+            levels = ", ".join(
+                f"{k.replace('_', ' ')} {v}" for k, v in fit["factors"].items()
+            )
+            sds = ", ".join(
+                f"{k.replace('_', ' ')}={v:.3f}"
+                for k, v in fit["component_sds"].items()
+            )
+            st11_rows.append(
+                [
+                    f"Crossed item effects, pooled {family} ({contrast}), "
+                    "exploratory",
+                    (
+                        f"est={_fmt(fit['estimate'])}, SE={_fmt(fit['se'])}, "
+                        f"95% CI [{_fmt(fit['ci95'][0])}, "
+                        f"{_fmt(fit['ci95'][1])}]"
+                    ),
+                    _fmt_p(fit["p_one_sided"]),
+                    (
+                        f"REML crossed random intercepts ({levels} levels); "
+                        f"SDs: {sds}, residual={fit['residual_sd']:.3f}; "
+                        f"frame-only SE={_fmt(fit['naive_se'])}; "
+                        f"converged={'yes' if fit['converged'] else 'no'}"
+                    ),
+                ]
+            )
+        for family, contrast in (("H1", "S"), ("H2", "I")):
+            boot = crossed[family]["bootstrap"]
+            st11_rows.append(
+                [
+                    f"Multiway cluster bootstrap, pooled {family} "
+                    f"({contrast}), exploratory",
+                    (
+                        f"mean={_fmt(boot['estimate'])}, "
+                        f"SE={_fmt(boot['se'])}, 95% CI "
+                        f"[{_fmt(boot['ci95'][0])}, {_fmt(boot['ci95'][1])}]"
+                    ),
+                    "-",
+                    (
+                        "Exponential(1) weight per item level, frame weight "
+                        f"is their product; B={boot['n_boot']}; share of "
+                        "replicates at or below 0: "
+                        f"{_fmt(boot['share_at_or_below_zero'])}"
+                    ),
+                ]
+            )
+        offsets = crossed["s_minus_o_offset"]
+        spans = {
+            measure: (
+                str(vals[0]) if len(vals) == 1 else f"{vals[0]} to {vals[-1]}"
+            )
+            for measure, vals in offsets.items()
+        }
+        tokenizers_by_span: dict[str, list[str]] = {}
+        for measure, span in spans.items():
+            if measure != "words":
+                tokenizers_by_span.setdefault(span, []).append(
+                    measure.removeprefix("tokens_")
+                )
+        length_parts = [f"{spans['words']} words"] + [
+            f"{span} tokens ({', '.join(names)} "
+            f"tokenizer{'s' if len(names) > 1 else ''})"
+            for span, names in tokenizers_by_span.items()
+        ]
+        constant = all(len(v) == 1 for v in offsets.values())
+        st11_note = (
+            "Crossed item-effects rows are post hoc and exploratory (ST8 D9). "
+            "p is a Wald z against a normal reference. S minus O length "
+            f"offset: {'; '.join(length_parts)}, "
+            + (
+                "the same in every core frame and in both the D and P rows, "
+                "so an additive length effect cancels in each D minus P "
+                "difference."
+                if constant
+                else "varying across core frames and rows."
+            )
+        )
     _write_table_bundle(
         tables_dir,
         "ST11_mixed_model",
         (
-            "Table ST11. Mixed-model, verb-pair, ungated, and Study 2 gate "
-            "robustness checks"
+            "Table ST11. Mixed-model, verb-pair, ungated, Study 2 gate, and "
+            "crossed item-effects robustness checks"
         ),
         ["Sensitivity analysis", "Estimate", "p (1-sided)", "Notes"],
         st11_rows,
+        footnote=st11_note,
     )
 
 

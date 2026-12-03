@@ -194,6 +194,100 @@ def test_mixed_model_recovers_interaction_with_heteroscedasticity() -> None:
     assert res_zero["p_one_sided"] < 0.005
 
 
+def _crossed_frames(
+    rng: np.random.Generator, n_frames: int
+) -> dict[str, list[str]]:
+    """Assigns each synthetic frame one level of four crossed item factors.
+
+    Args:
+        rng: Random generator for the level assignment.
+        n_frames: Number of frames.
+
+    Returns:
+        Mapping from factor name to one level label per frame.
+    """
+    sizes = {"destructive_verb": 8, "preserving_verb": 4, "noun": 6}
+    factors = {
+        name: [f"{name[0]}{i}" for i in rng.integers(0, size, n_frames)]
+        for name, size in sizes.items()
+    }
+    factors["template"] = [f"t{i % 12}" for i in range(n_frames)]
+    return factors
+
+
+def test_crossed_item_sensitivity_widens_the_se_for_a_template_effect() -> (
+    None
+):
+    rng = np.random.default_rng(23)
+    n_frames = 96
+    factors = _crossed_frames(rng, n_frames)
+    template_effects = rng.normal(0.0, 1.0, size=12)
+    values = (
+        0.5
+        + template_effects[[int(t[1:]) for t in factors["template"]]]
+        + rng.normal(0.0, 0.2, size=n_frames)
+    )
+    factors["constant"] = ["c"] * n_frames
+
+    res = main_analysis.crossed_item_sensitivity(
+        values, factors, n_boot=2000, seed=0
+    )
+
+    naive_se = float(np.std(values, ddof=1) / np.sqrt(n_frames))
+    assert res["n_frames"] == n_frames
+    assert res["dropped_factors"] == ["constant"]
+    assert res["factors"] == {
+        "destructive_verb": 8,
+        "preserving_verb": 4,
+        "noun": 6,
+        "template": 12,
+    }
+    assert res["naive_se"] == pytest.approx(naive_se)
+    assert res["converged"] is True
+    assert res["se"] > 2.0 * naive_se
+    assert abs(res["estimate"] - 0.5) < 3.0 * res["se"]
+    assert res["ci95"][0] < res["estimate"] < res["ci95"][1]
+    assert res["ci95"][1] - res["ci95"][0] == pytest.approx(
+        2.0 * stats.norm.ppf(0.975) * res["se"]
+    )
+    assert res["p_one_sided"] == pytest.approx(
+        stats.norm.sf(res["estimate"] / res["se"])
+    )
+    sds = res["component_sds"]
+    assert 0.5 < sds["template"] < 1.6
+    assert sds["destructive_verb"] < 0.3
+    assert sds["noun"] < 0.3
+    assert res["residual_sd"] < 0.4
+
+    boot = res["bootstrap"]
+    assert boot["n_boot"] == 2000
+    assert boot["estimate"] == pytest.approx(float(np.mean(values)))
+    assert boot["se"] > 2.0 * naive_se
+    assert boot["ci95"][0] < boot["estimate"] < boot["ci95"][1]
+    again = main_analysis.crossed_item_sensitivity(
+        values, factors, n_boot=2000, seed=0
+    )
+    assert again == res
+
+
+def test_crossed_item_sensitivity_matches_the_naive_mean_without_items() -> (
+    None
+):
+    rng = np.random.default_rng(5)
+    n_frames = 80
+    factors = _crossed_frames(rng, n_frames)
+    values = 0.3 + rng.normal(0.0, 0.5, size=n_frames)
+
+    res = main_analysis.crossed_item_sensitivity(
+        values, factors, n_boot=1000, seed=1
+    )
+
+    naive_se = float(np.std(values, ddof=1) / np.sqrt(n_frames))
+    assert res["estimate"] == pytest.approx(float(np.mean(values)), abs=0.02)
+    assert res["se"] == pytest.approx(naive_se, rel=0.35)
+    assert res["p_one_sided"] < 0.001
+
+
 def test_systematic_share_and_partial_spearman_coupling() -> None:
     rng = np.random.default_rng(9)
     n_frames = 100
@@ -454,6 +548,14 @@ _ST8_D8_PHRASES = (
 )
 
 
+_ST8_D9_PHRASES = (
+    "crossed item-effects sensitivity added after the confirmatory read; "
+    "exploratory",
+    "destructive verb, preserving verb, noun and template",
+    "ST11",
+    "No confirmatory test or table changes.",
+)
+
 def _assert_st8_rows(tables_dir: pathlib.Path) -> None:
     """Checks the ST8 rows in the CSV, Markdown and LaTeX outputs.
 
@@ -469,7 +571,15 @@ def _assert_st8_rows(tables_dir: pathlib.Path) -> None:
         rows = list(csv.reader(fh))
     assert rows[0] == ["ID", "Stage", "Deviation", "Impact on inference"]
     by_id = {row[0]: row for row in rows[1:]}
-    assert [row[0] for row in rows[1:]] == ["D1", "D2", "D5", "D6", "D7", "D8"]
+    assert [row[0] for row in rows[1:]] == [
+        "D1",
+        "D2",
+        "D5",
+        "D6",
+        "D7",
+        "D8",
+        "D9",
+    ]
     assert by_id["D2"] == _ST8_D2_ROW
     assert by_id["D1"][1] == "WP1 freeze / registration"
     phrases_by_id = {
@@ -477,6 +587,7 @@ def _assert_st8_rows(tables_dir: pathlib.Path) -> None:
         "D6": _ST8_D6_PHRASES,
         "D7": _ST8_D7_PHRASES,
         "D8": _ST8_D8_PHRASES,
+        "D9": _ST8_D9_PHRASES,
     }
     for row_id, phrases in phrases_by_id.items():
         text = " ".join(by_id[row_id])
@@ -616,10 +727,33 @@ def _build_k2_main_pass(
     return paths, main_pass_dir
 
 
+def _write_token_table(paths: main_pass.DatasetPaths) -> None:
+    """Writes an ST1-style token table next to the frozen stimuli.
+
+    Args:
+        paths: Dataset paths whose frozen stimuli the table describes.
+    """
+    import csv
+
+    items = stimuli.iter_items(stimuli.load_stimuli(paths.frozen_stimuli))
+    table = paths.frozen_stimuli.parent / "ST1_stimuli.csv"
+    with table.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(
+            ["frame_id", "cell", "tokens_alpha", "tokens_beta", "tokens_gamma"]
+        )
+        for it in items:
+            n_words = len(it.text.split())
+            writer.writerow(
+                [it.frame_id, it.cell, n_words, 2 * n_words, n_words + 3]
+            )
+
+
 def test_run_full_analysis_k2_confirmatory_pipeline(
     tmp_path: pathlib.Path,
 ) -> None:
     paths, main_pass_dir = _build_k2_main_pass(tmp_path)
+    _write_token_table(paths)
     tables_dir = tmp_path / "tables_k2"
     results = main_analysis.run_full_analysis(
         main_pass_dir=main_pass_dir,
@@ -670,6 +804,43 @@ def test_run_full_analysis_k2_confirmatory_pipeline(
     st4 = (tables_dir / "ST4_multiplicity.md").read_text(encoding="utf-8")
     assert "Pooled H1" in st4
     assert "Pooled H2" in st4
+    crossed = stored["crossed_item_sensitivity"]
+    assert crossed["status"] == "post hoc, exploratory (ST8 D9)"
+    assert crossed["models"] == ["qwen3-4b", "qwen3-8b"]
+    for family, contrast in (("H1", "S"), ("H2", "I")):
+        fit = crossed[family]
+        assert fit["contrast"] == contrast
+        pooled = np.mean(
+            [
+                results["models"][k]["H1" if contrast == "S" else "H2"]["mean"]
+                for k in ("qwen3-4b", "qwen3-8b")
+            ]
+        )
+        assert fit["bootstrap"]["estimate"] == pytest.approx(pooled)
+        assert np.isfinite(fit["estimate"]) and fit["se"] > 0.0
+    assert crossed["s_minus_o_offset"] == {
+        "words": [-1],
+        "tokens_alpha": [-1],
+        "tokens_beta": [-2],
+        "tokens_gamma": [-1],
+    }
+    st11 = (tables_dir / "ST11_mixed_model.md").read_text(encoding="utf-8")
+    assert "crossed item-effects" in st11
+    assert "| Crossed item effects, pooled H2 (I), exploratory |" in st11
+    assert "| Crossed item effects, pooled H1 (S), exploratory |" in st11
+    assert "Multiway cluster bootstrap, pooled H2 (I), exploratory" in st11
+    assert (
+        "S minus O length offset: -1 words; -1 tokens (alpha, gamma "
+        "tokenizers); -2 tokens (beta tokenizer), the same in every core "
+        "frame" in st11
+    )
+    # The tiny frames share one verb pair and noun, so only templates vary.
+    assert crossed["H2"]["dropped_factors"] == [
+        "destructive_verb",
+        "preserving_verb",
+        "noun",
+    ]
+    assert "(template 10 levels)" in st11
     # No em dashes anywhere in generated tables.
     for md_file in tables_dir.glob("*.md"):
         assert "\u2014" not in md_file.read_text(encoding="utf-8")
