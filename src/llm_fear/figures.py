@@ -128,7 +128,7 @@ def _study2_text_baseline_parts(results: Mapping[str, Any]) -> list[str]:
         if name in txt:
             h7 = txt[name]["study2_H7"]
             parts.append(
-                f"{label} {h7['mean']:+.2f} (p {_fmt_p_fig(h7['p_value'])})"
+                f"{label} {h7['mean']:+.3f} (p {_fmt_p_fig(h7['p_value'])})"
             )
     return parts
 

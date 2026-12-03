@@ -583,7 +583,7 @@ def test_f6_and_caption_state_the_study2_text_baselines(
     )
     single = {**results, "gates": {**results["gates"], "K": 1}}
     expected = [
-        f"{label} {results['text_baselines'][name]['study2_H7']['mean']:+.2f}"
+        f"{label} {results['text_baselines'][name]['study2_H7']['mean']:+.3f}"
         for name, label in (
             ("bow_logistic", "BoW"),
             ("static_diffmean", "static"),
