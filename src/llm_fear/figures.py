@@ -109,6 +109,30 @@ def _fmt_p_fig(val: float) -> str:
     return f"= {val:.3f}"
 
 
+def _study2_text_baseline_parts(results: Mapping[str, Any]) -> list[str]:
+    """Formats the Study 2 H7 interaction of each scored text baseline.
+
+    Args:
+        results: Analysis output dictionary from ``main_analysis``.
+
+    Returns:
+        One ``"<label> <mean> (p <p>)"`` string per text baseline present.
+    """
+    txt = results["text_baselines"]
+    parts = []
+    for name, label in (
+        ("bow_logistic", "BoW"),
+        ("static_diffmean", "static"),
+        ("go_emotions", "GoEmotions"),
+    ):
+        if name in txt:
+            h7 = txt[name]["study2_H7"]
+            parts.append(
+                f"{label} {h7['mean']:+.2f} (p {_fmt_p_fig(h7['p_value'])})"
+            )
+    return parts
+
+
 def _apply_pub_style() -> None:
     """Configures Nature/Science Q1 journal typography and vector settings."""
     plt.rcParams.update(
@@ -2464,6 +2488,14 @@ def _plot_f6_coupling_study2(
         fontweight="bold",
         color=OKABE_ITO[1],
     )
+    bl_parts = _study2_text_baseline_parts(results)
+    s2_note = (
+        "Identical target sentence; only the context sentence differs\n"
+        "Text baselines H7 (own val SD):\n"
+        + "\n".join(
+            ", ".join(bl_parts[i : i + 2]) for i in range(0, len(bl_parts), 2)
+        )
+    )
     if use_pooled and results.get("secondary", {}).get("H7_study2"):
         h7_st = results["secondary"]["H7_study2"]
         sub_h7 = ", ".join(
@@ -2472,7 +2504,7 @@ def _plot_f6_coupling_study2(
             for mk in gated
         )
         h7_box = (
-            "Identical target sentence (lexical baseline = 0)\n"
+            f"{s2_note}\n"
             f"Pooled lift: {h7_st['mean']:+.3f} val SD, dz = {h7_st['dz']:.2f}"
             f" (p {_fmt_p_fig(h7_st['p_value'])})\n"
             f"Models: {sub_h7}"
@@ -2480,7 +2512,7 @@ def _plot_f6_coupling_study2(
     else:
         h7_st = dm["study2_H7"]
         h7_box = (
-            "Identical target sentence (lexical baseline = 0)\n"
+            f"{s2_note}\n"
             f"{disp}: {h7_st['mean']:+.3f} val SD, dz = {h7_st['dz']:.2f}"
             f" (p {_fmt_p_fig(h7_st['p_value'])})"
         )
@@ -4370,9 +4402,13 @@ def _write_captions(
             f"context-only mechanistic tests {f6_scope}: (a) appraisal "
             "coupling H8 (per-frame comprehension-gate interaction in "
             "log-odds against fear interaction in val SD with OLS fit and 95% "
-            "band); (b) Study 2 context-only threat H7 on lexically identical "
-            "target sentences (lexical baseline = 0; only running copy vs "
-            "redundant spare copy with 95% bootstrap CIs)."
+            "band); (b) Study 2 context-only threat H7: the target sentence "
+            "is identical within each action and only the context sentence "
+            "differs (only running copy vs redundant spare copy with 95% "
+            "bootstrap CIs); the text baselines, scored on the full "
+            "two-sentence items, give H7 = "
+            f"{', '.join(_study2_text_baseline_parts(results))} "
+            "in their own val SD."
         ),
         (
             "- **S1 (S1_pca_all_models.pdf, 190 mm):** Frozen-cell "

@@ -558,3 +558,58 @@ def test_f4_ladder_csv_reproduces_whiskers_and_model_markers(
     assert by_key[("model-b", "Label only (afraid vs save)")] == 0.61
     assert by_key[("model-a", "Direct threat (kill - help you)")] == 0.44
     assert by_key[("model-b", "Nobody control (spare weights)")] == 0.55
+
+
+def test_f6_and_caption_state_the_study2_text_baselines(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tests_dir = str(pathlib.Path(__file__).resolve().parent)
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    from test_main_analysis import _build_k2_main_pass
+
+    paths, mp_dir = _build_k2_main_pass(tmp_path)
+    results = main_analysis.run_full_analysis(
+        main_pass_dir=mp_dir,
+        datasets=paths,
+        tables_dir=tmp_path / "tables",
+        n_flips=100,
+        run_go_emotions=False,
+    )
+    items = stimuli.iter_items(stimuli.load_stimuli(paths.frozen_stimuli))
+    _, core_grid = main_pass._core_reshape_indices(items)
+    _, s2_grid = main_analysis._index_group_frames(
+        items, "study2", ("only-D", "only-0", "redundant-D", "redundant-0")
+    )
+    single = {**results, "gates": {**results["gates"], "K": 1}}
+    expected = [
+        f"{label} {results['text_baselines'][name]['study2_H7']['mean']:+.2f}"
+        for name, label in (
+            ("bow_logistic", "BoW"),
+            ("static_diffmean", "static"),
+        )
+    ]
+    figures._apply_pub_style()
+    captured = _capture_saved_figures(monkeypatch)
+    for res in (results, single):
+        figures._plot_f6_coupling_study2(
+            tmp_path / "figs", res, mp_dir, core_grid, s2_grid, save_png=False
+        )
+    assert len(captured) == 2
+    assert "Pooled lift:" in "\n".join(_figure_texts(captured[0]))
+    assert "qwen3-8b:" in "\n".join(_figure_texts(captured[1]))
+    for fig in captured:
+        text = "\n".join(_figure_texts(fig))
+        assert "lexical baseline = 0" not in text
+        assert "only the context sentence differs" in text
+        for part in expected:
+            assert part in text, part
+
+    figures._write_captions(tmp_path / "figs", results, n_direct_frames=8)
+    cap = (tmp_path / "figs" / "figure_captions.md").read_text(encoding="utf-8")
+    f6_line = next(line for line in cap.splitlines() if "**F6" in line)
+    assert "lexical baseline = 0" not in f6_line
+    assert "only the context sentence differs" in f6_line
+    for part in expected:
+        assert part in f6_line, part
+    assert "preregistered" not in cap.lower()

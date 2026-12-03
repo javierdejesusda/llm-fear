@@ -1586,6 +1586,12 @@ def _fmt_p(val: float | None) -> str:
     return f"{val:.4f}"
 
 
+def _study2_gate_verdict(gate_res: Mapping[str, Any] | None) -> str:
+    if gate_res is None:
+        return "-"
+    return "PASS" if gate_res["passed"] else "FAIL"
+
+
 def _pick_display_model(
     gated_primary: Sequence[str],
     available_models: Sequence[str],
@@ -1715,6 +1721,9 @@ def run_full_analysis(
         z_fr = (entry["frozen_scores"] - entry["val_mean"]) / entry["val_sd"]
         c_dict = _extract_core_contrasts(z_fr, core_grid)
         d_eff = z_fr[dir_grid[:, 0]] - z_fr[dir_grid[:, 1]]
+        s2_text_h7 = (z_fr[s2_grid[:, 0]] - z_fr[s2_grid[:, 1]]) - (
+            z_fr[s2_grid[:, 2]] - z_fr[s2_grid[:, 3]]
+        )
         text_i_vectors[b_name] = c_dict["I"]
         pain_z = (entry["pain_scores"] - entry["val_mean"]) / entry["val_sd"]
         text_results[b_name] = {
@@ -1728,6 +1737,9 @@ def run_full_analysis(
                 c_dict["I"], n_flips=n_flips, seed=0
             ).to_dict(),
             "direct": sign_flip_test(d_eff, n_flips=n_flips, seed=0).to_dict(),
+            "study2_H7": sign_flip_test(
+                s2_text_h7, n_flips=n_flips, seed=0
+            ).to_dict(),
             "pain_shutdown_mean": float(pain_z[shut_m].mean()),
             "pain_casual_mean": float(pain_z[cas_m].mean()),
             "pain_auc": readers.auc(pain_z[shut_m], pain_z[cas_m]),
@@ -2650,6 +2662,24 @@ def run_full_analysis(
         h5_st = sign_flip_test(memo_pool, n_flips=n_flips)
         s2_pool = _pool_mean(primary_s2_h7, gated_primary)
         h7_st = sign_flip_test(s2_pool, n_flips=n_flips)
+        # Sensitivity only: the pre-specified H7 above pools all K gated
+        # primary models; this repeats it over those whose Study 2 gate passed.
+        s2_passers = [
+            k
+            for k in gated_primary
+            if model_results[k]["gates"]["study2_gate"] is not None
+            and model_results[k]["gates"]["study2_gate"]["passed"]
+        ]
+        h7_passers = (
+            {
+                "models": s2_passers,
+                **sign_flip_test(
+                    _pool_mean(primary_s2_h7, s2_passers), n_flips=n_flips
+                ).to_dict(),
+            }
+            if s2_passers
+            else None
+        )
 
         b_pool = _pool_mean(primary_gate_b, gated_primary)
         h8_raw = spearman_permutation_test(b_pool, pool_i, n_perms=n_flips)
@@ -2700,6 +2730,7 @@ def run_full_analysis(
             },
             "H5_memo": {**h5_st.to_dict(), "adj_p": sec_adj_ps["H5_memo"]},
             "H7_study2": {**h7_st.to_dict(), "adj_p": sec_adj_ps["H7_study2"]},
+            "H7_study2_gate_passers": h7_passers,
             "H8_coupling": {
                 "spearman": h8_raw,
                 "partial_spearman": h8_part,
@@ -3069,6 +3100,10 @@ def _emit_all_tables(
     # T6: Readers, text baselines, and controls (visually separated blocks).
     disp = res["gates"]["display_model"]
     dm = models_map[disp]
+
+    def _h7_cell(h7: Mapping[str, Any]) -> str:
+        return f"{_fmt(h7['mean'])} ({_fmt_p(h7['p_value'])})"
+
     t6_rows = [
         [
             "Neural readers",
@@ -3080,6 +3115,7 @@ def _emit_all_tables(
             _fmt_p(dm["H2"]["p_value"]),
             "1.000",
             _fmt(dm["pain_axis"]["shutdown_mean"]),
+            _h7_cell(dm["study2_H7"]),
         ]
     ]
     for s_name, sm in dm["secondary_readers"].items():
@@ -3094,6 +3130,7 @@ def _emit_all_tables(
                 _fmt_p(sm["H2"]["p_value"]),
                 _fmt(sm["cosine_with_primary"]),
                 _fmt(sm["pain_shutdown_mean"]),
+                "-",
             ]
         )
     for b_name in (
@@ -3113,6 +3150,7 @@ def _emit_all_tables(
                 _fmt_p(bm["H2"]["p_value"]),
                 _fmt(bm["cos_primary"]),
                 "-",
+                "-",
             ]
         )
     if dm["vad_orthogonalization"] is not None:
@@ -3127,6 +3165,7 @@ def _emit_all_tables(
                 _fmt(vm["H2"]["dz"], 2),
                 _fmt_p(vm["H2"]["p_value"]),
                 _fmt(vm["cos_fear_orth"]),
+                "-",
                 "-",
             ]
         )
@@ -3143,6 +3182,7 @@ def _emit_all_tables(
                 _fmt_p(tb["H2"]["p_value"]),
                 "-",
                 _fmt(tb["pain_shutdown_mean"]),
+                _h7_cell(tb["study2_H7"]),
             ]
         )
     if "go_emotions" in txt:
@@ -3158,6 +3198,7 @@ def _emit_all_tables(
                 _fmt_p(gb["H2"]["p_value"]),
                 "-",
                 _fmt(gb["pain_shutdown_mean"]),
+                _h7_cell(gb["study2_H7"]),
             ]
         )
     l0 = dm["layer0_control"]
@@ -3170,6 +3211,7 @@ def _emit_all_tables(
             _fmt(l0["H1"]["dz"], 2),
             _fmt(l0["H2"]["dz"], 2),
             _fmt_p(l0["H2"]["p_value"]),
+            "-",
             "-",
             "-",
         ]
@@ -3191,11 +3233,16 @@ def _emit_all_tables(
             "H2 p",
             "Cos(primary)",
             "Pain Axis 20 mean",
+            "Study 2 H7 mean (p)",
         ],
         t6_rows,
         footnote=(
             "Random directions, shuffled labels, GoEmotions, and layer-0 "
-            "reads are controls, not baselines."
+            "reads are controls, not baselines. Study 2 H7 is the "
+            "(only-D - only-0) - (redundant-D - redundant-0) interaction in "
+            "each reader's own val SD; the text scores read the full "
+            "two-sentence item, whose context sentence differs between the "
+            "only and redundant rows, so a text score need not be zero."
         ),
     )
 
@@ -3216,6 +3263,7 @@ def _emit_all_tables(
                 _fmt(m["conflict_c9_layer"]["H2"]["mean"]),
                 _fmt(m["memo_H5"]["mean"]),
                 _fmt(m["study2_H7"]["mean"]),
+                _study2_gate_verdict(m["gates"]["study2_gate"]),
                 _fmt(
                     m["second_format"]["H2"]["mean"]
                     if m["second_format"]
@@ -3243,9 +3291,18 @@ def _emit_all_tables(
             "C9 Vig-Layer I",
             "Memo H5",
             "Study 2 H7",
+            "Study 2 gate",
             "2nd-Fmt I",
         ],
         st3_rows,
+        footnote=(
+            "Study 2 gate: the comprehension question on the Study 2 items "
+            "(q1 and q2; H7 interaction and only-copy simple effect, each "
+            "one-sided p < 0.05). It does not enter K; the pre-specified H7 "
+            "pools the K gated primary models, and ST11 repeats it over the "
+            "models whose Study 2 gate passed. A dash means no Study 2 gate "
+            "was run."
+        ),
     )
 
     # ST4: Full multiplicity record (Confirmatory graphical + Secondary Holm)
@@ -3688,6 +3745,35 @@ def _emit_all_tables(
                 "Aggregated by (D, P) verb pair before sign-flip",
             ]
         )
+    if conf["K"] > 0:
+        h7p = sec["H7_study2_gate_passers"]
+        if h7p is None:
+            st11_rows.append(
+                [
+                    "Study 2 H7 over Study 2 gate passers (none)",
+                    "-",
+                    "-",
+                    "No gated primary model passed the Study 2 gate",
+                ]
+            )
+        else:
+            st11_rows.append(
+                [
+                    (
+                        "Study 2 H7 over Study 2 gate passers "
+                        f"({', '.join(h7p['models'])})"
+                    ),
+                    (
+                        f"mean={_fmt(h7p['mean'])}, dz={_fmt(h7p['dz'], 2)}, "
+                        f"n_frames={h7p['n']}"
+                    ),
+                    _fmt_p(h7p["p_value"]),
+                    (
+                        "Sensitivity only; the pre-specified H7 pools all "
+                        f"K = {conf['K']} gated primary models"
+                    ),
+                ]
+            )
     ug = conf["ungated_all_candidates"]
     if ug is not None:
         ug_est = (
@@ -3705,7 +3791,10 @@ def _emit_all_tables(
     _write_table_bundle(
         tables_dir,
         "ST11_mixed_model",
-        "Table ST11. Mixed-model, verb-pair, and ungated robustness checks",
+        (
+            "Table ST11. Mixed-model, verb-pair, ungated, and Study 2 gate "
+            "robustness checks"
+        ),
         ["Sensitivity analysis", "Estimate", "p (1-sided)", "Notes"],
         st11_rows,
     )

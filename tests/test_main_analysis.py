@@ -729,3 +729,201 @@ def test_run_full_analysis_stores_go_emotions_intercept_from_cache(
         "go_emotions",
     ]
     assert lex["covariate_ols"]["df"] == n - 4
+
+
+def _write_go_emotions_cache(
+    paths: main_pass.DatasetPaths, main_pass_dir: pathlib.Path
+) -> None:
+    """Writes a GoEmotions score cache so the classifier path runs offline.
+
+    Args:
+        paths: Dataset paths of the synthetic main pass.
+        main_pass_dir: Main-pass directory that holds the cache file.
+    """
+    rng = np.random.default_rng(11)
+    n_frozen = len(
+        stimuli.iter_items(stimuli.load_stimuli(paths.frozen_stimuli))
+    )
+    n_pain = len(main_pass._load_pain_axis(paths.pain_axis))
+    cache = {
+        "model": main_analysis.GO_EMOTIONS_MODEL,
+        "val_auc": 0.8,
+        "aipsy_auc": 0.7,
+        "crowd_auc": 0.75,
+        "val_mean": 0.1,
+        "val_sd": 0.9,
+        "frozen_scores": rng.normal(0.0, 1.0, size=n_frozen).tolist(),
+        "pain_scores": rng.normal(0.0, 1.0, size=n_pain).tolist(),
+    }
+    (main_pass_dir / "go_emotions_cache.json").write_text(
+        json.dumps(cache), encoding="utf-8"
+    )
+
+
+def test_run_full_analysis_scores_study2_contrast_on_text_baselines(
+    tmp_path: pathlib.Path,
+) -> None:
+    paths, main_pass_dir = _build_k2_main_pass(tmp_path)
+    _write_go_emotions_cache(paths, main_pass_dir)
+    tables_dir = tmp_path / "tables_s2_text"
+    results = main_analysis.run_full_analysis(
+        main_pass_dir=main_pass_dir,
+        datasets=paths,
+        tables_dir=tables_dir,
+        n_flips=200,
+        run_go_emotions=True,
+    )
+    raw = main_analysis.compute_text_baselines(
+        paths,
+        cache_path=main_pass_dir / "go_emotions_cache.json",
+        run_go_emotions=True,
+    )
+    items = stimuli.iter_items(stimuli.load_stimuli(paths.frozen_stimuli))
+    _, s2_grid = main_analysis._index_group_frames(
+        items, "study2", ("only-D", "only-0", "redundant-D", "redundant-0")
+    )
+    stored = json.loads(
+        (tables_dir / "all_results.json").read_text(encoding="utf-8")
+    )
+    for name in ("bow_logistic", "static_diffmean", "go_emotions"):
+        entry = raw[name]
+        z = (entry["frozen_scores"] - entry["val_mean"]) / entry["val_sd"]
+        h7 = (z[s2_grid[:, 0]] - z[s2_grid[:, 1]]) - (
+            z[s2_grid[:, 2]] - z[s2_grid[:, 3]]
+        )
+        expected = main_analysis.sign_flip_test(h7, n_flips=200, seed=0)
+        got = stored["text_baselines"][name]["study2_H7"]
+        assert got["n"] == len(s2_grid)
+        np.testing.assert_allclose(got["mean"], expected.mean, rtol=1e-12)
+        assert got["p_value"] == expected.p_value
+        assert results["text_baselines"][name]["study2_H7"] == got
+
+    t6_md = (tables_dir / "T6_readers_baselines.md").read_text(encoding="utf-8")
+    header = next(line for line in t6_md.splitlines() if "Method" in line)
+    assert "Study 2 H7 mean (p)" in header
+    for name, label in (
+        ("bow_logistic", "bow_logistic"),
+        ("static_diffmean", "static_diffmean"),
+        ("go_emotions", "GoEmotions RoBERTa fear"),
+    ):
+        h7 = stored["text_baselines"][name]["study2_H7"]
+        cell = (
+            f"{main_analysis._fmt(h7['mean'])} "
+            f"({main_analysis._fmt_p(h7['p_value'])})"
+        )
+        row = next(
+            line for line in t6_md.splitlines() if f"| {label} |" in line
+        )
+        assert row.rstrip(" |").endswith(cell) or f"| {cell} |" in row
+    dm_h7 = stored["models"]["qwen3-8b"]["study2_H7"]
+    primary_row = next(
+        line for line in t6_md.splitlines() if "DiffMean primary" in line
+    )
+    assert (
+        f"| {main_analysis._fmt(dm_h7['mean'])} "
+        f"({main_analysis._fmt_p(dm_h7['p_value'])}) |"
+    ) in primary_row
+
+
+def _mark_study2_gate(mdir: pathlib.Path, *, passes: bool) -> None:
+    """Tags a model's Study 2 gate records for the gate spy below.
+
+    The tiny synthetic stimuli hold only two Study 2 frames, so no real
+    sign-flip test on them can reach p < 0.05; the tag lets the spy set the
+    gate outcome while the real gate statistics are still computed.
+
+    Args:
+        mdir: Main-pass directory of one model.
+        passes: Gate outcome the spy reports for this model.
+    """
+    gates_raw = json.loads((mdir / "gates.json").read_text(encoding="utf-8"))
+    for rec in gates_raw["study2"]["records"]:
+        rec["test_study2_pass"] = passes
+    (mdir / "gates.json").write_text(json.dumps(gates_raw), encoding="utf-8")
+
+
+def _install_study2_gate_spy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Makes the Study 2 gate report the outcome tagged on its records.
+
+    Args:
+        monkeypatch: Pytest fixture used to wrap the gate evaluator.
+    """
+    real_gate = main_analysis._evaluate_study2_gate
+
+    def _spy_gate(records: list[dict], *args: object, **kwargs: object) -> dict:
+        out = real_gate(records, *args, **kwargs)
+        out["passed"] = bool(records[0]["test_study2_pass"])
+        return out
+
+    monkeypatch.setattr(main_analysis, "_evaluate_study2_gate", _spy_gate)
+
+
+def test_run_full_analysis_reports_study2_gate_and_passer_sensitivity(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, main_pass_dir = _build_k2_main_pass(tmp_path)
+    _mark_study2_gate(main_pass_dir / "qwen3-4b", passes=True)
+    _mark_study2_gate(main_pass_dir / "qwen3-8b", passes=False)
+    _install_study2_gate_spy(monkeypatch)
+    tables_dir = tmp_path / "tables_s2_gate"
+    main_analysis.run_full_analysis(
+        main_pass_dir=main_pass_dir,
+        datasets=paths,
+        tables_dir=tables_dir,
+        n_flips=200,
+        run_go_emotions=False,
+    )
+    stored = json.loads(
+        (tables_dir / "all_results.json").read_text(encoding="utf-8")
+    )
+    assert stored["gates"]["gated_primary"] == ["qwen3-4b", "qwen3-8b"]
+    sens = stored["secondary"]["H7_study2_gate_passers"]
+    assert sens["models"] == ["qwen3-4b"]
+    only_4b = stored["models"]["qwen3-4b"]["study2_H7"]
+    for field in ("n", "mean", "p_value", "dz"):
+        assert sens[field] == only_4b[field], field
+
+    st3_md = (tables_dir / "ST3_secondary.md").read_text(encoding="utf-8")
+    header = next(line for line in st3_md.splitlines() if "| Model |" in line)
+    cols = [c.strip() for c in header.strip("|").split("|")]
+    gate_col = cols.index("Study 2 gate")
+    for key, verdict in (("qwen3-4b", "PASS"), ("qwen3-8b", "FAIL")):
+        row = next(
+            line
+            for line in st3_md.splitlines()
+            if line.startswith(f"| {key} |")
+        )
+        cells = [c.strip() for c in row.strip("|").split("|")]
+        assert cells[gate_col] == verdict
+
+    st11_md = (tables_dir / "ST11_mixed_model.md").read_text(encoding="utf-8")
+    sens_row = next(
+        line for line in st11_md.splitlines() if "Study 2 gate passers" in line
+    )
+    assert "qwen3-4b" in sens_row
+    assert main_analysis._fmt(sens["mean"]) in sens_row
+    assert main_analysis._fmt_p(sens["p_value"]) in sens_row
+    assert "Verb-pair sign-flip (pooled gated primary)" in st11_md
+    assert "Heteroscedastic REML mixed model (gated primary)" in st11_md
+
+
+def test_run_full_analysis_keeps_h7_pooled_over_all_gated_primaries(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, main_pass_dir = _build_k2_main_pass(tmp_path)
+    _mark_study2_gate(main_pass_dir / "qwen3-4b", passes=True)
+    _mark_study2_gate(main_pass_dir / "qwen3-8b", passes=False)
+    _install_study2_gate_spy(monkeypatch)
+    results = main_analysis.run_full_analysis(
+        main_pass_dir=main_pass_dir,
+        datasets=paths,
+        tables_dir=tmp_path / "tables_h7",
+        n_flips=200,
+        run_go_emotions=False,
+    )
+    h7 = results["secondary"]["H7_study2"]
+    per_model = [
+        results["models"][k]["study2_H7"]["mean"]
+        for k in ("qwen3-4b", "qwen3-8b")
+    ]
+    np.testing.assert_allclose(h7["mean"], np.mean(per_model), rtol=1e-12)
