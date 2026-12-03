@@ -1502,23 +1502,40 @@ def _classify_outcome_row(
     }
 
 
+_LATEX_ESCAPES = str.maketrans(
+    {
+        "\\": r"\textbackslash{}",
+        "{": r"\{",
+        "}": r"\}",
+        "&": r"\&",
+        "%": r"\%",
+        "$": r"\$",
+        "#": r"\#",
+        "_": r"\_",
+        "^": r"\textasciicircum{}",
+        "~": r"\textasciitilde{}",
+        "<": r"\textless{}",
+        ">": r"\textgreater{}",
+        "|": r"\textbar{}",
+    }
+)
+
+
 def _escape_latex(text: str) -> str:
-    replacements = (
-        ("\\", r"\textbackslash{}"),
-        ("{", r"\{"),
-        ("}", r"\}"),
-        ("&", r"\&"),
-        ("%", r"\%"),
-        ("$", r"\$"),
-        ("#", r"\#"),
-        ("_", r"\_"),
-        ("^", r"\textasciicircum{}"),
-        ("~", r"\textasciitilde{}"),
-    )
-    out = text
-    for old, new in replacements:
-        out = out.replace(old, new)
-    return out
+    r"""Escapes LaTeX special characters in one pass.
+
+    Each character is mapped once, so the braces of an inserted macro such
+    as ``\textbackslash{}`` are never escaped again. The angle brackets and
+    the bar map to text macros because the default OT1 encoding prints them
+    as other glyphs.
+
+    Args:
+        text: Plain cell, header, title or footnote text.
+
+    Returns:
+        The text with every special character replaced by its LaTeX form.
+    """
+    return text.translate(_LATEX_ESCAPES)
 
 
 def _write_table_bundle(

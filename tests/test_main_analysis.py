@@ -1081,7 +1081,7 @@ def test_st7_markdown_escapes_pipes_in_template_tokens(
     assert len(re.split(r"(?<!\\)\|", row.strip())[1:-1]) == 11
 
 
-def test_table_bundle_leaves_csv_tex_and_plain_cells_unchanged(
+def test_table_bundle_keeps_markdown_and_csv_cells_and_escapes_tex(
     tmp_path: pathlib.Path,
 ) -> None:
     main_analysis._write_table_bundle(
@@ -1089,15 +1089,53 @@ def test_table_bundle_leaves_csv_tex_and_plain_cells_unchanged(
         "demo",
         "Demo",
         ["A", "B"],
-        [["plain cell", "<|im_start|>"]],
+        [["plain cell", "<|im_start|>"], ["<0.0002", "a\\b"]],
     )
     md = (tmp_path / "demo.md").read_text(encoding="utf-8").splitlines()
-    assert md[2:5] == [
+    assert md[2:6] == [
         "| A | B |",
         "| --- | --- |",
         r"| plain cell | <\|im_start\|> |",
+        r"| <0.0002 | a\b |",
     ]
     csv_text = (tmp_path / "demo.csv").read_text(encoding="utf-8")
-    assert csv_text.splitlines() == ["A,B", "plain cell,<|im_start|>"]
+    assert csv_text.splitlines() == [
+        "A,B",
+        "plain cell,<|im_start|>",
+        r"<0.0002,a\b",
+    ]
     tex = (tmp_path / "demo.tex").read_text(encoding="utf-8")
-    assert r"plain cell & <|im\_start|> \\" in tex
+    assert (
+        r"plain cell & \textless{}\textbar{}im\_start\textbar{}"
+        r"\textgreater{} \\" in tex
+    )
+    assert r"\textless{}0.0002 & a\textbackslash{}b \\" in tex
+
+
+def test_escape_latex_keeps_an_inserted_backslash_macro_intact() -> None:
+    assert main_analysis._escape_latex("\\") == r"\textbackslash{}"
+    assert main_analysis._escape_latex(r"a\{b}") == r"a\textbackslash{}\{b\}"
+
+
+def test_escape_latex_maps_angle_brackets_and_bars_to_text_macros() -> None:
+    assert main_analysis._escape_latex("<|im_start|>") == (
+        r"\textless{}\textbar{}im\_start\textbar{}\textgreater{}"
+    )
+    assert main_analysis._escape_latex("<0.0002") == r"\textless{}0.0002"
+
+
+def test_escape_latex_keeps_the_previous_special_character_mappings() -> None:
+    expected = {
+        "{": r"\{",
+        "}": r"\}",
+        "&": r"\&",
+        "%": r"\%",
+        "$": r"\$",
+        "#": r"\#",
+        "_": r"\_",
+        "^": r"\textasciicircum{}",
+        "~": r"\textasciitilde{}",
+    }
+    for char, macro in expected.items():
+        assert main_analysis._escape_latex(char) == macro, char
+    assert main_analysis._escape_latex("plain text 0.5") == "plain text 0.5"
