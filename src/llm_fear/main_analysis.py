@@ -1594,10 +1594,30 @@ def _fmt_p(val: float | None) -> str:
     return f"{val:.4f}"
 
 
+def _study2_gate_passed(gate_res: Mapping[str, Any] | None) -> bool:
+    """Returns whether a model's Study 2 gate ran and passed.
+
+    Args:
+        gate_res: Stored ``study2_gate`` result, or None when it did not run.
+
+    Returns:
+        True only for a gate that ran and passed.
+    """
+    return gate_res is not None and bool(gate_res["passed"])
+
+
 def _study2_gate_verdict(gate_res: Mapping[str, Any] | None) -> str:
+    """Formats a Study 2 gate result for a table cell.
+
+    Args:
+        gate_res: Stored ``study2_gate`` result, or None when it did not run.
+
+    Returns:
+        "-" when the gate did not run, else "PASS" or "FAIL".
+    """
     if gate_res is None:
         return "-"
-    return "PASS" if gate_res["passed"] else "FAIL"
+    return "PASS" if _study2_gate_passed(gate_res) else "FAIL"
 
 
 def _pick_display_model(
@@ -2675,8 +2695,7 @@ def run_full_analysis(
         s2_passers = [
             k
             for k in gated_primary
-            if model_results[k]["gates"]["study2_gate"] is not None
-            and model_results[k]["gates"]["study2_gate"]["passed"]
+            if _study2_gate_passed(model_results[k]["gates"]["study2_gate"])
         ]
         h7_passers = (
             {
