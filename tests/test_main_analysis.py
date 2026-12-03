@@ -440,6 +440,10 @@ _ST8_D7_PHRASES = (
     "tied rejections",
     "unit of the pooled raw-null percentile",
     "0.49 to 1.0",
+    "pooled systematic shares in ST10 were corrected on 2026-12-03",
+    "root mean square of the per-model frame SDs",
+    "no longer divided by K",
+    "Rand I 0.979 to 0.936, Shuf I 0.988 to 0.963",
 )
 
 _ST8_D8_PHRASES = (
@@ -669,6 +673,63 @@ def test_run_full_analysis_k2_confirmatory_pipeline(
     # No em dashes anywhere in generated tables.
     for md_file in tables_dir.glob("*.md"):
         assert "\u2014" not in md_file.read_text(encoding="utf-8")
+
+
+def test_pooled_null_shares_use_the_rms_frame_sd_upper_bound(
+    tmp_path: pathlib.Path,
+) -> None:
+    paths, main_pass_dir = _build_k2_main_pass(tmp_path)
+    results = main_analysis.run_full_analysis(
+        main_pass_dir=main_pass_dir,
+        datasets=paths,
+        tables_dir=tmp_path / "tables",
+        n_flips=200,
+        run_go_emotions=False,
+    )
+    keys = results["confirmatory"]["gated_primary"]
+    assert len(keys) == 2
+    arrays: dict[str, list[np.ndarray]] = {}
+    for key in keys:
+        with np.load(main_pass_dir / key / "projections.npz") as npz:
+            for name in (
+                "null_random_i_valsd",
+                "null_random_i_frame_sd_valsd",
+                "null_shuffled_s_valsd",
+                "null_shuffled_s_frame_sd_valsd",
+            ):
+                arrays.setdefault(name, []).append(
+                    npz[name].astype(np.float64)
+                )
+    n_frames = len(results["text_baselines"]["bow_logistic"]["I_per_frame"])
+    pooled = results["confirmatory"]["pooled_nulls"]
+    for share_key, mean_name, sd_name in (
+        (
+            "random_I_sys_share",
+            "null_random_i_valsd",
+            "null_random_i_frame_sd_valsd",
+        ),
+        (
+            "shuffled_S_sys_share",
+            "null_shuffled_s_valsd",
+            "null_shuffled_s_frame_sd_valsd",
+        ),
+    ):
+        pooled_means = np.mean(arrays[mean_name], axis=0)
+        # The pooled frame SD is bounded above by the RMS of the per-model
+        # frame SDs; it is not divided by the number of pooled models.
+        rms_sd = np.sqrt(np.mean(np.square(arrays[sd_name]), axis=0))
+        expected = main_analysis.systematic_share(
+            pooled_means, rms_sd, n_frames
+        )
+        assert pooled[share_key] == pytest.approx(expected, abs=1e-12)
+        shrunk = main_analysis.systematic_share(
+            pooled_means, rms_sd / np.sqrt(len(keys)), n_frames
+        )
+        assert expected != pytest.approx(shrunk, abs=1e-6), share_key
+    st10 = (tmp_path / "tables" / "ST10_nulls.md").read_text(encoding="utf-8")
+    assert (
+        "The pooled systematic shares were corrected on 2026-12-03" in st10
+    )
 
 
 def test_run_full_analysis_stores_go_emotions_intercept_from_cache(

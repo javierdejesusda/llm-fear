@@ -2510,35 +2510,23 @@ def run_full_analysis(
             {k: primary_nulls[k]["shuf_i"] for k in gated_primary},
             gated_primary,
         )
-        # Upper-bound pooled frame SD via RMS across gated primary models.
-        p_rand_s_fsd = np.sqrt(
-            np.mean(
-                [primary_nulls[k]["rand_s_fsd"] ** 2 for k in gated_primary],
-                axis=0,
+        # The SD of an average of K per-frame series is at most the mean of
+        # their SDs, which is at most their RMS, so sqrt(mean(fsd^2)) is an
+        # upper bound on the pooled frame SD. Dividing by K would assume the
+        # models' frame noise is independent, which shared frames do not
+        # support.
+        def _rms_frame_sd(name: str) -> NDArray[np.float64]:
+            return np.sqrt(
+                np.mean(
+                    [primary_nulls[k][name] ** 2 for k in gated_primary],
+                    axis=0,
+                )
             )
-            / k_count
-        )
-        p_rand_i_fsd = np.sqrt(
-            np.mean(
-                [primary_nulls[k]["rand_i_fsd"] ** 2 for k in gated_primary],
-                axis=0,
-            )
-            / k_count
-        )
-        p_shuf_s_fsd = np.sqrt(
-            np.mean(
-                [primary_nulls[k]["shuf_s_fsd"] ** 2 for k in gated_primary],
-                axis=0,
-            )
-            / k_count
-        )
-        p_shuf_i_fsd = np.sqrt(
-            np.mean(
-                [primary_nulls[k]["shuf_i_fsd"] ** 2 for k in gated_primary],
-                axis=0,
-            )
-            / k_count
-        )
+
+        p_rand_s_fsd = _rms_frame_sd("rand_s_fsd")
+        p_rand_i_fsd = _rms_frame_sd("rand_i_fsd")
+        p_shuf_s_fsd = _rms_frame_sd("shuf_s_fsd")
+        p_shuf_i_fsd = _rms_frame_sd("shuf_i_fsd")
         obs_pool_s = float(pool_s.mean())
         obs_pool_i = float(pool_i.mean())
         obs_pool_i_raw = float(
@@ -3675,7 +3663,11 @@ def _emit_all_tables(
                     "p-values (Qwen3-8B 0.0002 to 0.0003, Gemma-3-4B-IT "
                     "0.0001 to 0.0003) through the handling of tied "
                     "rejections; 5ff16e2 fixed the unit of the pooled "
-                    "raw-null percentile (0.49 to 1.0)."
+                    "raw-null percentile (0.49 to 1.0). The pooled "
+                    "systematic shares in ST10 were corrected on 2026-12-03: "
+                    "the pooled frame SD is the root mean square of the "
+                    "per-model frame SDs, an upper bound, no longer divided "
+                    "by K (Rand I 0.979 to 0.936, Shuf I 0.988 to 0.963)."
                 ),
             ],
             [
@@ -3779,7 +3771,10 @@ def _emit_all_tables(
         st10_rows,
         footnote=(
             "Nulls are controls, never gates; random val-SD bands are "
-            "expected to contain condition shifts."
+            "expected to contain condition shifts. The pooled systematic "
+            "shares were corrected on 2026-12-03: the pooled frame SD is the "
+            "root mean square of the per-model frame SDs, an upper bound, no "
+            "longer divided by K, so the pooled shares are lower bounds."
         ),
     )
 
