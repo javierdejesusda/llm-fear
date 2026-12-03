@@ -1095,7 +1095,7 @@ def _bench_counts(m: _AModel, kind: str) -> str:
 
 
 def _degradation_sentence(
-    arm: str, condition: str, result: DegradationResult
+    arm: str, condition: str, result: DegradationResult, threshold: float
 ) -> str:
     """Describes a failed degradation check from the stored flags.
 
@@ -1103,6 +1103,8 @@ def _degradation_sentence(
         arm: Test arm that uses the condition, such as ``A2-``.
         condition: Condition name, such as ``fear_k-4``.
         result: Stored degradation result of the condition.
+        threshold: Highest degenerate rate the check allows: the baseline
+            rate plus the allowed increase.
 
     Returns:
         A sentence naming each failed criterion with its stored value.
@@ -1112,7 +1114,7 @@ def _degradation_sentence(
         details.append(
             f"degenerate rate {result.degenerate_rate:.4f}, "
             f"{result.degenerate_count} of {result.n_completions}, "
-            f"above {_DEGENERATE_ALLOWANCE:g}"
+            f"above {threshold:.4g}"
         )
     if not result.ref_ppl_ok:
         details.append("ref_ppl_ok = false")
@@ -1175,7 +1177,17 @@ def _fs1_model_sentence(
             )
         result = degradation[t.condition]
         if not result.passed:
-            parts.append(_degradation_sentence(t.test, t.condition, result))
+            if "baseline" not in degradation:
+                raise ValueError(
+                    f"{m.model}: no degradation result for the baseline "
+                    "condition, needed for the degenerate-rate threshold."
+                )
+            threshold = (
+                degradation["baseline"].degenerate_rate + _DEGENERATE_ALLOWANCE
+            )
+            parts.append(
+                _degradation_sentence(t.test, t.condition, result, threshold)
+            )
     a1 = m.tests["A1"]
     if a1.status == "tested":
         verb = "exceeded" if a1.bench_passed else "did not exceed"
@@ -1323,16 +1335,17 @@ def generate_stage1_figures(
         )
     a_models = [_parse_a_model(k, pathlib.Path(p)) for k, p in pillar_a.items()]
     b_models = [_parse_b_model(k, pathlib.Path(p)) for k, p in pillar_b.items()]
+    degradation = {
+        m.model: read_degradation(stage1_dir, m.model) for m in a_models
+    }
+    # Build the captions before writing anything, so bad inputs leave no
+    # partial output set.
+    captions_text = _captions_text(a_models, b_models, degradation)
     out_dir.mkdir(parents=True, exist_ok=True)
     fs1 = _plot_fs1(a_models, out_dir, png_preview=png_preview)
     fs2 = _plot_fs2(b_models, out_dir, png_preview=png_preview)
     captions = out_dir / CAPTIONS_NAME
-    degradation = {
-        m.model: read_degradation(stage1_dir, m.model) for m in a_models
-    }
-    captions.write_text(
-        _captions_text(a_models, b_models, degradation), encoding="utf-8"
-    )
+    captions.write_text(captions_text, encoding="utf-8")
     return [fs1, fs2, captions]
 
 

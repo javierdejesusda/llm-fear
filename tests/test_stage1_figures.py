@@ -257,7 +257,7 @@ _STAGE1_CONDITIONS = (
 
 
 def _stage1_summary(
-    model: str, *, failing: str | None = None
+    model: str, *, failing: str | None = None, baseline_rate: float = 0.0
 ) -> dict[str, Any]:
     """Builds a synthetic Stage 1 summary.json with degradation results.
 
@@ -265,6 +265,7 @@ def _stage1_summary(
         model: Model name stored in the summary.
         failing: Condition whose degenerate rate fails the degradation check
             (26 of 480 completions); every other condition passes.
+        baseline_rate: Degenerate rate of the baseline condition.
 
     Returns:
         The summary mapping with a ``conditions`` entry per Stage 1 condition.
@@ -273,6 +274,8 @@ def _stage1_summary(
     for name in _STAGE1_CONDITIONS:
         ok = name != failing
         rate = 0.0 if ok else 26 / 480
+        if name == "baseline":
+            rate = baseline_rate
         conditions[name] = {
             "n_completions": 480,
             "degenerate_rate": rate,
@@ -297,6 +300,7 @@ def _inputs(
     a_docs: dict[str, dict[str, Any]] | None = None,
     b_docs: dict[str, dict[str, Any]] | None = None,
     stage1_failing: dict[str, str] | None = None,
+    stage1_baseline_rate: float = 0.0,
 ) -> tuple[dict[str, pathlib.Path], dict[str, pathlib.Path], pathlib.Path]:
     """Writes synthetic Pillar A, B and Stage 1 files.
 
@@ -323,7 +327,11 @@ def _inputs(
     for m in a_docs:
         _write(
             stage1 / m / "summary.json",
-            _stage1_summary(m, failing=stage1_failing.get(m)),
+            _stage1_summary(
+                m,
+                failing=stage1_failing.get(m),
+                baseline_rate=stage1_baseline_rate,
+            ),
         )
     return pillar_a, pillar_b, stage1
 
@@ -1124,3 +1132,41 @@ def test_fs1_caption_omits_degradation_sentence_when_all_pass(
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
 
     assert "fails the degradation check" not in text
+
+
+def test_fs1_caption_threshold_adds_allowance_to_baseline_rate(
+    tmp_path: pathlib.Path,
+) -> None:
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path, stage1_baseline_rate=1 / 480)
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+
+    assert "(degenerate rate 0.0542, 26 of 480, above 0.05208)" in text
+
+
+def test_fs1_caption_rejects_failure_without_baseline_result(
+    tmp_path: pathlib.Path,
+) -> None:
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    summary = stage1 / "qwen3-4b" / "summary.json"
+    doc = json.loads(summary.read_text(encoding="utf-8"))
+    del doc["conditions"]["baseline"]
+    _write(summary, doc)
+
+    with pytest.raises(ValueError, match="baseline"):
+        stage1_figures.generate_stage1_figures(
+            pillar_a, pillar_b, tmp_path / "out", stage1
+        )
+
+
+def test_generate_writes_nothing_when_stage1_summary_is_missing(
+    tmp_path: pathlib.Path,
+) -> None:
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    (stage1 / "qwen3-4b" / "summary.json").unlink()
+    out = tmp_path / "out"
+
+    with pytest.raises(ValueError):
+        stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
+    assert not out.exists() or not any(out.iterdir())
