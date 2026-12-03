@@ -1547,7 +1547,7 @@ def _write_table_bundle(
     ]
     for r in str_rows:
         md_lines.append(
-            "| " + " | ".join(c.replace("|", "/") for c in r) + " |"
+            "| " + " | ".join(c.replace("|", "\\|") for c in r) + " |"
         )
     if footnote:
         md_lines.extend(["", f"*Note.* {footnote}"])

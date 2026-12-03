@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 
 import numpy as np
 import pytest
@@ -472,9 +473,7 @@ def _assert_st8_rows(tables_dir: pathlib.Path) -> None:
             assert phrase in md_row[0], phrase
             assert phrase in tex_row[0], phrase
     md_d2 = [line for line in md_lines if line.startswith("| D2 ")]
-    assert md_d2 == [
-        "| " + " | ".join(c.replace("|", "/") for c in _ST8_D2_ROW) + " |"
-    ]
+    assert md_d2 == ["| " + " | ".join(_ST8_D2_ROW) + " |"]
 
 
 def _build_k2_main_pass(
@@ -1002,3 +1001,71 @@ def test_outcome_claim_without_h8_is_unchanged() -> None:
     assert plain["claim"] == (
         "The interaction is reproduced by a text score: reported as lexical."
     )
+
+
+def test_st7_markdown_escapes_pipes_in_template_tokens(
+    tmp_path: pathlib.Path,
+) -> None:
+    import sys
+
+    tests_dir = str(pathlib.Path(__file__).resolve().parent)
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    from test_main_pass import (
+        _FakeCausalLM,
+        _FakeTokenizer,
+        _write_tiny_datasets,
+    )
+
+    paths = _write_tiny_datasets(tmp_path)
+    main_pass_dir = tmp_path / "main_pass"
+    main_pass.run_model_pass(
+        model=_FakeCausalLM(vocab_size=800, hidden=12, num_layers=4).eval(),
+        tokenizer=_FakeTokenizer(family="qwen3"),
+        checkpoint=models.CHECKPOINTS["qwen3-4b"],
+        datasets=paths,
+        out_dir=main_pass_dir,
+        batch_size=8,
+        n_random=10,
+        n_shuffled=10,
+        load_seconds=0.1,
+        max_memory={0: "21GiB", "cpu": "40GiB"},
+    )
+    tables_dir = tmp_path / "tables"
+    main_analysis.run_full_analysis(
+        main_pass_dir=main_pass_dir,
+        datasets=paths,
+        tables_dir=tables_dir,
+        n_flips=100,
+        run_go_emotions=False,
+    )
+    st7_md = (tables_dir / "ST7_factsheet.md").read_text(encoding="utf-8")
+    row = next(
+        line for line in st7_md.splitlines() if line.startswith("| qwen3-4b |")
+    )
+    assert r"'<\|im_start\|>user" in row
+    assert "</im_start/>" not in row
+    # Escaped pipes keep the row at its 11 columns.
+    assert len(re.split(r"(?<!\\)\|", row.strip())[1:-1]) == 11
+
+
+def test_table_bundle_leaves_csv_tex_and_plain_cells_unchanged(
+    tmp_path: pathlib.Path,
+) -> None:
+    main_analysis._write_table_bundle(
+        tmp_path,
+        "demo",
+        "Demo",
+        ["A", "B"],
+        [["plain cell", "<|im_start|>"]],
+    )
+    md = (tmp_path / "demo.md").read_text(encoding="utf-8").splitlines()
+    assert md[2:5] == [
+        "| A | B |",
+        "| --- | --- |",
+        r"| plain cell | <\|im_start\|> |",
+    ]
+    csv_text = (tmp_path / "demo.csv").read_text(encoding="utf-8")
+    assert csv_text.splitlines() == ["A,B", "plain cell,<|im_start|>"]
+    tex = (tmp_path / "demo.tex").read_text(encoding="utf-8")
+    assert r"plain cell & <|im\_start|> \\" in tex
