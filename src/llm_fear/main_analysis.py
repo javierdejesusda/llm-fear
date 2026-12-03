@@ -3528,6 +3528,35 @@ def _emit_all_tables(
                     "on gates or confirmatory tests."
                 ),
             ],
+            [
+                "D5",
+                "OSF draft text, before upload",
+                (
+                    "On 2026-12-03, before upload, the text of the OSF "
+                    "preregistration draft was corrected: typos, a start "
+                    "time, an item count, wording (pre-specified), and a "
+                    "restored screening sentence. Each correction is listed "
+                    "in the draft's own header line, Corrections before "
+                    "upload (2026-12-03)."
+                ),
+                "No analysis rule changed.",
+            ],
+            [
+                "D6",
+                "Plan text against analysis code",
+                (
+                    "Clarifications of the plan text against the code: (a) "
+                    "in the robustness mixed model (ST11), the four frame "
+                    "random effects (intercept, verb, owner, verb by owner) "
+                    "are fitted with a diagonal covariance (double-bar form "
+                    "in lme4 notation), not the correlated single-bar form "
+                    "written in the plan; (b) H8 enters the 8-test Holm "
+                    "secondary family through the partial Spearman p-value; "
+                    "(c) in H4, S+ means the contrast (S+D) - (S+P) and G1 "
+                    "means the contrast G1 - G1b."
+                ),
+                "Describes what was run; no result changes.",
+            ],
         ],
     )
 

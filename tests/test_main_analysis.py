@@ -381,6 +381,100 @@ def test_run_full_analysis_emits_all_tables_from_synthetic_main_pass(
     assert len(d1_csv) == 1
     assert "pre-specified, not preregistered" in d1_csv[0]
     assert "2026-11-29 23:23 +0100" in d1_csv[0]
+    _assert_st8_rows(tables_dir)
+
+
+_ST8_D2_ROW = [
+    "D2",
+    "WP5 Pain Axis re-scoring",
+    "All 420 Pain Axis items (including two 2-turn shutdown_threat items: "
+    "shutdown_19 and shutdown_20) were stripped of outer [User]: / "
+    "[Assistant]: wrappers and rendered under our uniform single-turn "
+    "prompt contract.",
+    "Descriptive positive-control supplement only; zero effect on gates or "
+    "confirmatory tests.",
+]
+
+_ST8_D5_PHRASES = (
+    "2026-12-03",
+    "before upload",
+    "OSF preregistration draft",
+    "typos",
+    "start time",
+    "item count",
+    "pre-specified",
+    "restored screening sentence",
+    "Corrections before upload (2026-12-03)",
+    "No analysis rule changed.",
+)
+
+_ST8_D6_PHRASES = (
+    "diagonal covariance",
+    "correlated",
+    "frame",
+    "8-test Holm",
+    "partial Spearman p-value",
+    "H8",
+    "(S+D) - (S+P)",
+    "G1 - G1b",
+    "no result changes",
+)
+
+
+def _assert_st8_rows(tables_dir: pathlib.Path) -> None:
+    """Checks the ST8 rows in the CSV, Markdown and LaTeX outputs.
+
+    Args:
+        tables_dir: Directory holding the generated ST8 bundle.
+    """
+    import csv
+    import re
+
+    with (tables_dir / "ST8_deviations.csv").open(
+        encoding="utf-8", newline=""
+    ) as fh:
+        rows = list(csv.reader(fh))
+    assert rows[0] == ["ID", "Stage", "Deviation", "Impact on inference"]
+    by_id = {row[0]: row for row in rows[1:]}
+    assert [row[0] for row in rows[1:]] == ["D1", "D2", "D5", "D6"]
+    assert by_id["D2"] == _ST8_D2_ROW
+    assert by_id["D1"][1] == "WP1 freeze / registration"
+    d5_text = " ".join(by_id["D5"])
+    d6_text = " ".join(by_id["D6"])
+    for phrase in _ST8_D5_PHRASES:
+        assert phrase in d5_text, phrase
+    for phrase in _ST8_D6_PHRASES:
+        assert phrase in d6_text, phrase
+    for text in (d5_text, d6_text):
+        assert "\u2014" not in text
+        assert "preregistered" not in text.lower()
+        assert "|" not in text
+        assert '"' not in text
+        for banned in ("odd/", "Engram", "the parent", "S1", "fear"):
+            assert banned not in text, banned
+        assert not re.search(r"\bspec\b", text)
+        assert not re.search(r"\bL\d+\b", text)
+
+    md_lines = (
+        (tables_dir / "ST8_deviations.md").read_text(encoding="utf-8")
+    ).splitlines()
+    tex_lines = (
+        (tables_dir / "ST8_deviations.tex").read_text(encoding="utf-8")
+    ).splitlines()
+    for row_id, phrases in (("D5", _ST8_D5_PHRASES), ("D6", _ST8_D6_PHRASES)):
+        md_row = [line for line in md_lines if line.startswith(f"| {row_id} ")]
+        tex_row = [
+            line for line in tex_lines if line.startswith(f"{row_id} & ")
+        ]
+        assert len(md_row) == 1
+        assert len(tex_row) == 1
+        for phrase in phrases:
+            assert phrase in md_row[0], phrase
+            assert phrase in tex_row[0], phrase
+    md_d2 = [line for line in md_lines if line.startswith("| D2 ")]
+    assert md_d2 == [
+        "| " + " | ".join(c.replace("|", "/") for c in _ST8_D2_ROW) + " |"
+    ]
 
 
 def _build_k2_main_pass(
