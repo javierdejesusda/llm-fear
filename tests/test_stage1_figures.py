@@ -512,6 +512,7 @@ _FORBIDDEN_CAPTION_PATTERNS = (
     r"\bexperiences?\b",
     r"\b(has|have|lacks?|lacking|possess(es)?)\s+(no\s+)?(fear|emotions?)\b",
     r"\b(is|are)\s+(afraid|frightened|scared)\b",
+    r"preregist",
 )
 
 
@@ -552,7 +553,7 @@ def test_captions_follow_wording_rules(tmp_path: pathlib.Path) -> None:
 def test_a1_caption_reports_benchmark_only_as_stored(
     tmp_path: pathlib.Path,
 ) -> None:
-    phrase = "did not exceed the preregistered random-ablation benchmark"
+    phrase = "did not exceed the pre-specified random-ablation benchmark"
     pillar_a, pillar_b = _inputs(tmp_path / "fail")
     out = tmp_path / "fail_out"
     stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
@@ -570,7 +571,7 @@ def test_a1_caption_reports_benchmark_only_as_stored(
     stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
     assert text.count(phrase) == 1
-    assert "exceeded the preregistered random-ablation benchmark" in text
+    assert "exceeded the pre-specified random-ablation benchmark" in text
 
 
 @pytest.mark.parametrize(
@@ -749,7 +750,7 @@ def test_fs1_panel_notes_label_each_stored_gate(
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
     assert (
         'Panel notes: "vs random (Holm + benchmark)" is passed only when the '
-        "Holm-adjusted sign-flip test and the preregistered random benchmark "
+        "Holm-adjusted sign-flip test and the pre-specified random benchmark "
         "both passed (passed_vs_random); for A2+ and A2- the benchmark "
         "requires the mean effect to exceed both the 95th percentile of the "
         "norm-matched random directions and the maximum of the KL-matched "

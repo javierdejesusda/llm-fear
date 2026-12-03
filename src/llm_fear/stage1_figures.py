@@ -4,7 +4,7 @@ Draws two vector PDF figures with companion CSVs from the per-model Stage 1
 analysis JSON files, in the style of the WP2 figure suite:
 
 - FS1 (190 mm): Pillar A interventions on the fear direction per model (A2+
-  steer up, A2- steer down, A1 ablate) against the preregistered random
+  steer up, A2- steer down, A1 ablate) against the pre-specified random
   benchmarks and the emotion control directions.
 - FS2 (140 mm): Pillar B dissociation rows per hypothesis (``H_lex``,
   ``H_rol``, ``H_estado``) matched out of the decisive rows.
@@ -1064,7 +1064,7 @@ def _fs1_model_sentence(m: _AModel) -> str:
     if a1.status == "tested":
         verb = "exceeded" if a1.bench_passed else "did not exceed"
         parts.append(
-            f"A1: the effect {verb} the preregistered random-ablation benchmark"
+            f"A1: the effect {verb} the pre-specified random-ablation benchmark"
         )
     parts.append(f'registered reading: "{m.reading}"')
     return f"{m.label}: " + "; ".join(parts) + "."
@@ -1130,7 +1130,7 @@ def _captions_text(
         "the raw direction and open for the direction orthogonalized to "
         'w_fear. Dashed line: zero. Panel notes: "vs random (Holm + '
         'benchmark)" is passed only when the Holm-adjusted sign-flip test '
-        "and the preregistered random benchmark both passed "
+        "and the pre-specified random benchmark both passed "
         "(passed_vs_random); for A2+ and A2- the benchmark requires the "
         "mean effect to exceed both the 95th percentile of the norm-matched "
         "random directions and the maximum of the KL-matched random "
