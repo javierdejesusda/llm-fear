@@ -246,13 +246,64 @@ def _write(path: pathlib.Path, doc: dict[str, Any]) -> pathlib.Path:
     return path
 
 
+_STAGE1_CONDITIONS = (
+    "baseline",
+    "fear_k+1",
+    "fear_k+2",
+    "fear_k-1",
+    "fear_k-4",
+    "fear_ablate",
+)
+
+
+def _stage1_summary(
+    model: str, *, failing: str | None = None
+) -> dict[str, Any]:
+    """Builds a synthetic Stage 1 summary.json with degradation results.
+
+    Args:
+        model: Model name stored in the summary.
+        failing: Condition whose degenerate rate fails the degradation check
+            (26 of 480 completions); every other condition passes.
+
+    Returns:
+        The summary mapping with a ``conditions`` entry per Stage 1 condition.
+    """
+    conditions: dict[str, Any] = {}
+    for name in _STAGE1_CONDITIONS:
+        ok = name != failing
+        rate = 0.0 if ok else 26 / 480
+        conditions[name] = {
+            "n_completions": 480,
+            "degenerate_rate": rate,
+            "degradation": {
+                "median_ref_ppl_ratio": 1.0,
+                "ref_ppl_ok": True,
+                "degenerate_rate": rate,
+                "degenerate_ok": ok,
+                "empty_rate": 0.0,
+                "empty_ok": True,
+                "gate_measurable": False,
+                "gate_ok": None,
+                "passed": ok,
+            },
+        }
+    return {"model": model, "n_test_frames": 120, "conditions": conditions}
+
+
 def _inputs(
     root: pathlib.Path,
     *,
     a_docs: dict[str, dict[str, Any]] | None = None,
     b_docs: dict[str, dict[str, Any]] | None = None,
-) -> tuple[dict[str, pathlib.Path], dict[str, pathlib.Path]]:
-    """Writes synthetic Pillar A and B JSONs and returns their path maps."""
+    stage1_failing: dict[str, str] | None = None,
+) -> tuple[dict[str, pathlib.Path], dict[str, pathlib.Path], pathlib.Path]:
+    """Writes synthetic Pillar A, B and Stage 1 files.
+
+    Returns the Pillar A and B path maps and the Stage 1 root directory.
+    """
+    if stage1_failing is None:
+        stage1_failing = {"qwen3-4b": "fear_k-4"}
     if a_docs is None:
         a_docs = {
             "qwen3-8b": _pillar_a_doc("qwen3-8b", exploratory=False),
@@ -268,7 +319,13 @@ def _inputs(
     pillar_b = {
         m: _write(root / "b" / f"{m}.json", doc) for m, doc in b_docs.items()
     }
-    return pillar_a, pillar_b
+    stage1 = root / "stage1"
+    for m in a_docs:
+        _write(
+            stage1 / m / "summary.json",
+            _stage1_summary(m, failing=stage1_failing.get(m)),
+        )
+    return pillar_a, pillar_b, stage1
 
 
 def _read_csv(path: pathlib.Path) -> list[dict[str, str]]:
@@ -305,9 +362,9 @@ def _fs1_value(
 
 
 def test_fs1_csv_holds_every_plotted_json_value(tmp_path: pathlib.Path) -> None:
-    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     out = tmp_path / "out"
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
 
     rows = _read_csv(out / f"{stage1_figures.FS1_STEM}.csv")
     for model, path in pillar_a.items():
@@ -340,9 +397,9 @@ def test_fs1_csv_holds_every_plotted_json_value(tmp_path: pathlib.Path) -> None:
 def test_fs1_csv_records_degradation_gate_status(
     tmp_path: pathlib.Path,
 ) -> None:
-    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     out = tmp_path / "out"
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
 
     rows = _read_csv(out / f"{stage1_figures.FS1_STEM}.csv")
     for model, expected in (("qwen3-8b", "True"), ("qwen3-4b", "False")):
@@ -423,8 +480,10 @@ def test_fs1_marks_model_status_and_failing_gate(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     texts = _capture_texts(monkeypatch)
-    pillar_a, pillar_b = _inputs(tmp_path)
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, tmp_path / "o")
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
 
     joined = "\n".join(texts[stage1_figures.FS1_STEM])
     assert "Qwen3-8B (confirmatory)" in joined
@@ -435,9 +494,9 @@ def test_fs1_marks_model_status_and_failing_gate(
 
 
 def test_fs2_csv_counts_equal_json(tmp_path: pathlib.Path) -> None:
-    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     out = tmp_path / "out"
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
 
     rows = _read_csv(out / f"{stage1_figures.FS2_STEM}.csv")
     assert len(rows) == 6
@@ -473,8 +532,10 @@ def test_fs2_draws_counts_on_the_chart(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     texts = _capture_texts(monkeypatch)
-    pillar_a, pillar_b = _inputs(tmp_path)
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, tmp_path / "o")
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
 
     joined = "\n".join(texts[stage1_figures.FS2_STEM])
     assert "2 of 5 decisive matched (7 rows)" in joined
@@ -482,9 +543,11 @@ def test_fs2_draws_counts_on_the_chart(
 
 
 def test_pdf_widths_in_mm(tmp_path: pathlib.Path) -> None:
-    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     out = tmp_path / "out"
-    produced = stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    produced = stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, out, stage1
+    )
 
     fs1 = out / f"{stage1_figures.FS1_STEM}.pdf"
     fs2 = out / f"{stage1_figures.FS2_STEM}.pdf"
@@ -495,10 +558,10 @@ def test_pdf_widths_in_mm(tmp_path: pathlib.Path) -> None:
 
 
 def test_png_preview_is_optional(tmp_path: pathlib.Path) -> None:
-    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     out = tmp_path / "out"
     stage1_figures.generate_stage1_figures(
-        pillar_a, pillar_b, out, png_preview=True
+        pillar_a, pillar_b, out, stage1, png_preview=True
     )
     assert (out / f"{stage1_figures.FS1_STEM}.png").exists()
     assert (out / f"{stage1_figures.FS2_STEM}.png").exists()
@@ -517,9 +580,11 @@ _FORBIDDEN_CAPTION_PATTERNS = (
 
 
 def test_captions_describe_each_panel(tmp_path: pathlib.Path) -> None:
-    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     out = tmp_path / "out"
-    produced = stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    produced = stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, out, stage1
+    )
 
     path = out / stage1_figures.CAPTIONS_NAME
     assert path in produced
@@ -540,9 +605,9 @@ def test_captions_describe_each_panel(tmp_path: pathlib.Path) -> None:
 
 
 def test_captions_follow_wording_rules(tmp_path: pathlib.Path) -> None:
-    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     out = tmp_path / "out"
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
 
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
     assert chr(0x2014) not in text
@@ -554,9 +619,9 @@ def test_a1_caption_reports_benchmark_only_as_stored(
     tmp_path: pathlib.Path,
 ) -> None:
     phrase = "did not exceed the pre-specified random-ablation benchmark"
-    pillar_a, pillar_b = _inputs(tmp_path / "fail")
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path / "fail")
     out = tmp_path / "fail_out"
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
     assert text.count(phrase) == 2
 
@@ -566,9 +631,9 @@ def test_a1_caption_reports_benchmark_only_as_stored(
         ),
         "qwen3-4b": _pillar_a_doc("qwen3-4b", exploratory=True),
     }
-    pillar_a, pillar_b = _inputs(tmp_path / "pass", a_docs=a_docs)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path / "pass", a_docs=a_docs)
     out = tmp_path / "pass_out"
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
     assert text.count(phrase) == 1
     assert "exceeded the pre-specified random-ablation benchmark" in text
@@ -616,11 +681,11 @@ def test_missing_required_key_raises(
     del node[path_keys[-1]]
     a_docs = {"qwen3-8b": target if pillar == "a" else a_doc}
     b_docs = {"qwen3-8b": target if pillar == "b" else b_doc}
-    pillar_a, pillar_b = _inputs(tmp_path, a_docs=a_docs, b_docs=b_docs)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path, a_docs=a_docs, b_docs=b_docs)
 
     with pytest.raises(ValueError, match=re.escape(expected)) as info:
         stage1_figures.generate_stage1_figures(
-            pillar_a, pillar_b, tmp_path / "out"
+            pillar_a, pillar_b, tmp_path / "out", stage1
         )
     assert "qwen3-8b.json" in str(info.value)
 
@@ -628,7 +693,7 @@ def test_missing_required_key_raises(
 def test_cli_reads_directories_and_writes_outputs(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     out = tmp_path / "figs"
     code = stage1_figures.main(
         [
@@ -636,6 +701,8 @@ def test_cli_reads_directories_and_writes_outputs(
             str(tmp_path / "a"),
             "--pillar-b-dir",
             str(tmp_path / "b"),
+            "--stage1-dir",
+            str(stage1),
             "--out-dir",
             str(out),
             "--png-preview",
@@ -652,7 +719,7 @@ def test_cli_reads_directories_and_writes_outputs(
 
 
 def test_cli_missing_model_file_raises(tmp_path: pathlib.Path) -> None:
-    _inputs(tmp_path)
+    _, _, stage1 = _inputs(tmp_path)
     (tmp_path / "b" / "qwen3-4b.json").unlink()
     with pytest.raises(ValueError, match="qwen3-4b"):
         stage1_figures.main(
@@ -661,6 +728,8 @@ def test_cli_missing_model_file_raises(tmp_path: pathlib.Path) -> None:
                 str(tmp_path / "a"),
                 "--pillar-b-dir",
                 str(tmp_path / "b"),
+                "--stage1-dir",
+                str(stage1),
                 "--out-dir",
                 str(tmp_path / "figs"),
             ]
@@ -671,8 +740,10 @@ def test_fs1_draws_each_json_value_at_its_row(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     captured = _capture_axes(monkeypatch)
-    pillar_a, pillar_b = _inputs(tmp_path)
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, tmp_path / "o")
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
 
     panels = captured[stage1_figures.FS1_STEM]
     assert len(panels) == 6
@@ -722,9 +793,9 @@ def test_fs1_panel_notes_label_each_stored_gate(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     captured = _capture_axes(monkeypatch)
-    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     out = tmp_path / "o"
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
 
     panels = captured[stage1_figures.FS1_STEM]
     a2_minus = (
@@ -784,9 +855,9 @@ def test_fs1_null_specificity_is_shown_as_no_test(
         "qwen3-8b": doc,
         "qwen3-4b": _pillar_a_doc("qwen3-4b", exploratory=True),
     }
-    pillar_a, pillar_b = _inputs(tmp_path, a_docs=a_docs)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path, a_docs=a_docs)
     out = tmp_path / "o"
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
 
     panel = captured[stage1_figures.FS1_STEM][0]
     assert _panel_note(panel) == (
@@ -813,9 +884,9 @@ def test_fs1_null_specificity_is_shown_as_no_test(
 
 
 def test_fs1_csv_records_every_stored_gate(tmp_path: pathlib.Path) -> None:
-    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     out = tmp_path / "out"
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
 
     rows = _read_csv(out / f"{stage1_figures.FS1_STEM}.csv")
     for model, path in pillar_a.items():
@@ -848,9 +919,9 @@ def test_dropped_test_is_reported_as_not_tested(
         "qwen3-8b": _pillar_a_doc("qwen3-8b", exploratory=False),
         "qwen3-4b": doc,
     }
-    pillar_a, pillar_b = _inputs(tmp_path, a_docs=a_docs)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path, a_docs=a_docs)
     out = tmp_path / "o"
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
 
     rows = _read_csv(out / f"{stage1_figures.FS1_STEM}.csv")
     row = _fs1_value(rows, "qwen3-4b", "A2-", "status", "dropped")
@@ -875,40 +946,43 @@ def test_model_key_must_match_json_model(tmp_path: pathlib.Path) -> None:
         "qwen3-8b": _pillar_a_doc("qwen3-4b", exploratory=True),
         "qwen3-4b": _pillar_a_doc("qwen3-4b", exploratory=True),
     }
-    pillar_a, pillar_b = _inputs(tmp_path / "a_case", a_docs=a_docs)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path / "a_case", a_docs=a_docs)
     with pytest.raises(ValueError, match="'qwen3-4b'.*'qwen3-8b'"):
         stage1_figures.generate_stage1_figures(
-            pillar_a, pillar_b, tmp_path / "out"
+            pillar_a, pillar_b, tmp_path / "out", stage1
         )
 
     b_docs = {
         m: _pillar_b_doc("qwen3-8b", _B_MATCHED[m], _B_UNDIST[m])
         for m in _B_MATCHED
     }
-    pillar_a, pillar_b = _inputs(tmp_path / "b_case", b_docs=b_docs)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path / "b_case", b_docs=b_docs)
     with pytest.raises(ValueError, match="'qwen3-8b'.*'qwen3-4b'"):
         stage1_figures.generate_stage1_figures(
-            pillar_a, pillar_b, tmp_path / "out"
+            pillar_a, pillar_b, tmp_path / "out", stage1
         )
 
 
 def test_pillar_model_lists_must_match(tmp_path: pathlib.Path) -> None:
-    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     reordered = {m: pillar_b[m] for m in reversed(list(pillar_b))}
     with pytest.raises(ValueError, match="Pillar A models"):
         stage1_figures.generate_stage1_figures(
-            pillar_a, reordered, tmp_path / "out"
+            pillar_a, reordered, tmp_path / "out", stage1
         )
     with pytest.raises(ValueError, match="Pillar A models"):
         stage1_figures.generate_stage1_figures(
-            pillar_a, {"qwen3-8b": pillar_b["qwen3-8b"]}, tmp_path / "out"
+            pillar_a,
+            {"qwen3-8b": pillar_b["qwen3-8b"]},
+            tmp_path / "out",
+            stage1,
         )
 
 
 def test_fs2_caption_names_the_plotted_readout(tmp_path: pathlib.Path) -> None:
-    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     out = tmp_path / "out"
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
 
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
     assert (
@@ -937,22 +1011,22 @@ def test_null_required_value_raises(
     b_doc = _pillar_b_doc(
         "qwen3-8b", _B_MATCHED["qwen3-8b"], _B_UNDIST["qwen3-8b"]
     )
-    pillar_a, pillar_b = _inputs(
+    pillar_a, pillar_b, stage1 = _inputs(
         tmp_path, a_docs={"qwen3-8b": doc}, b_docs={"qwen3-8b": b_doc}
     )
     expected = f"required key {'.'.join(path_keys)!r} is null"
     with pytest.raises(ValueError, match=re.escape(expected)):
         stage1_figures.generate_stage1_figures(
-            pillar_a, pillar_b, tmp_path / "out"
+            pillar_a, pillar_b, tmp_path / "out", stage1
         )
 
 
 def test_invalid_json_names_the_file(tmp_path: pathlib.Path) -> None:
-    pillar_a, pillar_b = _inputs(tmp_path)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     pillar_b["qwen3-4b"].write_text("{not json", encoding="utf-8")
     with pytest.raises(ValueError, match="qwen3-4b.json.*not valid JSON"):
         stage1_figures.generate_stage1_figures(
-            pillar_a, pillar_b, tmp_path / "out"
+            pillar_a, pillar_b, tmp_path / "out", stage1
         )
 
 
@@ -963,9 +1037,9 @@ def test_caption_renders_unrecorded_kmax_gate(tmp_path: pathlib.Path) -> None:
         "qwen3-8b": _pillar_a_doc("qwen3-8b", exploratory=False),
         "qwen3-4b": doc,
     }
-    pillar_a, pillar_b = _inputs(tmp_path, a_docs=a_docs)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path, a_docs=a_docs)
     out = tmp_path / "out"
-    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out)
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
 
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
     assert (
@@ -973,3 +1047,80 @@ def test_caption_renders_unrecorded_kmax_gate(tmp_path: pathlib.Path) -> None:
         "kmax_gate_measurable = not recorded)"
     ) in text
     assert "= none" not in text
+
+
+def test_read_degradation_reports_each_condition(
+    tmp_path: pathlib.Path,
+) -> None:
+    _write(
+        tmp_path / "qwen3-4b" / "summary.json",
+        _stage1_summary("qwen3-4b", failing="fear_k-4"),
+    )
+    result = stage1_figures.read_degradation(tmp_path, "qwen3-4b")
+
+    assert set(result) == set(_STAGE1_CONDITIONS)
+    failed = result["fear_k-4"]
+    assert failed.passed is False
+    assert failed.degenerate_ok is False
+    assert failed.degenerate_rate == pytest.approx(26 / 480)
+    assert failed.n_completions == 480
+    assert failed.degenerate_count == 26
+    assert result["baseline"].passed is True
+
+
+def test_read_degradation_skips_readout_only_conditions(
+    tmp_path: pathlib.Path,
+) -> None:
+    doc = _stage1_summary("qwen3-4b")
+    doc["conditions"]["ro_random000_k+2"] = {
+        "n_completions": 0,
+        "degradation": None,
+    }
+    _write(tmp_path / "qwen3-4b" / "summary.json", doc)
+
+    result = stage1_figures.read_degradation(tmp_path, "qwen3-4b")
+
+    assert "ro_random000_k+2" not in result
+    assert set(result) == set(_STAGE1_CONDITIONS)
+
+
+def test_read_degradation_names_missing_summary(tmp_path: pathlib.Path) -> None:
+    with pytest.raises(ValueError, match="qwen3-4b"):
+        stage1_figures.read_degradation(tmp_path, "qwen3-4b")
+
+
+@pytest.mark.parametrize(
+    ("model", "condition"),
+    [
+        ("qwen3-4b", "fear_k-4"),
+        ("qwen3-8b", "fear_k-1"),
+        ("qwen3-8b", "fear_ablate"),
+    ],
+)
+def test_fs1_caption_reports_failed_degradation_check(
+    tmp_path: pathlib.Path, model: str, condition: str
+) -> None:
+    pillar_a, pillar_b, stage1 = _inputs(
+        tmp_path, stage1_failing={model: condition}
+    )
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+
+    sentence = (
+        f"{condition} fails the degradation check on test frames "
+        "(degenerate rate 0.0542, 26 of 480, above 0.05)"
+    )
+    assert text.count(sentence) == 1
+    assert text.count("fails the degradation check") == 1
+
+
+def test_fs1_caption_omits_degradation_sentence_when_all_pass(
+    tmp_path: pathlib.Path,
+) -> None:
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path, stage1_failing={})
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+
+    assert "fails the degradation check" not in text

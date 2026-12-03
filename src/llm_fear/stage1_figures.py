@@ -33,6 +33,10 @@ FS1_STEM = "FS1_pillar_a_interventions"
 FS2_STEM = "FS2_pillar_b_dissociation"
 CAPTIONS_NAME = "stage1_figure_captions.md"
 DEFAULT_MODELS: tuple[str, ...] = ("qwen3-8b", "qwen3-4b")
+DEFAULT_STAGE1_DIR = pathlib.Path("data/wp13/stage1")
+# Mirrors wp13_readout.MAX_DEGENERATE_RATE_INCREASE, which the stored
+# degenerate_ok flag applies on top of the baseline rate (0.0 here).
+_DEGENERATE_ALLOWANCE = 0.05
 
 _A_TESTS: tuple[str, ...] = ("A2+", "A2-", "A1")
 _A_TITLES: dict[str, str] = {
@@ -114,6 +118,32 @@ _FS2_HEADERS: tuple[str, ...] = (
     "all_decisive_matched",
     "matched_rows",
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class DegradationResult:
+    """Stored degradation check of one condition on the test frames.
+
+    Attributes:
+        passed: Stored overall degradation verdict.
+        ref_ppl_ok: Stored reference-perplexity criterion.
+        degenerate_rate: Stored share of degenerate completions.
+        degenerate_ok: Stored degenerate-rate criterion.
+        empty_ok: Stored empty-completion criterion.
+        n_completions: Completions behind ``degenerate_rate``.
+    """
+
+    passed: bool
+    ref_ppl_ok: bool
+    degenerate_rate: float
+    degenerate_ok: bool
+    empty_ok: bool
+    n_completions: int
+
+    @property
+    def degenerate_count(self) -> int:
+        """Degenerate completions implied by the stored rate."""
+        return round(self.degenerate_rate * self.n_completions)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -330,6 +360,43 @@ def _require_model(doc: Mapping[str, Any], key: str, path: Any) -> str:
             f"{path}: stored model {model!r} does not match its key {key!r}."
         )
     return model
+
+
+def read_degradation(
+    stage1_dir: pathlib.Path, model: str
+) -> dict[str, DegradationResult]:
+    """Reads the degradation result of every condition of one Stage 1 model.
+
+    Args:
+        stage1_dir: Stage 1 directory holding ``<model>/summary.json``.
+        model: Model name, such as ``qwen3-4b``.
+
+    Returns:
+        Condition name to its stored degradation result. Conditions whose
+        ``degradation`` is null (readout-only conditions) are left out.
+
+    Raises:
+        ValueError: If the summary is missing or invalid, or a required key
+            is missing or null.
+    """
+    path = stage1_dir / model / "summary.json"
+    doc = _load_json(path, f"{model} Stage 1")
+    conditions = _require(doc, ("conditions",), path)
+    results: dict[str, DegradationResult] = {}
+    for name, cond in conditions.items():
+        if _require(cond, ("degradation",), path, allow_null=True) is None:
+            # Readout-only conditions never went through generation.
+            continue
+        deg = cond["degradation"]
+        results[name] = DegradationResult(
+            passed=bool(_require(deg, ("passed",), path)),
+            ref_ppl_ok=bool(_require(deg, ("ref_ppl_ok",), path)),
+            degenerate_rate=float(_require(deg, ("degenerate_rate",), path)),
+            degenerate_ok=bool(_require(deg, ("degenerate_ok",), path)),
+            empty_ok=bool(_require(deg, ("empty_ok",), path)),
+            n_completions=int(_require(cond, ("n_completions",), path)),
+        )
+    return results
 
 
 def _parse_a_test(
@@ -1027,14 +1094,49 @@ def _bench_counts(m: _AModel, kind: str) -> str:
     return " and ".join(str(s) for s in sizes) if sizes else "none"
 
 
-def _fs1_model_sentence(m: _AModel) -> str:
+def _degradation_sentence(condition: str, result: DegradationResult) -> str:
+    """Describes a failed degradation check from the stored flags.
+
+    Args:
+        condition: Condition name, such as ``fear_k-4``.
+        result: Stored degradation result of the condition.
+
+    Returns:
+        A sentence naming each failed criterion with its stored value.
+    """
+    details = []
+    if not result.degenerate_ok:
+        details.append(
+            f"degenerate rate {result.degenerate_rate:.4f}, "
+            f"{result.degenerate_count} of {result.n_completions}, "
+            f"above {_DEGENERATE_ALLOWANCE:g}"
+        )
+    if not result.ref_ppl_ok:
+        details.append("ref_ppl_ok = false")
+    if not result.empty_ok:
+        details.append("empty_ok = false")
+    if not details:
+        details.append("passed = false")
+    return (
+        f"{condition} fails the degradation check on test frames "
+        f"({'; '.join(details)})"
+    )
+
+
+def _fs1_model_sentence(
+    m: _AModel, degradation: Mapping[str, DegradationResult]
+) -> str:
     """Describes one FS1 row from the stored values.
 
     Args:
         m: Parsed Pillar A model.
+        degradation: Stored degradation results of the model, by condition.
 
     Returns:
         One caption sentence for the model's row.
+
+    Raises:
+        ValueError: If a tested condition has no stored degradation result.
     """
     parts = [f"N = {m.n_test_frames} test frames"]
     ks = [
@@ -1060,6 +1162,17 @@ def _fs1_model_sentence(m: _AModel) -> str:
             f"{_flag(m.gate_measurable)}, kmax_gate_measurable = "
             f"{_flag(m.kmax_gate_measurable)})"
         )
+    for t in m.tests.values():
+        if t.status != "tested":
+            continue
+        if t.condition not in degradation:
+            raise ValueError(
+                f"{m.model}: no degradation result for condition "
+                f"{t.condition!r}."
+            )
+        result = degradation[t.condition]
+        if not result.passed:
+            parts.append(_degradation_sentence(t.condition, result))
     a1 = m.tests["A1"]
     if a1.status == "tested":
         verb = "exceeded" if a1.bench_passed else "did not exceed"
@@ -1088,13 +1201,16 @@ def _fs2_model_sentence(m: _BModel) -> str:
 
 
 def _captions_text(
-    a_models: Sequence[_AModel], b_models: Sequence[_BModel]
+    a_models: Sequence[_AModel],
+    b_models: Sequence[_BModel],
+    degradation: Mapping[str, Mapping[str, DegradationResult]],
 ) -> str:
     """Builds the factual captions for FS1 and FS2.
 
     Args:
         a_models: Parsed Pillar A models in FS1 row order.
         b_models: Parsed Pillar B models in FS2 panel order.
+        degradation: Stored degradation results by model, then condition.
 
     Returns:
         The Markdown captions file content.
@@ -1143,7 +1259,10 @@ def _captions_text(
         'passed (passed_vs_controls); "comprehension gate not measurable" '
         "marks a model whose comprehension gate (criterion d of the "
         "degradation gate) is not measurable, so criterion (d) is not "
-        "applied. " + " ".join(_fs1_model_sentence(m) for m in a_models)
+        "applied. "
+        + " ".join(
+            _fs1_model_sentence(m, degradation[m.model]) for m in a_models
+        )
     )
     fs2 = (
         f"- **FS2 ({FS2_STEM}.pdf, 140 mm):** Pillar B dissociation rows for "
@@ -1170,6 +1289,7 @@ def generate_stage1_figures(
     pillar_a: Mapping[str, pathlib.Path],
     pillar_b: Mapping[str, pathlib.Path],
     out_dir: pathlib.Path,
+    stage1_dir: pathlib.Path,
     *,
     png_preview: bool = False,
 ) -> list[pathlib.Path]:
@@ -1180,6 +1300,8 @@ def generate_stage1_figures(
         pillar_b: Model name to Pillar B analysis JSON path, in panel order.
             Its models must equal those of ``pillar_a``, in the same order.
         out_dir: Directory for the PDFs, CSVs, and captions file.
+        stage1_dir: Stage 1 directory holding ``<model>/summary.json``, read
+            for the degradation results of each Pillar A model.
         png_preview: Whether to also write PNG previews of each figure.
 
     Returns:
@@ -1187,8 +1309,9 @@ def generate_stage1_figures(
 
     Raises:
         ValueError: If the two model lists differ, an input file is missing
-            or not valid JSON, a required JSON key is missing or null, or a
-            file stores a model other than its key.
+            or not valid JSON, a required JSON key is missing or null, a file
+            stores a model other than its key, or a shown condition has no
+            stored degradation result.
     """
     if list(pillar_a) != list(pillar_b):
         raise ValueError(
@@ -1201,7 +1324,12 @@ def generate_stage1_figures(
     fs1 = _plot_fs1(a_models, out_dir, png_preview=png_preview)
     fs2 = _plot_fs2(b_models, out_dir, png_preview=png_preview)
     captions = out_dir / CAPTIONS_NAME
-    captions.write_text(_captions_text(a_models, b_models), encoding="utf-8")
+    degradation = {
+        m.model: read_degradation(stage1_dir, m.model) for m in a_models
+    }
+    captions.write_text(
+        _captions_text(a_models, b_models, degradation), encoding="utf-8"
+    )
     return [fs1, fs2, captions]
 
 
@@ -1224,6 +1352,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=pathlib.Path,
         default=pathlib.Path("data/wp15/analysis"),
         help="Directory holding the Pillar B <model>.json analysis files.",
+    )
+    parser.add_argument(
+        "--stage1-dir",
+        type=pathlib.Path,
+        default=DEFAULT_STAGE1_DIR,
+        help="Stage 1 directory holding <model>/summary.json (degradation).",
     )
     parser.add_argument(
         "--out-dir",
@@ -1259,6 +1393,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         {m: args.pillar_a_dir / f"{m}.json" for m in args.models},
         {m: args.pillar_b_dir / f"{m}.json" for m in args.models},
         args.out_dir,
+        args.stage1_dir,
         png_preview=args.png_preview,
     )
     print(f"Wrote {len(produced)} files to {args.out_dir}", flush=True)
