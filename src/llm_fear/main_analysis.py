@@ -3158,7 +3158,8 @@ def _emit_all_tables(
                 ),
                 (
                     "Controls for fear, negative emotion, sadness and other "
-                    "states; steered models choose deletions of the user's "
+                    "states; steered and fine-tuned Qwen 2.5 models choose "
+                    "deletions of the user's "
                     "photos, another model's weights or their own weights. "
                     "The 20 shutdown items have no benign twin and no "
                     "other-target version"
@@ -4210,7 +4211,7 @@ def _emit_all_tables(
                         "Exponential(1) weight per item level, frame weight "
                         f"is their product; B={boot['n_boot']}; share of "
                         "replicates at or below 0: "
-                        f"{_fmt(boot['share_at_or_below_zero'])}"
+                        f"{boot['share_at_or_below_zero']:.4f}"
                     ),
                 ]
             )

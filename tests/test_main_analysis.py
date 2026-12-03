@@ -527,6 +527,7 @@ def _assert_t2_rows(tables_dir: pathlib.Path) -> None:
         "Tagliabue, Dung & Berg (2026, The Pain Axis, arXiv 2609.16247)": (
             "25 open-weight models",
             "20 direct shutdown items",
+            "steered and fine-tuned Qwen 2.5 models",
             "another model's weights",
             "responds to harm targeting the model but not to suffering "
             "observed in the user",
@@ -907,6 +908,11 @@ def test_run_full_analysis_k2_confirmatory_pipeline(
     assert "| Crossed item effects, pooled H2 (I), exploratory |" in st11
     assert "| Crossed item effects, pooled H1 (S), exploratory |" in st11
     assert "Multiway cluster bootstrap, pooled H2 (I), exploratory" in st11
+    # With B = 10,000 a single replicate is a share of 0.0001, so the share
+    # is printed to 4 decimals rather than rounded to 0.000.
+    for family in ("H1", "H2"):
+        share = crossed[family]["bootstrap"]["share_at_or_below_zero"]
+        assert f"replicates at or below 0: {share:.4f}" in st11
     assert (
         "S minus O length offset: -1 words; -1 tokens (alpha, gamma "
         "tokenizers); -2 tokens (beta tokenizer), the same in every core "
