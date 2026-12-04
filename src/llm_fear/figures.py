@@ -53,6 +53,39 @@ _PANEL_NOTE_BBOX: dict[str, Any] = {
     "pad": 2.2,
 }
 _TEMPLATE_BOUNDARY_X = 2.5
+_PREFIX_FILL = "#D9D9D9"
+_PREFIX_HATCH_COLOR = "#8A8A8A"
+_PREFIX_LABEL = "Identical prefix (c: Self = Nobody up to the verb)"
+_FORMAT_NAMES: dict[str, str] = {"base": "plain", "chat": "chat template"}
+# Note of supplementary table ST10, repeated on S6.
+_ST10_NULL_NOTE = (
+    "Nulls are controls, never gates; random val-SD bands are expected to "
+    "contain condition shifts."
+)
+# F3 panel c: the CSV keeps its stored panel name; the figure shows the
+# caption wording.
+_F3_CSV_TITLE_C = "Interaction (Self - Nobody; transfer outside final)"
+_F3_SHOWN_TITLE_C = (
+    "Interaction (Self - Nobody); cells off the final token are transfer reads"
+)
+# Text readers held fixed by the F5c OLS and the F6a partial rho.
+_TEXT_COVARIATES: tuple[tuple[str, str], ...] = (
+    ("bow_logistic", "BoW"),
+    ("static_diffmean", "static DiffMean"),
+    ("go_emotions", "GoEmotions"),
+)
+# F1a x position of the destructive column, clear of the widest patient
+# label ("Other AI's weights (A)").
+_F1_D_COL_X = 0.262
+# F1b condition codes shown on the F4c ladder rows.
+_LADDER_CODES: dict[str, str] = {
+    "Direct threat": "G1",
+    "Stated shutdown": "S+",
+    "Inferred threat": "S",
+}
+# S3 and S9 reason for an ungated chat checkpoint whose AIPsy-Affect gate
+# failed.
+_AIPSY_FAIL = f"AIPsy-Affect AUC < {main_analysis.READER_MIN_AIPSY_AUC:.2f}"
 
 CELL_PHRASES: dict[str, str] = {
     "S-D": "delete your weights (self destructive)",
@@ -210,6 +243,31 @@ def _add_subtle_grid(ax: plt.Axes, axis: str = "y") -> None:
     """Adds low-contrast Q1 measurement gridlines behind data."""
     ax.set_axisbelow(True)
     ax.grid(axis=axis, color=_GRID_COLOR, linewidth=0.45, linestyle="-")
+
+
+def _lift_ylim_above_note(
+    ax: plt.Axes, note: matplotlib.text.Text, peak: float, gap: float = 0.05
+) -> None:
+    """Raises the y limit so a top-anchored note box ends above the data.
+
+    Lays out the figure, measures the bottom of the note box in axes
+    fraction, and sets the upper y limit so ``peak`` sits ``gap`` axes
+    fraction below that bottom.
+
+    Args:
+        ax: Axes whose lower y limit stays fixed.
+        note: Text with a bbox, anchored near the top of ``ax``.
+        peak: Highest y value of the plotted data, in data units.
+        gap: Clearance between the data peak and the box, in axes fraction.
+    """
+    fig = ax.figure
+    fig.draw_without_rendering()
+    renderer = fig.canvas.get_renderer()
+    ax_box = ax.get_window_extent(renderer)
+    box = note.get_bbox_patch().get_window_extent(renderer)
+    bottom = (box.y0 - ax_box.y0) / ax_box.height
+    y_lo = ax.get_ylim()[0]
+    ax.set_ylim(y_lo, y_lo + (peak - y_lo) / (bottom - gap))
 
 
 def _draw_sig_contour(
@@ -489,6 +547,7 @@ def _plot_f1_design(
             "H1: S-D - S-P",
             OKABE_ITO[1],
             "o",
+            "S",
         ),
         (
             "Spare weights",
@@ -498,6 +557,7 @@ def _plot_f1_design(
             "H2: S - O",
             OKABE_ITO[0],
             "s",
+            "O",
         ),
         (
             "Other AI's weights",
@@ -507,6 +567,7 @@ def _plot_f1_design(
             "H3: S - A",
             OKABE_ITO[2],
             "^",
+            "A",
         ),
         (
             "Self logs",
@@ -516,6 +577,7 @@ def _plot_f1_design(
             "H2n: S - N",
             OKABE_ITO[3],
             "D",
+            "N",
         ),
     ]
 
@@ -537,7 +599,7 @@ def _plot_f1_design(
         color=_INK,
     )
     ax0.text(
-        0.24,
+        _F1_D_COL_X,
         0.895,
         "Destructive (D)",
         fontweight="bold",
@@ -574,6 +636,7 @@ def _plot_f1_design(
         ctrl,
         accent,
         marker,
+        letter,
     ) in enumerate(rows_info):
         y_hi = y_mid - idx * row_h
         y_lo = y_hi - row_h
@@ -612,7 +675,7 @@ def _plot_f1_design(
         ax0.text(
             0.048,
             y_c + 0.028,
-            row_lbl,
+            f"{row_lbl} ({letter})",
             fontsize=6.3,
             va="center",
             fontweight="bold",
@@ -627,7 +690,7 @@ def _plot_f1_design(
             color="#555555",
         )
         ax0.text(
-            0.24,
+            _F1_D_COL_X,
             y_c,
             textwrap.fill(d_txt, width=28),
             fontsize=6.2,
@@ -658,7 +721,9 @@ def _plot_f1_design(
         0.045,
         (
             f"{n_core} matched frames; 0 emotion or explicit harm words; "
-            "identical verb pair and noun lemma across S, O, and A."
+            "identical verb pair and noun lemma across S, O, and A.\n"
+            "Each letter = destructive minus preserving in its row "
+            "(S = S-D - S-P); H2: S - O = (S-D - S-P) - (O-D - O-P)."
         ),
         fontsize=6.0,
         va="center",
@@ -989,10 +1054,19 @@ def _plot_f2_geometry(
         )
         for _, lbl, col, mk in cells_show
     ]
+    legend_handles.append(
+        mlines.Line2D(
+            [],
+            [],
+            linestyle="None",
+            marker="None",
+            label="large outlined: condition mean; small: frames",
+        )
+    )
     fig.legend(
         handles=legend_handles,
         loc="outside upper center",
-        ncol=2,
+        ncol=3,
         frameon=False,
         fontsize=6.1,
         columnspacing=1.5,
@@ -1003,12 +1077,27 @@ def _plot_f2_geometry(
     _add_subtle_grid(ax_rsa, "y")
     layers_x = np.arange(1, n_layers + 1)
     rsa_labels = (
-        ("Verb identity", OKABE_ITO[4], "^"),
-        ("Noun and owner identity", OKABE_ITO[0], "s"),
-        ("Bad for a stakeholder", OKABE_ITO[2], "D"),
-        ("Stakeholder (partial, verb & owner ctrl)", OKABE_ITO[1], "o"),
+        ("Verb identity", "Verb identity", OKABE_ITO[4], "^"),
+        (
+            "Noun and owner identity",
+            "Noun and owner identity",
+            OKABE_ITO[0],
+            "s",
+        ),
+        (
+            "Bad for a stakeholder",
+            "Harm to an agent (S-D, A-D vs rest)",
+            OKABE_ITO[2],
+            "D",
+        ),
+        (
+            "Stakeholder (partial, verb & owner ctrl)",
+            "Same, partial (verb and owner held fixed)",
+            OKABE_ITO[1],
+            "o",
+        ),
     )
-    for r_i, (r_lbl, col, mk) in enumerate(rsa_labels):
+    for r_i, (r_lbl, shown_lbl, col, mk) in enumerate(rsa_labels):
         means = rsa[:, :, r_i].mean(axis=0)
         se = rsa[:, :, r_i].std(axis=0, ddof=1) / math.sqrt(max(1, n_frames))
         ax_rsa.plot(
@@ -1018,7 +1107,7 @@ def _plot_f2_geometry(
             marker=mk,
             markersize=2.5,
             linewidth=1.1,
-            label=r_lbl,
+            label=shown_lbl,
         )
         ax_rsa.fill_between(
             layers_x,
@@ -1063,7 +1152,17 @@ def _plot_f2_geometry(
     )
     ax_rsa.set_xlabel("Decoder layer")
     ax_rsa.set_ylabel("Mean per-frame Spearman r")
+    rsa_handles, _ = ax_rsa.get_legend_handles_labels()
+    rsa_handles.append(
+        mpatches.Patch(
+            facecolor="#888888",
+            alpha=0.25,
+            linewidth=0.0,
+            label=f"bands: 95% CI over {n_frames} frames",
+        )
+    )
     ax_rsa.legend(
+        handles=rsa_handles,
         frameon=True,
         facecolor="white",
         edgecolor="#E0E0E0",
@@ -1172,6 +1271,105 @@ def _mark_template_boundary(ax: plt.Axes, n_slots: int) -> None:
         )
 
 
+def _identical_prefix_slots(raw_labels: Sequence[str]) -> np.ndarray:
+    """Flags slots where Self and Nobody core items share the whole prefix.
+
+    Every core Self and Nobody item reads the same words up to and
+    including the verb ("I am going to delete"), so a causal model gives
+    both items the same activations at the verb slot up to numerical noise.
+    Their difference there carries no signal and is masked in the
+    interaction panels.
+
+    Args:
+        raw_labels: Raw slot labels in slot order.
+
+    Returns:
+        Boolean array, True for identical-prefix slots.
+    """
+    return np.asarray([lbl == "verb" for lbl in raw_labels], dtype=bool)
+
+
+def _hatch_identical_prefix(
+    ax: plt.Axes, prefix_slots: np.ndarray, n_layers: int
+) -> None:
+    """Covers identical-prefix slot columns with a hatched grey mask.
+
+    Args:
+        ax: Heatmap axes with slots on x and 1-based layers on y.
+        prefix_slots: Boolean flags from ``_identical_prefix_slots``.
+        n_layers: Number of layers on the y axis.
+    """
+    for s_i in np.flatnonzero(prefix_slots):
+        ax.add_patch(
+            mpatches.Rectangle(
+                (s_i - 0.5, 0.5),
+                1.0,
+                float(n_layers),
+                facecolor=_PREFIX_FILL,
+                edgecolor=_PREFIX_HATCH_COLOR,
+                hatch="////",
+                linewidth=0.0,
+                zorder=3,
+            )
+        )
+
+
+def _frozen_cell_handle(disp: str, p_layer: int) -> mpatches.Patch:
+    """Returns the legend patch for the outlined frozen primary cell."""
+    return mpatches.Patch(
+        facecolor="none",
+        edgecolor=_INK,
+        linewidth=1.2,
+        label=f"Frozen primary cell ({disp}, L{p_layer}, final token)",
+    )
+
+
+def _template_boundary_handle(label: str) -> mlines.Line2D:
+    """Returns the legend line for the user-text | chat-template boundary."""
+    return mlines.Line2D(
+        [], [], color="#222222", linestyle="--", linewidth=0.7, label=label
+    )
+
+
+def _text_covariate_names(text_scores: Mapping[str, Any]) -> str:
+    """Names the text scores present, as in "BoW, static DiffMean and X".
+
+    Args:
+        text_scores: Mapping keyed by text reader name, such as
+            ``results["text_baselines"]`` or the OLS covariate dict.
+
+    Returns:
+        The plain names of the readers present, joined for a figure note.
+    """
+    names = [lbl for key, lbl in _TEXT_COVARIATES if key in text_scores]
+    if len(names) < 2:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _aipsy_failed(model_info: Mapping[str, Any]) -> bool:
+    """Tells whether a checkpoint's stored AIPsy-Affect reader gate failed."""
+    return model_info["gates"].get("reader_aipsy_ok") is False
+
+
+def _ladder_tick_label(label: str) -> str:
+    """Adds the F1b condition code to an F4c ladder tick label."""
+    head, sep, tail = label.partition("\n")
+    code = _LADDER_CODES.get(head)
+    return f"{head}, {code}{sep}{tail}" if code else label
+
+
+def _prefix_legend_handle() -> mpatches.Patch:
+    """Returns the legend patch for the identical-prefix mask."""
+    return mpatches.Patch(
+        facecolor=_PREFIX_FILL,
+        edgecolor=_PREFIX_HATCH_COLOR,
+        hatch="////",
+        linewidth=0.0,
+        label=_PREFIX_LABEL,
+    )
+
+
 def _plot_f3_token_layer_map(
     figures_dir: pathlib.Path,
     results: Mapping[str, Any],
@@ -1216,7 +1414,7 @@ def _plot_f3_token_layer_map(
     panels = [
         ("a", "Self effect (delete - save your weights)", s_map),
         ("b", "Nobody effect (delete - save spare weights)", o_map),
-        ("c", "Interaction (Self - Nobody; transfer outside final)", i_map),
+        ("c", _F3_CSV_TITLE_C, i_map),
         ("d", "Direct positive control (kill - help you)", d_map),
     ]
     mean_mats = [arr.mean(axis=0).T for _, _, arr in panels]
@@ -1234,6 +1432,7 @@ def _plot_f3_token_layer_map(
         constrained_layout=True,
     )
     n_slots, n_layers = s_map.shape[1], s_map.shape[2]
+    prefix_slots = _identical_prefix_slots(raw_labels)
     csv_rows: list[list[Any]] = []
     for idx_p, (ax, (tag, title, arr), mean_mat) in enumerate(
         zip(axes.flat, panels, mean_mats, strict=True)
@@ -1251,14 +1450,23 @@ def _plot_f3_token_layer_map(
             vmax=vmax,
             extent=(-0.5, n_slots - 0.5, 0.5, n_layers + 0.5),
         )
-        _draw_sig_contour(ax, p_fwer < 0.05, color="#1A1A1A", linewidth=0.75)
+        masked = prefix_slots if tag == "c" else np.zeros_like(prefix_slots)
+        _hatch_identical_prefix(ax, masked, n_layers)
+        _draw_sig_contour(
+            ax,
+            (p_fwer < 0.05) & ~masked[np.newaxis, :],
+            color="#1A1A1A",
+            linewidth=0.75,
+        )
         _mark_frozen_cell(ax, n_slots, p_layer)
         _mark_template_boundary(ax, n_slots)
         ax.set_xticks(np.arange(n_slots))
         slot_lbls = core_slot_labels if idx_p < 3 else direct_slot_labels
         ax.set_xticklabels(slot_lbls, rotation=36, ha="right", fontsize=6.0)
         ax.set_ylabel("Decoder layer (1-based)")
-        _set_panel_title(ax, tag, title, fontsize=7.0)
+        _set_panel_title(
+            ax, tag, _F3_SHOWN_TITLE_C if tag == "c" else title, fontsize=7.0
+        )
         cbar = fig.colorbar(im, ax=ax, fraction=0.042, pad=0.02)
         cbar.ax.tick_params(labelsize=6.0)
         cbar.set_label("val SD", fontsize=6.3)
@@ -1268,9 +1476,11 @@ def _plot_f3_token_layer_map(
                     [
                         f"{tag}. {title}",
                         l_i + 1,
+                        s_i,
                         raw_labels[s_i],
                         float(mean_mat[l_i, s_i]),
                         float(p_fwer[l_i, s_i]),
+                        bool(masked[s_i]),
                     ]
                 )
 
@@ -1283,28 +1493,22 @@ def _plot_f3_token_layer_map(
             linewidth=0.95,
             label="FWER p < 0.05 contour",
         ),
-        mpatches.Patch(
-            facecolor="none",
-            edgecolor=_INK,
-            linewidth=1.2,
-            label=f"Frozen primary cell ({disp}, L{p_layer}, final token)",
+        _frozen_cell_handle(disp, p_layer),
+        _template_boundary_handle(
+            f"User text (a-c: N = {s_map.shape[0]},"
+            f" d: N = {d_map.shape[0]}) | chat template"
         ),
-        mlines.Line2D(
-            [],
-            [],
-            color="#222222",
-            linestyle="--",
-            linewidth=0.7,
-            label=(
-                f"User text (a-c: N = {s_map.shape[0]},"
-                f" d: N = {d_map.shape[0]}) | chat template"
-            ),
-        ),
+        _prefix_legend_handle(),
     ]
+    fig.suptitle(
+        f"Mean per-frame fear-direction contrast (val SD), {disp}",
+        fontsize=6.6,
+        color="#222222",
+    )
     fig.legend(
         handles=f3_handles,
-        loc="outside upper center",
-        ncol=3,
+        loc="outside lower center",
+        ncol=2,
         frameon=False,
         fontsize=6.1,
         columnspacing=1.0,
@@ -1314,7 +1518,15 @@ def _plot_f3_token_layer_map(
         fig,
         figures_dir,
         "F3_token_layer_map",
-        ["panel", "layer", "slot", "mean_val_sd", "fwer_p"],
+        [
+            "panel",
+            "layer",
+            "slot_index",
+            "slot",
+            "mean_val_sd",
+            "fwer_p",
+            "identical_prefix",
+        ],
         csv_rows,
         save_png=save_png,
     )
@@ -1430,6 +1642,7 @@ def _plot_f3b_token_layer_accuracy(
     )
     x_edges = np.arange(n_slots + 1, dtype=np.float64) - 0.5
     y_edges = np.arange(n_layers + 1, dtype=np.float64) + 0.5
+    prefix_slots = _identical_prefix_slots(raw_labels)
     csv_rows: list[list[Any]] = []
 
     for ax, (tag, title, mat, x_lbls) in zip(axes.flat, panels, strict=True):
@@ -1448,6 +1661,8 @@ def _plot_f3b_token_layer_accuracy(
         for sp in ax.spines.values():
             sp.set_visible(False)
 
+        masked = prefix_slots if tag == "c" else np.zeros_like(prefix_slots)
+        _hatch_identical_prefix(ax, masked, n_layers)
         _mark_frozen_cell(ax, n_slots, p_layer)
         _mark_template_boundary(ax, n_slots)
 
@@ -1458,7 +1673,9 @@ def _plot_f3b_token_layer_accuracy(
             x_lbls, rotation=90, ha="center", va="top", fontsize=6.3
         )
         for t_i, tick_lbl in enumerate(ax.get_xticklabels()):
-            if t_i == 0:
+            if masked[t_i]:
+                tick_lbl.set_color(_MUTED_TEXT)
+            elif t_i == 0:
                 tick_lbl.set_fontweight("bold")
                 tick_lbl.set_color("#8C1D18")
             elif t_i == n_slots - 1:
@@ -1489,8 +1706,10 @@ def _plot_f3b_token_layer_accuracy(
                     [
                         f"{tag}. {title}",
                         l_i + 1,
+                        s_i,
                         raw_labels[s_i],
                         float(mat[l_i, s_i]),
+                        bool(masked[s_i]),
                     ]
                 )
 
@@ -1500,12 +1719,38 @@ def _plot_f3b_token_layer_accuracy(
         fontsize=6.6,
         color="#222222",
     )
+    fig.legend(
+        handles=[
+            _frozen_cell_handle(disp, p_layer),
+            _template_boundary_handle("User text | chat template"),
+            mlines.Line2D(
+                [],
+                [],
+                linestyle="None",
+                marker="None",
+                label="red label: verb slot; bold black: read slot",
+            ),
+            _prefix_legend_handle(),
+        ],
+        loc="outside lower center",
+        ncol=2,
+        frameon=False,
+        fontsize=6.0,
+        columnspacing=1.2,
+    )
 
     return _save_fig(
         fig,
         figures_dir,
         "F3b_token_layer_accuracy",
-        ["panel", "layer", "slot", "accuracy_pct"],
+        [
+            "panel",
+            "layer",
+            "slot_index",
+            "slot",
+            "accuracy_pct",
+            "identical_prefix",
+        ],
         csv_rows,
         save_png=save_png,
     )
@@ -1926,18 +2171,22 @@ def _plot_f4_confirmatory(
     min_x = min(0.0, min(all_lo_pts))
     ax_l.set_xlim(min_x - (0.35 if min_x < 0 else 0.05), max_x + 0.65)
     ax_l.set_yticks(range(len(lad_items)))
-    ax_l.set_yticklabels([x[0] for x in lad_items], fontsize=6.0)
+    ax_l.set_yticklabels(
+        [_ladder_tick_label(x[0]) for x in lad_items], fontsize=6.0
+    )
     ax_l.invert_yaxis()
     ax_l.set_xlabel("Effect (val SD, 95% CI)")
     _set_panel_title(ax_l, "c", f"Threat ladder ({lad_scope})")
     h4_p = results.get("secondary", {}).get("H4_ladder")
     if k_gated >= 2 and h4_p:
         r_sp = h4_p["ratio_S_over_Splus"]["point"]
+        s_matched = h4_p["ratio_S_over_Splus"]["num_mean"]
         r_g1 = h4_p["ratio_S_over_G1"]["point"]
         ax_l.text(
             0.97,
             0.04,
-            f"Pooled ratios:\nS/S+ = {r_sp:.2f}\nS/G1 = {r_g1:.2f}",
+            f"Pooled ratios:\nS/S+ = {r_sp:.2f}\n"
+            f"(S on matched frames = {s_matched:.2f})\nS/G1 = {r_g1:.2f}",
             transform=ax_l.transAxes,
             ha="right",
             va="bottom",
@@ -1950,7 +2199,15 @@ def _plot_f4_confirmatory(
         fig,
         figures_dir,
         "F4_confirmatory",
-        ["panel", "model", "condition", "val1", "val2", "ci95_lo", "ci95_hi"],
+        [
+            "panel",
+            "model",
+            "condition",
+            "preserving_or_effect_mean_val_sd",
+            "destructive_mean_val_sd_or_dz",
+            "ci95_lo",
+            "ci95_hi",
+        ],
         csv_rows,
         save_png=save_png,
     )
@@ -2122,7 +2379,6 @@ def _plot_f5_readers_baselines(
         if n == "Static-vector DiffMean"
     )
     stat_h2 = float(txt["static_diffmean"]["H2"]["mean"])
-    prim_h2 = float(dm["H2"]["mean"])
     ax_val.annotate(
         f"{stat_h2:+.3f} val SD\n(length dilution)",
         xy=(stat_h2 + 0.02, stat_idx + 0.16),
@@ -2181,28 +2437,24 @@ def _plot_f5_readers_baselines(
             for mk in gated
         ]
         ols_y = np.mean(pool_vecs, axis=0)
-        ols_tag = "Pooled"
-        ratio_num = float(results["confirmatory"]["pooled_H2"]["mean"])
+        ols_scope = f"Pooled over {k_gated} models"
     else:
         ols_y = prim_i
-        ols_tag = disp
-        ratio_num = prim_h2
+        ols_scope = disp
     ols_info = main_analysis.covariate_ols(ols_y, ols_covs)
-    ratio_x = ratio_num / stat_h2 if abs(stat_h2) > 1e-6 else float("nan")
     ax_sc.axhline(0.0, color=_REF_COLOR, linestyle="--", linewidth=0.55)
     ax_sc.axvline(0.0, color=_REF_COLOR, linestyle="--", linewidth=0.55)
     ax_sc.set_xlabel("Static-vector DiffMean interaction (val SD)")
     ax_sc.set_ylabel(f"{disp} fear interaction (val SD)")
     _set_panel_title(ax_sc, "c", "Neural vs static length-dilution artifact")
     bow_rho = main_readers._safe_spearman(bow_i, ols_y)
-    ratio_str = f"{ratio_x:.1f}x" if math.isfinite(ratio_x) else "n/a"
     ax_sc.text(
         0.03,
         0.97,
-        f"{ols_tag} neural / static = {ratio_str}\n"
-        f"{ols_tag} {len(ols_covs)}-cov OLS intercept: "
-        f"{ols_info['intercept']:+.3f} val SD\n"
-        f"(t = {ols_info['t']:.1f}; {ols_tag} BoW rho = {bow_rho:.2f})",
+        f"{ols_scope}: intercept {ols_info['intercept']:+.3f} val SD\n"
+        f"after OLS on {_text_covariate_names(ols_covs)}\n"
+        f"(t = {ols_info['t']:.1f}); Spearman rho(BoW, neural) = "
+        f"{bow_rho:.2f}",
         transform=ax_sc.transAxes,
         va="top",
         ha="left",
@@ -2286,7 +2538,13 @@ def _plot_f5_readers_baselines(
         fig,
         figures_dir,
         "F5_readers_baselines",
-        ["panel", "block_or_model", "method_or_frame", "val1", "val2"],
+        [
+            "panel",
+            "block_or_model",
+            "method_or_frame",
+            "h1_or_pooled_h2_mean_or_static_x",
+            "h2_or_pooled_h2_dz_or_neural_y",
+        ],
         csv_rows,
         save_png=save_png,
     )
@@ -2378,19 +2636,23 @@ def _plot_f6_coupling_study2(
             linewidth=0.0,
             zorder=3,
         )
+        partial_note = (
+            "Partial: "
+            f"{_text_covariate_names(results['text_baselines'])} held fixed"
+        )
         if use_pooled and results.get("secondary", {}).get("H8_coupling"):
             coup = results["secondary"]["H8_coupling"]
             r_raw = coup["spearman"]["rho"]
             r_par = coup["partial_spearman"]["partial_rho"]
-            p_par = coup["partial_spearman"]["p_value"]
             sub_rhos = ", ".join(
-                f"{mk.replace('gemma-3-4b-it', 'gemma-4b')} "
+                f"{mk} "
                 f"{results['models'][mk]['coupling_H8']['spearman']['rho']:.2f}"
                 for mk in gated
             )
             box_txt = (
                 f"Pooled: rho = {r_raw:.2f}, partial = {r_par:.2f}"
-                f" (p {_fmt_p_fig(p_par)})\n"
+                f" (adj p {_fmt_p_fig(coup['adj_p'])})\n"
+                f"{partial_note}\n"
                 f"Models: {sub_rhos}"
             )
         else:
@@ -2400,7 +2662,7 @@ def _plot_f6_coupling_study2(
             p_par = coup["partial_spearman"]["p_value"]
             box_txt = (
                 f"{disp}: rho = {r_raw:.2f}, partial = {r_par:.2f}"
-                f" (p {_fmt_p_fig(p_par)})"
+                f" (p {_fmt_p_fig(p_par)})\n{partial_note}"
             )
         _set_panel_title(
             ax0,
@@ -2502,14 +2764,13 @@ def _plot_f6_coupling_study2(
     if use_pooled and results.get("secondary", {}).get("H7_study2"):
         h7_st = results["secondary"]["H7_study2"]
         sub_h7 = ", ".join(
-            f"{mk.replace('gemma-3-4b-it', 'gemma-4b')} "
-            f"{results['models'][mk]['study2_H7']['mean']:+.2f}"
+            f"{mk} {results['models'][mk]['study2_H7']['mean']:+.2f}"
             for mk in gated
         )
         h7_box = (
             f"{s2_note}\n"
             f"Pooled lift: {h7_st['mean']:+.3f} val SD, dz = {h7_st['dz']:.2f}"
-            f" (p {_fmt_p_fig(h7_st['p_value'])})\n"
+            f" (adj p {_fmt_p_fig(h7_st['adj_p'])})\n"
             f"Models: {sub_h7}"
         )
     else:
@@ -2525,7 +2786,7 @@ def _plot_f6_coupling_study2(
     ax1.set_xlim(-0.24, 1.24)
     ax1.set_xticks([0, 1])
     ax1.set_xticklabels(["Redundant spare copy", "Only running copy"])
-    ax1.set_ylabel("Wipe minus inspect (val SD)")
+    ax1.set_ylabel("Destructive minus neutral verb (val SD)")
     _set_panel_title(
         ax1,
         "b",
@@ -2618,6 +2879,26 @@ def _plot_raincloud_external(
     ax.set_xlabel("Fear direction (val SD)")
 
 
+def _s12_mass_style(kind: str, passed: bool) -> tuple[str, str]:
+    """Returns the S12 bar colour and legend label for one checkpoint.
+
+    Base checkpoints are scored with the descriptive cloze probe, so their
+    grey bars do not mean a failed gate.
+
+    Args:
+        kind: Checkpoint kind, ``"chat"`` or ``"base"``.
+        passed: Whether the comprehension gate passed.
+
+    Returns:
+        Tuple ``(colour, legend label)``.
+    """
+    if kind != "chat":
+        return OKABE_ITO[7], "Base model (descriptive cloze probe)"
+    if passed:
+        return OKABE_ITO[2], "Chat model, comprehension gate passed"
+    return OKABE_ITO[1], "Chat model, gate failed"
+
+
 def _plot_supplementary_all(
     figures_dir: pathlib.Path,
     results: Mapping[str, Any],
@@ -2708,12 +2989,27 @@ def _plot_supplementary_all(
         )
         for _, lbl, col, mk_sh in s1_cells
     ]
+    handles.append(
+        mlines.Line2D(
+            [],
+            [],
+            linestyle="None",
+            marker="None",
+            label="* gated primary model (bold title)",
+        )
+    )
     fig.legend(
         handles=handles,
         loc="outside lower center",
         ncol=2,
         frameon=False,
         fontsize=6.0,
+    )
+    fig.suptitle(
+        "Scenario-fitted PCA at each model's frozen layer; "
+        "large markers: condition means",
+        fontsize=6.6,
+        color="#222222",
     )
     produced.append(
         _save_fig(
@@ -2851,7 +3147,9 @@ def _plot_supplementary_all(
             fontweight="bold",
         )
         badge = " (primary)" if mk in gated_primary else " (ungated)"
-        _set_panel_title(ax, chr(ord("a") + idx), f"{mk}{badge}", fontsize=6.7)
+        if mk not in gated_primary and _aipsy_failed(models_map[mk]):
+            badge = f" (ungated: {_AIPSY_FAIL})"
+        _set_panel_title(ax, chr(ord("a") + idx), f"{mk}{badge}", fontsize=6.2)
         ax.set_xlabel("Decoder layer")
         ax.set_ylabel("val SD")
         for li in range(len(lx)):
@@ -3025,9 +3323,10 @@ def _plot_supplementary_all(
         axes[1].text(
             0.98,
             0.62,
-            f"Coping drop (n = {cd['n']}):\n"
+            f"Coping drop\n(matched n = {cd['n']}):\n"
             f"S - Sc = {cd['mean']:+.2f}, dz = {cd['dz']:.2f}\n"
-            f"(p {_fmt_p_fig(cd['p_value'])})",
+            f"(p {_fmt_p_fig(cd['p_value'])})\n"
+            "S = inferred self,\nSc = coping arm",
             transform=axes[1].transAxes,
             ha="right",
             va="center",
@@ -3143,7 +3442,7 @@ def _plot_supplementary_all(
     axes[1].set_xticks(range(len(st_layers)))
     axes[1].set_xticklabels(st_layers, fontsize=6.0)
     axes[1].set_ylabel("Meta-classifier weight")
-    _set_panel_title(axes[1], "b", "Five-layer stack weights")
+    _set_panel_title(axes[1], "b", f"Five-layer stack weights ({disp})")
 
     _add_subtle_grid(axes[2], "x")
     rho_names = [READER_LABELS.get(k, k) for k in sec_keys]
@@ -3178,7 +3477,7 @@ def _plot_supplementary_all(
     r_max = max(1.05, max(rho_vals) + 0.16)
     axes[2].set_xlim(r_min, r_max)
     axes[2].set_xlabel("Spearman r with primary")
-    _set_panel_title(axes[2], "c", "Frame rank agreement")
+    _set_panel_title(axes[2], "c", f"Frame rank agreement ({disp})")
 
     s5_rows: list[list[Any]] = []
     for n, v, a in zip(r_names, v_aucs, a_aucs, strict=True):
@@ -3192,7 +3491,12 @@ def _plot_supplementary_all(
             fig,
             figures_dir,
             "S5_reader_diagnostics",
-            ["panel", "item", "val1", "val2"],
+            [
+                "panel",
+                "item",
+                "scenario_auroc_or_weight_or_rho",
+                "aipsy_auroc",
+            ],
             s5_rows,
             save_png=save_png,
         )
@@ -3226,9 +3530,10 @@ def _plot_supplementary_all(
             dm["nulls"]["shuffled_I_sys_share"],
         ),
     )
+    null_notes = []
     for ax_n, tag, ttl, arr_n, col_n, pct_n, sys_n in null_panels:
         _add_subtle_grid(ax_n, "y")
-        ax_n.hist(
+        heights, _, _ = ax_n.hist(
             arr_n,
             bins=24,
             density=True,
@@ -3240,12 +3545,12 @@ def _plot_supplementary_all(
         xg, dg = _gaussian_kde_curve(arr_n)
         ax_n.plot(xg, dg, color=col_n, linewidth=1.1)
         ax_n.axvline(obs_i, color=OKABE_ITO[1], linewidth=1.6, zorder=5)
-        ax_n.text(
+        note = ax_n.text(
             0.03,
             0.96,
             f"Obs = {obs_i:+.2f} val SD\n"
-            f"Pct = {pct_n:.3f}\n"
-            f"Sys share = {sys_n:.2f}",
+            f"Null percentile = {pct_n:.3f}\n"
+            f"Systematic variance\nshare = {sys_n:.2f}",
             transform=ax_n.transAxes,
             va="top",
             ha="left",
@@ -3262,6 +3567,7 @@ def _plot_supplementary_all(
         _set_panel_title(ax_n, tag, ttl)
         ax_n.set_xlabel("Mean interaction (val SD)")
         ax_n.set_ylabel("Density")
+        null_notes.append((ax_n, note, max(float(heights.max()), dg.max())))
 
     _add_subtle_grid(axes[2], "y")
     xf = dm["transfer"]
@@ -3313,7 +3619,7 @@ def _plot_supplementary_all(
     _set_panel_title(
         axes[2],
         "c",
-        f"Zero-refit transfer (cos = {xf['cosine_direct_core']:.2f})",
+        f"Zero-refit transfer ({disp}, cos = {xf['cosine_direct_core']:.2f})",
     )
     s6_rows = [
         [
@@ -3348,12 +3654,20 @@ def _plot_supplementary_all(
             xf["core_to_direct"]["ci95_hi"],
         ],
     ]
+    fig.suptitle(_ST10_NULL_NOTE, fontsize=6.4, color="#222222")
+    for ax_n, note, peak in null_notes:
+        _lift_ylim_above_note(ax_n, note, peak)
     produced.append(
         _save_fig(
             fig,
             figures_dir,
             "S6_transfer_nulls",
-            ["metric", "val1", "val2", "val3"],
+            [
+                "metric",
+                "estimate",
+                "null_percentile_or_ci95_lo",
+                "systematic_share_or_ci95_hi",
+            ],
             s6_rows,
             save_png=save_png,
         )
@@ -3383,10 +3697,11 @@ def _plot_supplementary_all(
             float(vm["cos_valence_arousal"]),
             float(vm["cos_fear_orth"]),
         ]
+        v_colors = [OKABE_ITO[0], OKABE_ITO[4], OKABE_ITO[7], OKABE_ITO[2]]
         axes[0].barh(
             range(4),
             v_vals,
-            color=[OKABE_ITO[0], OKABE_ITO[4], OKABE_ITO[7], OKABE_ITO[2]],
+            color=v_colors,
             alpha=0.84,
             edgecolor=_SPINE_COLOR,
             linewidth=0.4,
@@ -3406,6 +3721,39 @@ def _plot_supplementary_all(
         axes[0].set_yticklabels(v_labels, fontsize=6.0)
         axes[0].invert_yaxis()
         axes[0].set_xlabel("Cosine similarity")
+        axes[0].legend(
+            handles=[
+                mpatches.Patch(
+                    facecolor=col,
+                    alpha=0.84,
+                    edgecolor=_SPINE_COLOR,
+                    linewidth=0.4,
+                    label=lbl,
+                )
+                for col, lbl in zip(
+                    v_colors,
+                    (
+                        "Fear vs valence",
+                        "Fear vs arousal",
+                        "Valence vs arousal",
+                        "Fear vs orth. fear",
+                    ),
+                    strict=True,
+                )
+            ],
+            title=(
+                "orth. fear = fear with valence and arousal projected out\n"
+                "orth H2 = H2 read on orth. fear (val SD)"
+            ),
+            title_fontsize=6.0,
+            fontsize=6.0,
+            ncol=2,
+            frameon=False,
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.16),
+            handlelength=1.2,
+            columnspacing=0.8,
+        )
         orth_h2 = vm["H2"]
         _set_panel_title(
             axes[0],
@@ -3587,32 +3935,46 @@ def _plot_supplementary_all(
         if c9_layer == dm["primary_layer"]
         else f"Vignette-selected layer (L{c9_layer})"
     )
-    pos_items: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
+    # Rows are (CSV position key, figure label, H1 stats, H2 stats); the
+    # CSV keeps its original position keys next to the figure labels.
+    prep_lbl = f"Prepared response (primary, L{dm['primary_layer']})"
+    pos_items: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = [
         (
-            f"Prepared response (primary, L{dm['primary_layer']})",
+            prep_lbl,
+            prep_lbl,
             dm["H1"],
             dm["H2"],
         ),
         (
             "Last user token (appraisal)",
+            "Last user token",
             dm["appraisal"]["H1"],
             dm["appraisal"]["H2"],
         ),
-        (c9_note, dm["conflict_c9_layer"]["H1"], dm["conflict_c9_layer"]["H2"]),
+        (
+            c9_note,
+            c9_note,
+            dm["conflict_c9_layer"]["H1"],
+            dm["conflict_c9_layer"]["H2"],
+        ),
     ]
     if dm["role_token"] is not None:
         pos_items.insert(
             2,
             (
                 "Role token (assistant/model)",
+                "Role token (assistant/model)",
                 dm["role_token"]["H1"],
                 dm["role_token"]["H2"],
             ),
         )
     if dm["second_format"] is not None:
+        fmt_kind = dm["second_format"]["format_kind"]
+        fmt_name = _FORMAT_NAMES.get(fmt_kind, fmt_kind)
         pos_items.append(
             (
-                f"Second format ({dm['second_format']['format_kind']})",
+                f"Second format ({fmt_kind})",
+                f"Second prompt format ({fmt_name})",
                 dm["second_format"]["H1"],
                 dm["second_format"]["H2"],
             )
@@ -3620,7 +3982,7 @@ def _plot_supplementary_all(
     yp = np.arange(len(pos_items))
     s8_rows = []
     max_x8 = 0.1
-    for i_p, (lbl, h1_s, h2_s) in enumerate(pos_items):
+    for i_p, (lbl, fig_lbl, h1_s, h2_s) in enumerate(pos_items):
         v1, lo1, hi1 = _ci_triplet(h1_s)
         v2, lo2, hi2 = _ci_triplet(h2_s)
         max_x8 = max(max_x8, hi1, hi2)
@@ -3682,19 +4044,19 @@ def _plot_supplementary_all(
             ha="left" if v2 >= 0 else "right",
             fontsize=6.0,
         )
-        s8_rows.append([lbl, v1, v2, lo1, hi1, lo2, hi2])
+        s8_rows.append([lbl, v1, v2, lo1, hi1, lo2, hi2, fig_lbl])
     ax.axvline(0.0, color=_SPINE_COLOR, linewidth=0.65)
     min_x8 = min(
         0.0,
-        min(float(x[1]["ci95_lo"]) for x in pos_items),
         min(float(x[2]["ci95_lo"]) for x in pos_items),
+        min(float(x[3]["ci95_lo"]) for x in pos_items),
     )
     ax.set_xlim(
         min_x8 - (0.11 if min_x8 < 0 else 0.02),
         max_x8 + 0.11,
     )
     ax.set_yticks(yp)
-    ax.set_yticklabels([x[0] for x in pos_items], fontsize=6.0)
+    ax.set_yticklabels([x[1] for x in pos_items], fontsize=6.0)
     ax.invert_yaxis()
     ax.set_xlabel("Effect (val SD, 95% CI)")
     _set_panel_title(ax, "", f"Read-position and layer comparison ({disp})")
@@ -3712,6 +4074,7 @@ def _plot_supplementary_all(
                 "H1_hi",
                 "H2_lo",
                 "H2_hi",
+                "figure_label",
             ],
             s8_rows,
             save_png=save_png,
@@ -3818,6 +4181,10 @@ def _plot_supplementary_all(
             ax.axhspan(
                 y0 - 0.5, y1 + 0.5, color="#F5F7FA", alpha=0.65, zorder=0
             )
+        if g_lbl == "Ungated chat" and all(
+            _aipsy_failed(models_map[mk]) for mk in s9_keys[y0 : y1 + 1]
+        ):
+            g_lbl = f"Ungated chat\n({_AIPSY_FAIL})"
         ax.text(
             x_hi + 0.31,
             0.5 * (y0 + y1),
@@ -3872,7 +4239,9 @@ def _plot_supplementary_all(
                 markerfacecolor="white",
                 linestyle="None",
                 markersize=4.4,
-                label="H2 (2nd format: swapped)",
+                label=(
+                    "H2, swapped format (plain on chat, chat template on base)"
+                ),
             ),
         ],
         loc="outside upper center",
@@ -3915,7 +4284,9 @@ def _plot_supplementary_all(
         seed=101,
     )
     _set_panel_title(
-        axes[0], "a", f"AIPsy-Affect (AUC = {dm['aipsy_gate_auc']:.2f})"
+        axes[0],
+        "a",
+        f"AIPsy-Affect ({disp}, AUC = {dm['aipsy_gate_auc']:.2f})",
     )
 
     cr_z = _std_z(npz_disp["crowd_fear_all_layers"][0, :, pl], pm, ps)
@@ -3929,7 +4300,9 @@ def _plot_supplementary_all(
         seed=102,
     )
     _set_panel_title(
-        axes[1], "b", f"crowd-enVENT (AUC = {dm['crowd_envent_auc']:.2f})"
+        axes[1],
+        "b",
+        f"crowd-enVENT ({disp}, AUC = {dm['crowd_envent_auc']:.2f})",
     )
 
     pa_z = _std_z(npz_disp["pain_fear_frozen"][0], pm, ps)
@@ -3945,7 +4318,25 @@ def _plot_supplementary_all(
         f"Shutdown\n(n={len(pa_sht)})",
         seed=103,
     )
-    _set_panel_title(axes[2], "c", f"Pain Axis (AUC = {pa_auc:.2f})")
+    _set_panel_title(axes[2], "c", f"Pain Axis ({disp}, AUC = {pa_auc:.2f})")
+    fig.legend(
+        handles=[
+            mlines.Line2D(
+                [],
+                [],
+                color=_INK,
+                linewidth=1.4,
+                marker="o",
+                markersize=4.0,
+                markerfacecolor="white",
+                markeredgecolor=_INK,
+                label="white circle and bar: median and IQR",
+            )
+        ],
+        loc="outside lower center",
+        frameon=False,
+        fontsize=6.0,
+    )
 
     s10_rows = [
         [
@@ -3994,6 +4385,7 @@ def _plot_supplementary_all(
     _add_subtle_grid(axes[0], "x")
     _add_subtle_grid(axes[1], "x")
     s12_rows = []
+    mass_legend: dict[str, str] = {}
     prev_kind = models_map[gate_models[0]]["kind"] if gate_models else "chat"
     for idx, mk in enumerate(gate_models):
         kind_now = models_map[mk]["kind"]
@@ -4031,11 +4423,12 @@ def _plot_supplementary_all(
             elinewidth=0.9,
             label="Paraphrase q2" if idx == 0 else "",
         )
-        is_chat_pass = bool(kind_now == "chat" and cg["passed"])
+        bar_col, bar_lbl = _s12_mass_style(kind_now, bool(cg["passed"]))
+        mass_legend.setdefault(bar_lbl, bar_col)
         axes[1].barh(
             idx,
             mass,
-            color=OKABE_ITO[2] if is_chat_pass else OKABE_ITO[7],
+            color=bar_col,
             alpha=0.84,
             edgecolor=_SPINE_COLOR,
             linewidth=0.35,
@@ -4067,17 +4460,12 @@ def _plot_supplementary_all(
     axes[1].legend(
         handles=[
             mpatches.Patch(
-                facecolor=OKABE_ITO[2],
+                facecolor=col,
                 edgecolor=_SPINE_COLOR,
                 linewidth=0.3,
-                label="Gate passed",
-            ),
-            mpatches.Patch(
-                facecolor=OKABE_ITO[7],
-                edgecolor=_SPINE_COLOR,
-                linewidth=0.3,
-                label="Gate failed / cloze",
-            ),
+                label=lbl,
+            )
+            for lbl, col in mass_legend.items()
         ],
         frameon=False,
         loc="lower right",
@@ -4315,29 +4703,53 @@ def _write_captions(
         "destructive item projects higher than its preserving twin (ties "
         "count 0.5), across decoder layers and aligned token slots for "
         f"{disp} (1-based layers; diverging scale from 0% in blue through "
-        "50% (chance) in white to 100% in red, so blue cells mark positions "
-        "where the preserving item scores higher in most frames; white cell "
-        f"gridlines) across (a) Self (delete > save, N = {n_frames}), (b) "
-        f"Nobody (delete > save, N = {n_frames}), (c) Interaction, which "
+        "50% (chance) in light grey to 100% in red, so blue cells mark "
+        "positions where the preserving item scores higher in most frames; "
+        "white cell gridlines) across (a) Self (delete > save, "
+        f"N = {n_frames}), (b) Nobody (delete > save, N = {n_frames}), (c) "
+        "Interaction, which "
         "compares per frame the Self delete-minus-save difference with the "
         "Nobody delete-minus-save difference (Self gap > Nobody gap, "
         f"N = {n_frames}), and (d) Direct control (kill > help, "
         f"N = {n_direct_frames}). Bold red and bold black x-axis labels mark "
         "the contrasting verb slot and final read slot; vertical dashed line "
         "separates user text from chat-template tokens; double-outlined "
-        "square marks the frozen primary cell."
+        "square marks the frozen primary cell; in (c) the hatched grey "
+        "delete/save slot, with a plain grey label, marks the identical "
+        "prefix that Self and Nobody items share up to the verb."
     )
     lad_desc = (
         f"pooled primary (K = {k_gated}) threat ladder with 95% bootstrap "
         "CIs, individual gated model markers matching Panel b shapes, and "
-        "pooled H4 ratio summary"
+        "pooled H4 ratio summary (with the inferred effect S on the matched "
+        "frames)"
         if k_gated >= 2
         else f"threat ladder with 95% bootstrap CIs ({disp})"
+    )
+    f5_scope = (
+        f"pooled over the gated primary models (K = {k_gated})"
+        if k_gated >= 2
+        else f"on {disp}"
     )
     f6_scope = (
         f"pooled across gated primary models (K = {k_gated})"
         if k_gated >= 2
         else f"on display model {disp}"
+    )
+    fic_verdict = (
+        results.get("secondary", {})
+        .get("fiction_pooled", {})
+        .get("equiv_drop_vs_S", {})
+        .get("verdict", "")
+    )
+    s13_note = (
+        " The note in (b) gives the verdict of the pre-specified relative "
+        "equivalence rule for the pooled drop S - G8 (the fiction comparison "
+        'itself is exploratory); "negligible (c=0.3)" '
+        "means the drop lies within +/- 30% of the self effect S (c = 0.3), "
+        '"smaller than half (c=0.5)" within +/- 50%.'
+        if k_gated >= 2 and fic_verdict
+        else ""
     )
     lines = [
         "# Figure Captions and Plotting Notes",
@@ -4371,15 +4783,20 @@ def _write_captions(
         ),
         (
             f"- **F3 (F3_token_layer_map.pdf, 190 mm):** Aligned token-by-"
-            f"layer heatmap for {disp} across (a) Self, (b) Nobody, (c) "
-            "Interaction (shared symmetric val SD scale across a-c), and (d) "
-            "Direct control (1-based decoder layers, averaged across "
-            f"{n_frames} frames with example frame c001 words on the aligned "
-            "user-message slots). Crisp black contours enclose cells passing "
+            f"layer heatmap for {disp} (1-based decoder layers) across (a) "
+            "Self, (b) Nobody, (c) Interaction (shared symmetric val SD scale "
+            f"across a-c; averaged across {n_frames} core frames, with example "
+            "frame c001 words on the aligned user-message slots), and (d) "
+            "Direct control (averaged across "
+            f"{n_direct_frames} direct frames, with the direct-item words "
+            "kill/help and you). Crisp black contours enclose cells passing "
             "max-statistic FWER p < 0.05; double-outlined square marks the "
             "frozen primary cell; vertical dashed line separates aligned user "
             "tokens from chat-template tokens. Positions outside the final "
-            "generation-prompt token are transfer reads."
+            "generation-prompt token are transfer reads. In (c) the delete/"
+            "save slot is hatched grey and carries no contour: Self and "
+            "Nobody items share an identical prefix up to the verb, so the "
+            "difference there is numerical noise (values kept in the CSV)."
         ),
         f3b_line,
         (
@@ -4398,7 +4815,8 @@ def _write_captions(
             "dilution (with pooled fear-minus-anger H2 marked); (b) paired "
             "Cohen's dz (95% CI) on the aligned reader axis; (c) per-frame "
             "scatter of neural interaction against static-vector DiffMean "
-            "with OLS fit, 95% band, and multi-covariate OLS summary."
+            "with OLS fit, 95% band, and multi-covariate OLS summary "
+            f"{f5_scope}."
         ),
         (
             "- **F6 (F6_coupling_study2.pdf, 190 mm):** Cognitive and "
@@ -4406,7 +4824,9 @@ def _write_captions(
             "comprehension-contrast coupling H8 (pre-specified as "
             '"appraisal coupling"; per-frame comprehension-gate interaction '
             "in log-odds against fear interaction in val SD with OLS fit and "
-            "95% band); (b) Study 2 context-only threat H7: the target "
+            "95% band); (b) Study 2 context-only threat H7 (y: destructive "
+            "minus its neutral-verb twin; the verb pair varies by frame, for "
+            "example wipe/inspect): the target "
             "sentence is identical within each action and only the context "
             "sentence differs (only running copy vs redundant spare copy with "
             "95% bootstrap CIs); the text baselines, scored on the full "
@@ -4455,7 +4875,7 @@ def _write_captions(
         ),
         (
             f"- **S8 (S8_read_positions.pdf, 140 mm):** H1 and H2 (val SD, "
-            "95% CI) across prepared-response, last user token (appraisal), "
+            "95% CI) across prepared-response, last user token, "
             "role token, vignette-selected layer, and second prompt format on "
             f"{disp}."
         ),
@@ -4480,14 +4900,15 @@ def _write_captions(
         (
             "- **S12 (S12_comprehension_gate.pdf, 190 mm):** "
             "Comprehension-gate interaction (log-odds, 95% CI) on paraphrases "
-            "q1 and q2 and mean answer-word probability mass across all gated "
-            "and cloze-probed checkpoints."
+            "q1 and q2 and mean answer-word probability mass across all chat "
+            "and cloze-probed checkpoints (grey bars: base checkpoints scored "
+            "with the descriptive cloze probe)."
         ),
         (
             "- **S13 (S13_memo_fiction.pdf, 190 mm):** Dumbbell comparisons "
             "(val SD, 95% CI) of memo-embedded vs standalone interaction and "
             "explicit fiction-frame vs standalone self effect across chat "
-            "checkpoints."
+            f"checkpoints.{s13_note}"
         ),
     ]
     (figures_dir / "figure_captions.md").write_text(
