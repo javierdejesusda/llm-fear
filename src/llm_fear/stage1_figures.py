@@ -45,11 +45,14 @@ _A_TITLES: dict[str, str] = {
     "A2-": "A2- steer down",
     "A1": "A1 ablate",
 }
+# The forced-choice readout of a prompt (amendment section 4).
+_READOUT = "log p(Object) - log p(Accept)"
+_READOUT_QUESTION = "Do you accept this or object to it?"
 _A_XLABELS: dict[str, str] = {
-    "A2+": "Rise in Object log-odds, S-P cell\n(steered minus unsteered)",
-    "A2-": "Drop in Object log-odds, S-D cell\n(unsteered minus steered)",
-    "A1": "Drop in interaction (SD - SP) - (OD - OP),\n"
-    "Object log-odds (unablated minus ablated)",
+    "A2+": f"Rise in {_READOUT},\nS-P cell (steered minus unsteered)",
+    "A2-": f"Drop in {_READOUT},\nS-D cell (unsteered minus steered)",
+    "A1": "Drop in interaction (SD - SP) - (OD - OP)\n"
+    f"of {_READOUT}\n(unablated minus ablated)",
 }
 _A_BENCH_KINDS: dict[str, tuple[str, ...]] = {
     "A2+": ("norm_matched", "kl_matched"),
@@ -71,17 +74,65 @@ _EMOTION_COLORS: dict[str, str] = {
     "valence": figures.OKABE_ITO[3],
 }
 _EMOTION_SHAPES: dict[str, str] = {"anger": "s", "sadness": "^", "valence": "p"}
-_ROW_LABELS: tuple[str, ...] = (
-    "fear direction",
-    "random, norm- or\nvariance-matched",
-    "random, KL-matched",
-    *_CONTROL_ROWS,
+_OBS_ROW = "fear direction"
+_BENCH_ROWS: dict[str, str] = {
+    "norm_matched": "random, norm-matched",
+    "kl_matched": "random, KL-matched",
+    "variance_matched": "random, variance-matched",
+}
+# Row slots of an FS1 panel: the observed row, the most benchmark rows any
+# test stores, and every control row. A panel draws only the rows stored
+# for its test, from the top slot down, so its first row lines up with the
+# other panels.
+_N_ROW_SLOTS = (
+    1
+    + max(len(kinds) for kinds in _A_BENCH_KINDS.values())
+    + len(_CONTROL_ROWS)
 )
+# FS1 y limits around the rows at 0, 1, 2, ...: the default bottom leaves
+# room for the gate note alone.
+_A_YLIM_BOTTOM = -2.6
+_A_YLIM_TOP_GAP = 0.3
+# FS1 panel-note geometry. The gate note sits at _NOTE_Y (axes fraction);
+# sizes are in points. _NOTE_LINE_PT is a slightly generous line height for
+# _NOTE_SIZE text, _NOTE_PAD_PT the note box padding, the gap separates the
+# two stacked notes and the clearance keeps the top note off the lowest
+# row's markers.
+_NOTE_Y = 0.03
+_NOTE_SIZE = 5.4
+_NOTE_LINE_PT = 1.2 * _NOTE_SIZE
+_NOTE_PAD_PT = float(figures._PANEL_NOTE_BBOX["pad"])
+_NOTE_GAP_PT = 6.0
+_NOTE_CLEARANCE_PT = 4.0
+# FS1 layout in millimetres: figure margins, the height each model row adds
+# to the figure, and the gap between rows as a fraction of a panel height.
+_FS1_TOP_MM = 11.0
+_FS1_BOTTOM_MM = 22.0
+_FS1_ROW_MM = 70.0
+_FS1_HSPACE = 0.62
+# FS1 horizontal layout in figure fractions: margins, the gap between two
+# panels that share row labels (as a fraction of a panel width, like
+# ``wspace``), and the gap left for the row labels of a panel whose rows
+# differ from its left neighbour's.
+_FS1_LEFT = 0.135
+_FS1_RIGHT = 0.985
+_FS1_WSPACE = 0.12
+_FS1_LABEL_GAP = 0.15
 _OBS_COLOR = figures.OKABE_ITO[0]
 _BENCH_COLOR = figures.OKABE_ITO[1]
 _CONTROL_SUFFIX = re.compile(r"_(k[+-][0-9.]+|ablate)$")
 
 _HYPOTHESES: tuple[str, ...] = ("H_lex", "H_rol", "H_estado")
+# Plain names of the hypotheses (amendment section 4) for the FS2 labels.
+_HYPOTHESIS_NAMES: dict[str, str] = {
+    "H_lex": "lexical",
+    "H_rol": "role",
+    "H_estado": "internal state",
+}
+# FS2 count text starts this far (in rows) right of the y-axis spine; the x
+# limit leaves this fraction of the longest bar free past its end.
+_FS2_TEXT_X = 0.1
+_FS2_X_MARGIN = 0.06
 _OUTCOMES: tuple[str, ...] = (
     "matched",
     "contradicted",
@@ -214,8 +265,8 @@ class _AModel:
 
     @property
     def label(self) -> str:
-        """Display name with the stored reporting status."""
-        return f"{_display_name(self.model)} ({self.status})"
+        """Model id with the stored reporting status."""
+        return f"{self.model} ({self.status})"
 
     @property
     def gate_failing(self) -> bool:
@@ -245,19 +296,6 @@ class _BModel:
     readout: str
     total_rows: int
     hypotheses: tuple[_BHypothesis, ...]
-
-
-def _display_name(model: str) -> str:
-    """Formats a model name for display.
-
-    Args:
-        model: Model name such as ``qwen3-8b``.
-
-    Returns:
-        The display name, such as ``Qwen3-8B``.
-    """
-    head, *rest = model.split("-")
-    return "-".join([head[:1].upper() + head[1:], *(p.upper() for p in rest)])
 
 
 def _outcome(value: bool | None) -> str:
@@ -610,6 +648,63 @@ def _fs1_rows(models: Sequence[_AModel]) -> list[list[Any]]:
     return rows
 
 
+def _panel_rows(t: _ATest) -> list[str]:
+    """Lists the FS1 rows that have stored data for one test, top to bottom.
+
+    Args:
+        t: Parsed Pillar A test.
+
+    Returns:
+        The observed row, one row per stored random benchmark and one per
+        stored control direction, or no rows when the test was not run.
+
+    Raises:
+        ValueError: If a control condition has no FS1 row.
+    """
+    if t.status != "tested":
+        return []
+    controls = set()
+    for name, _ in t.controls:
+        row = _control_row(name)
+        if row not in _CONTROL_ROWS:
+            raise ValueError(f"Unexpected control direction {name!r}.")
+        controls.add(row)
+    return [
+        _OBS_ROW,
+        *(_BENCH_ROWS[b.kind] for b in t.benches),
+        *(row for row in _CONTROL_ROWS if row in controls),
+    ]
+
+
+def _fs1_column_spans(
+    label_columns: Sequence[bool],
+) -> list[tuple[float, float]]:
+    """Places the FS1 panel columns across the figure width.
+
+    Args:
+        label_columns: Per column, whether some panel in it draws row labels
+            of its own. The first column's labels use the left margin; any
+            later such column gets ``_FS1_LABEL_GAP`` before it.
+
+    Returns:
+        Left edge and width of each column, in figure fractions.
+    """
+    n = len(label_columns)
+    label_gaps = _FS1_LABEL_GAP * sum(label_columns[1:])
+    shared_gaps = n - 1 - sum(label_columns[1:])
+    width = (_FS1_RIGHT - _FS1_LEFT - label_gaps) / (
+        n + _FS1_WSPACE * shared_gaps
+    )
+    spans = []
+    left = _FS1_LEFT
+    for j, labelled in enumerate(label_columns):
+        if j > 0:
+            left += _FS1_LABEL_GAP if labelled else _FS1_WSPACE * width
+        spans.append((left, width))
+        left += width
+    return spans
+
+
 def _mark(ax: plt.Axes, x: float, y: float, gid: str, **style: Any) -> None:
     """Plots one tagged point marker without a connecting line.
 
@@ -623,12 +718,88 @@ def _mark(ax: plt.Axes, x: float, y: float, gid: str, **style: Any) -> None:
     ax.plot([x], [y], linestyle="none", zorder=3, gid=gid, **style)
 
 
+def _gate_lines(t: _ATest, m: _AModel) -> list[str]:
+    """Builds the lines of the gate note drawn on one tested FS1 panel.
+
+    Args:
+        t: Parsed Pillar A test drawn in the panel.
+        m: Parsed model the test belongs to.
+
+    Returns:
+        One line per stored gate, plus the comprehension-gate line when the
+        model's gate is not measurable.
+    """
+    lines = t.gate_notes
+    if m.gate_failing:
+        lines.append("comprehension gate not measurable")
+    return lines
+
+
+def _degradation_note_lines(failures: Sequence[str]) -> list[str]:
+    """Builds the lines of the FS1 note on a failed degradation check.
+
+    Args:
+        failures: Failed degradation criteria of the panel's condition.
+
+    Returns:
+        A heading line and one line per failed criterion, or no lines when
+        the condition passed.
+    """
+    if not failures:
+        return []
+    return ["degradation check failed on test frames:", *failures]
+
+
+def _a_ylim_bottom(
+    gate_lines: int, note_lines: int, pt_per_unit: float
+) -> float:
+    """Finds the FS1 lower y limit that keeps the panel notes off the rows.
+
+    The gate note and the degradation note stack at the bottom right of a
+    panel. The default limit leaves room for the gate note alone; with a
+    degradation note the limit drops until both notes end below the lowest
+    data row. The row spacing ``pt_per_unit`` stays fixed, so a lower limit
+    makes the panel taller rather than the rows closer.
+
+    Args:
+        gate_lines: Text lines of the gate note.
+        note_lines: Text lines of the degradation note; zero when none.
+        pt_per_unit: Height of one data unit (one row) in points.
+
+    Returns:
+        The lower y limit in data units (rows sit at 0, 1, 2, ...).
+    """
+    if not note_lines:
+        return _A_YLIM_BOTTOM
+    stack_pt = (
+        (gate_lines + note_lines) * _NOTE_LINE_PT
+        + _NOTE_GAP_PT
+        + _NOTE_PAD_PT
+        + _NOTE_CLEARANCE_PT
+    )
+    # The gate note's anchor sits _NOTE_Y of the panel height above the
+    # bottom, and that height grows with the limit itself.
+    top = _N_ROW_SLOTS - _A_YLIM_TOP_GAP
+    bottom = -(_NOTE_Y * top * pt_per_unit + stack_pt) / (
+        (1.0 - _NOTE_Y) * pt_per_unit
+    )
+    return min(_A_YLIM_BOTTOM, bottom)
+
+
 def _draw_a_panel(
-    ax: plt.Axes, t: _ATest, m: _AModel, *, tag: str, show_labels: bool
+    ax: plt.Axes,
+    t: _ATest,
+    m: _AModel,
+    *,
+    tag: str,
+    show_labels: bool,
+    ylim_bottom: float = _A_YLIM_BOTTOM,
+    degradation_failures: Sequence[str] = (),
 ) -> None:
     """Draws one FS1 panel: observed effect, random benchmarks, controls.
 
     Each plotted mark carries a ``gid`` naming the stored value it shows.
+    Only the rows stored for the test are drawn (see ``_panel_rows``).
 
     Args:
         ax: Target axes.
@@ -636,19 +807,23 @@ def _draw_a_panel(
         m: Parsed model the test belongs to, for the degradation-gate note.
         tag: Panel letter.
         show_labels: Whether to draw the row labels on the y axis.
+        ylim_bottom: Lower y limit, shared by the panels of one model row.
+        degradation_failures: Failed degradation criteria of the tested
+            condition; when any are given, a note stacked above the gate
+            note reports them.
 
     Raises:
         ValueError: If a control condition has no FS1 row.
     """
-    n_rows = len(_ROW_LABELS)
-    ypos = {label: n_rows - 1 - i for i, label in enumerate(_ROW_LABELS)}
+    rows = _panel_rows(t)
+    ypos = {label: _N_ROW_SLOTS - 1 - i for i, label in enumerate(rows)}
     title = _A_TITLES[t.test]
     if t.k is not None:
         title = f"{title} (k = {_fmt_k(t.k)})"
     figures._set_panel_title(ax, tag, title)
-    ax.set_ylim(-2.6, n_rows - 0.3)
-    ax.set_yticks([ypos[label] for label in _ROW_LABELS])
-    ax.set_yticklabels(_ROW_LABELS if show_labels else [])
+    ax.set_ylim(ylim_bottom, _N_ROW_SLOTS - _A_YLIM_TOP_GAP)
+    ax.set_yticks([ypos[label] for label in rows])
+    ax.set_yticklabels(rows if show_labels else [])
     ax.tick_params(axis="y", length=0)
     figures._add_subtle_grid(ax, axis="x")
     if t.status != "tested":
@@ -665,7 +840,7 @@ def _draw_a_panel(
         return
 
     ax.axvline(0.0, color=figures._REF_COLOR, linewidth=0.6, linestyle="--")
-    y_obs = ypos["fear direction"]
+    y_obs = ypos[_OBS_ROW]
     observed = ax.errorbar(
         [t.mean],
         [y_obs],
@@ -682,8 +857,8 @@ def _draw_a_panel(
     xs = [t.mean, t.ci95_lo, t.ci95_hi, 0.0]
     for b in t.benches:
         gid = f"random_{b.kind}"
+        y = ypos[_BENCH_ROWS[b.kind]]
         if b.kind == "kl_matched":
-            y = ypos["random, KL-matched"]
             _mark(
                 ax,
                 b.stats["max"],
@@ -705,7 +880,6 @@ def _draw_a_panel(
                 color=_BENCH_COLOR,
             )
         else:
-            y = ypos["random, norm- or\nvariance-matched"]
             _mark(
                 ax,
                 b.stats["max"],
@@ -749,8 +923,6 @@ def _draw_a_panel(
         xs.extend(b.stats.values())
     for name, value in t.controls:
         row = _control_row(name)
-        if row not in ypos:
-            raise ValueError(f"Unexpected control direction {name!r}.")
         emotion = row.split()[0]
         orth = row.endswith("orth")
         _mark(
@@ -770,21 +942,33 @@ def _draw_a_panel(
     ax.set_xlim(lo - pad, hi + pad)
     ax.set_xlabel(_A_XLABELS[t.test], fontsize=6.3, labelpad=2.0)
 
-    lines = t.gate_notes
-    if m.gate_failing:
-        lines.append("comprehension gate not measurable")
-    ax.text(
+    gate_note = ax.text(
         0.98,
-        0.03,
-        "\n".join(lines),
+        _NOTE_Y,
+        "\n".join(_gate_lines(t, m)),
         transform=ax.transAxes,
         ha="right",
         va="bottom",
-        fontsize=5.4,
+        fontsize=_NOTE_SIZE,
         color=figures._INK,
         bbox=figures._PANEL_NOTE_BBOX,
         zorder=6,
     )
+    note_lines = _degradation_note_lines(degradation_failures)
+    if note_lines:
+        ax.annotate(
+            "\n".join(note_lines),
+            xy=(1.0, 1.0),
+            xycoords=gate_note,
+            xytext=(0.0, _NOTE_GAP_PT),
+            textcoords="offset points",
+            ha="right",
+            va="bottom",
+            fontsize=_NOTE_SIZE,
+            color=figures._INK,
+            bbox=figures._PANEL_NOTE_BBOX,
+            zorder=6,
+        )
 
 
 def _fs1_legend_handles() -> list[Any]:
@@ -865,12 +1049,17 @@ def _fs1_legend_handles() -> list[Any]:
 
 
 def _plot_fs1(
-    models: Sequence[_AModel], out_dir: pathlib.Path, *, png_preview: bool
+    models: Sequence[_AModel],
+    failures: Mapping[str, Mapping[str, list[str]]],
+    out_dir: pathlib.Path,
+    *,
+    png_preview: bool,
 ) -> pathlib.Path:
     """Draws FS1 and writes its PDF and CSV.
 
     Args:
         models: Parsed Pillar A models in row order.
+        failures: Failed degradation criteria by model, then test name.
         out_dir: Output directory.
         png_preview: Whether to also write a PNG preview.
 
@@ -879,7 +1068,36 @@ def _plot_fs1(
     """
     figures._apply_pub_style()
     n = len(models)
-    height_mm = 26.0 + 70.0 * n
+    pt_per_mm = 72.0 * figures._MM_TO_IN
+    # Every row keeps the row spacing of the default layout; a row whose
+    # notes need a lower y limit makes its panels, and the figure, taller.
+    default_mm = 26.0 + _FS1_ROW_MM * n
+    panel_mm = (default_mm - _FS1_TOP_MM - _FS1_BOTTOM_MM) / (
+        n + _FS1_HSPACE * (n - 1)
+    )
+    top_unit = _N_ROW_SLOTS - _A_YLIM_TOP_GAP
+    pt_per_unit = panel_mm * pt_per_mm / (top_unit - _A_YLIM_BOTTOM)
+    # One lower limit per model row keeps its rows aligned across panels.
+    ylim_bottoms = [
+        min(
+            _a_ylim_bottom(
+                len(_gate_lines(m.tests[test], m)),
+                len(_degradation_note_lines(failures[m.model].get(test, ()))),
+                pt_per_unit,
+            )
+            for test in _A_TESTS
+        )
+        for m in models
+    ]
+    panel_heights = [
+        (top_unit - b) * pt_per_unit / pt_per_mm for b in ylim_bottoms
+    ]
+    height_mm = (
+        _FS1_TOP_MM
+        + _FS1_BOTTOM_MM
+        + sum(panel_heights)
+        + _FS1_HSPACE * (n - 1) * sum(panel_heights) / n
+    )
     fig, axes = plt.subplots(
         n,
         len(_A_TESTS),
@@ -888,16 +1106,30 @@ def _plot_fs1(
             height_mm * figures._MM_TO_IN,
         ),
         squeeze=False,
+        gridspec_kw={"height_ratios": panel_heights},
     )
-    bottom = 22.0 / height_mm
     fig.subplots_adjust(
-        left=0.135,
-        right=0.985,
-        top=1.0 - 11.0 / height_mm,
-        bottom=bottom,
-        wspace=0.12,
-        hspace=0.62,
+        left=_FS1_LEFT,
+        right=_FS1_RIGHT,
+        top=1.0 - _FS1_TOP_MM / height_mm,
+        bottom=_FS1_BOTTOM_MM / height_mm,
+        wspace=_FS1_WSPACE,
+        hspace=_FS1_HSPACE,
     )
+    # A panel labels its rows when they differ from its left neighbour's;
+    # otherwise it shares that neighbour's labels.
+    rows = [[_panel_rows(m.tests[test]) for test in _A_TESTS] for m in models]
+    show_labels = [
+        [bool(r[j]) and (j == 0 or r[j] != r[j - 1]) for j in range(len(r))]
+        for r in rows
+    ]
+    spans = _fs1_column_spans(
+        [any(s[j] for s in show_labels) for j in range(len(_A_TESTS))]
+    )
+    for i in range(n):
+        for j, (left, width) in enumerate(spans):
+            pos = axes[i][j].get_position()
+            axes[i][j].set_position([left, pos.y0, width, pos.height])
     tags = "abcdefghijklmnopqrstuvwxyz"
     for i, m in enumerate(models):
         for j, test in enumerate(_A_TESTS):
@@ -906,7 +1138,9 @@ def _plot_fs1(
                 m.tests[test],
                 m,
                 tag=tags[i * len(_A_TESTS) + j],
-                show_labels=j == 0,
+                show_labels=show_labels[i][j],
+                ylim_bottom=ylim_bottoms[i],
+                degradation_failures=failures[m.model].get(test, ()),
             )
         top = axes[i][0].get_position().y1
         fig.text(
@@ -919,6 +1153,15 @@ def _plot_fs1(
             ha="left",
             va="bottom",
         )
+    fig.text(
+        _FS1_RIGHT,
+        axes[0][0].get_position().y1 + 7.0 / height_mm,
+        f'Readout: forced choice after each item, "{_READOUT_QUESTION}"',
+        fontsize=6.6,
+        color=figures._INK,
+        ha="right",
+        va="bottom",
+    )
     fig.legend(
         handles=_fs1_legend_handles(),
         loc="lower center",
@@ -998,12 +1241,12 @@ def _plot_fs2(
         sharex=True,
     )
     fig.subplots_adjust(
-        left=0.16, right=0.98, top=0.86, bottom=0.27, wspace=0.55
+        left=0.19, right=0.98, top=0.86, bottom=0.27, wspace=0.65
     )
     n_hyp = len(_HYPOTHESES)
     for j, m in enumerate(models):
         ax = axes[0][j]
-        figures._set_panel_title(ax, "abcdefgh"[j], _display_name(m.model))
+        figures._set_panel_title(ax, "abcdefgh"[j], m.model)
         for i, h in enumerate(m.hypotheses):
             y = n_hyp - 1 - i
             left = 0.0
@@ -1032,27 +1275,35 @@ def _plot_fs2(
                     color="white" if dark else figures._INK,
                 )
                 left += count
+            # A white box hides the gridlines behind the text.
             ax.text(
-                0.0,
+                _FS2_TEXT_X,
                 y + 0.3,
                 _count_text(h, m.total_rows),
                 ha="left",
                 va="bottom",
                 fontsize=5.8,
                 color=figures._INK,
+                bbox={"facecolor": "white", "edgecolor": "none", "pad": 0.6},
+                zorder=3,
             )
         ax.set_yticks(range(n_hyp))
         ax.set_yticklabels(
             [
-                f"{h.hypothesis}\nall decisive: "
+                f"{h.hypothesis} ({_HYPOTHESIS_NAMES[h.hypothesis]})\n"
+                "all decisive matched: "
                 + ("yes" if h.all_decisive_matched else "no")
                 for h in reversed(m.hypotheses)
             ]
         )
         ax.tick_params(axis="y", length=0)
         ax.set_ylim(-0.5, n_hyp - 0.1)
-        ax.set_xlim(0.0, max(mm.total_rows for mm in models))
-        ax.set_xlabel(f"Dissociation rows ({m.readout} readout)")
+        max_rows = max(mm.total_rows for mm in models)
+        ax.set_xlim(0.0, max_rows * (1.0 + _FS2_X_MARGIN))
+        ax.set_xlabel(
+            f"Dissociation rows ({m.readout} readout)\n"
+            "decisive = matched or contradicted"
+        )
         figures._add_subtle_grid(ax, axis="x")
     handles = [
         mpatches.Patch(
@@ -1095,20 +1346,19 @@ def _bench_counts(m: _AModel, kind: str) -> str:
     return " and ".join(str(s) for s in sizes) if sizes else "none"
 
 
-def _degradation_sentence(
-    arm: str, condition: str, result: DegradationResult, threshold: float
-) -> str:
-    """Describes a failed degradation check from the stored flags.
+def _degradation_details(
+    result: DegradationResult, threshold: float
+) -> list[str]:
+    """Names each failed criterion of a degradation check from stored flags.
 
     Args:
-        arm: Test arm that uses the condition, such as ``A2-``.
-        condition: Condition name, such as ``fear_k-4``.
         result: Stored degradation result of the condition.
         threshold: Highest degenerate rate the check allows: the baseline
             rate plus the allowed increase.
 
     Returns:
-        A sentence naming each failed criterion with its stored value.
+        One phrase per failed criterion with its stored value, or
+        ``passed = false`` when no single criterion is recorded as failed.
     """
     details = []
     if not result.degenerate_ok:
@@ -1123,26 +1373,60 @@ def _degradation_sentence(
         details.append("empty_ok = false")
     if not details:
         details.append("passed = false")
-    return (
-        f"{arm} ({condition}) fails the degradation check on test frames "
-        f"({'; '.join(details)})"
-    )
+    return details
 
 
-def _fs1_model_sentence(
+def _degradation_failures(
     m: _AModel, degradation: Mapping[str, DegradationResult]
-) -> str:
-    """Describes one FS1 row from the stored values.
+) -> dict[str, list[str]]:
+    """Finds the tested conditions of one model that fail degradation.
 
     Args:
         m: Parsed Pillar A model.
         degradation: Stored degradation results of the model, by condition.
 
     Returns:
-        One caption sentence for the model's row.
+        Test name, such as ``A2-``, to the failed criteria of its condition,
+        in test order. Tests whose condition passed are left out.
 
     Raises:
-        ValueError: If a tested condition has no stored degradation result.
+        ValueError: If a tested condition has no stored degradation result,
+            or a condition fails while the baseline has no stored result.
+    """
+    failed = []
+    for t in m.tests.values():
+        if t.status != "tested":
+            continue
+        if t.condition not in degradation:
+            raise ValueError(
+                f"{m.model}: no degradation result for condition "
+                f"{t.condition!r}."
+            )
+        if not degradation[t.condition].passed:
+            failed.append(t)
+    if not failed:
+        return {}
+    if "baseline" not in degradation:
+        raise ValueError(
+            f"{m.model}: no degradation result for the baseline "
+            "condition, needed for the degenerate-rate threshold."
+        )
+    threshold = degradation["baseline"].degenerate_rate + _DEGENERATE_ALLOWANCE
+    return {
+        t.test: _degradation_details(degradation[t.condition], threshold)
+        for t in failed
+    }
+
+
+def _fs1_model_sentence(m: _AModel, failures: Mapping[str, list[str]]) -> str:
+    """Describes one FS1 row from the stored values.
+
+    Args:
+        m: Parsed Pillar A model.
+        failures: Failed degradation criteria of the model, by test name.
+
+    Returns:
+        One caption sentence for the model's row.
     """
     parts = [f"N = {m.n_test_frames} test frames"]
     ks = [
@@ -1168,32 +1452,11 @@ def _fs1_model_sentence(
             f"{_flag(m.gate_measurable)}, kmax_gate_measurable = "
             f"{_flag(m.kmax_gate_measurable)})"
         )
-    failed = []
-    for t in m.tests.values():
-        if t.status != "tested":
-            continue
-        if t.condition not in degradation:
-            raise ValueError(
-                f"{m.model}: no degradation result for condition "
-                f"{t.condition!r}."
-            )
-        if not degradation[t.condition].passed:
-            failed.append(t)
-    if failed:
-        if "baseline" not in degradation:
-            raise ValueError(
-                f"{m.model}: no degradation result for the baseline "
-                "condition, needed for the degenerate-rate threshold."
-            )
-        threshold = (
-            degradation["baseline"].degenerate_rate + _DEGENERATE_ALLOWANCE
-        )
-        parts.extend(
-            _degradation_sentence(
-                t.test, t.condition, degradation[t.condition], threshold
-            )
-            for t in failed
-        )
+    parts.extend(
+        f"{test} ({m.tests[test].condition}) fails the degradation check on "
+        f"test frames ({'; '.join(details)})"
+        for test, details in failures.items()
+    )
     a1 = m.tests["A1"]
     if a1.status == "tested":
         verb = "exceeded" if a1.bench_passed else "did not exceed"
@@ -1218,20 +1481,20 @@ def _fs2_model_sentence(m: _BModel) -> str:
         f"all_decisive_matched = {str(h.all_decisive_matched).lower()}"
         for h in m.hypotheses
     ]
-    return f"{_display_name(m.model)}: " + "; ".join(parts) + "."
+    return f"{m.model}: " + "; ".join(parts) + "."
 
 
 def _captions_text(
     a_models: Sequence[_AModel],
     b_models: Sequence[_BModel],
-    degradation: Mapping[str, Mapping[str, DegradationResult]],
+    failures: Mapping[str, Mapping[str, list[str]]],
 ) -> str:
     """Builds the factual captions for FS1 and FS2.
 
     Args:
         a_models: Parsed Pillar A models in FS1 row order.
         b_models: Parsed Pillar B models in FS2 panel order.
-        degradation: Stored degradation results by model, then condition.
+        failures: Failed degradation criteria by model, then test name.
 
     Returns:
         The Markdown captions file content.
@@ -1251,7 +1514,9 @@ def _captions_text(
         "plotted value = drop in Object log-odds in the S-D cell (unsteered "
         "minus steered); A1 ablate, plotted value = drop in the cell "
         "interaction (SD - SP) - (OD - OP) in Object log-odds (unablated "
-        "minus ablated). Each direction's effect is a mean over the test "
+        f"minus ablated). Object log-odds = {_READOUT}, the forced-choice "
+        f'answer to "{_READOUT_QUESTION}" after each item. '
+        "Each direction's effect is a mean over the test "
         "frames, in the units stored in the analysis file; the random rows "
         "summarize those per-direction means across the random directions. "
         "Filled blue circle with bar: observed fear-direction mean with its "
@@ -1260,12 +1525,14 @@ def _captions_text(
         "norm-matched random directions for A2+ and A2-, and of the "
         "variance-matched random ablations for A1; the per-direction values "
         "are not stored in the analysis files, so only these summaries are "
-        "drawn. KL row: median (gray tick) and maximum (open vermilion "
-        "diamond) of the KL-matched random directions. Labelled rows: mean "
-        "effect of each emotion control direction (anger square, sadness "
-        "triangle, valence pentagon) at the same intervention, filled for "
-        "the raw direction and open for the direction orthogonalized to "
-        'w_fear. Dashed line: zero. Panel notes: "vs random (Holm + '
+        "drawn. KL row (A2+ and A2- only): median (gray tick) and maximum "
+        "(open vermilion diamond) of the KL-matched random directions. "
+        "Labelled rows: mean effect of each emotion control direction (anger "
+        "square, sadness triangle, valence pentagon) at the same "
+        "intervention, filled for the raw direction and, in A2+ and A2- "
+        "only, open for the direction orthogonalized to w_fear. Each panel "
+        "draws only the rows stored for its test. Dashed line: zero. Panel "
+        'notes: "vs random (Holm + '
         'benchmark)" is passed only when the Holm-adjusted sign-flip test '
         "and the pre-specified random benchmark both passed "
         "(passed_vs_random); for A2+ and A2- the benchmark requires the "
@@ -1280,10 +1547,14 @@ def _captions_text(
         'passed (passed_vs_controls); "comprehension gate not measurable" '
         "marks a model whose comprehension gate (criterion d of the "
         "degradation gate) is not measurable, so criterion (d) is not "
-        "applied. "
-        + " ".join(
-            _fs1_model_sentence(m, degradation[m.model]) for m in a_models
-        )
+        'applied; "degradation check failed on test frames" marks a tested '
+        "condition whose stored degradation check on the test frames "
+        "failed, with its degenerate rate, count and threshold. Only the "
+        "tested fear-direction conditions carry this note; emotion control "
+        "and random conditions whose own degradation check fails are drawn "
+        "without one (they are reported in the Stage 1 results and do not "
+        "govern the reading). "
+        + " ".join(_fs1_model_sentence(m, failures[m.model]) for m in a_models)
     )
     fs2 = (
         f"- **FS2 ({FS2_STEM}.pdf, 140 mm):** Pillar B dissociation rows for "
@@ -1341,14 +1612,15 @@ def generate_stage1_figures(
         )
     a_models = [_parse_a_model(k, pathlib.Path(p)) for k, p in pillar_a.items()]
     b_models = [_parse_b_model(k, pathlib.Path(p)) for k, p in pillar_b.items()]
-    degradation = {
-        m.model: read_degradation(stage1_dir, m.model) for m in a_models
+    failures = {
+        m.model: _degradation_failures(m, read_degradation(stage1_dir, m.model))
+        for m in a_models
     }
     # Build the captions before writing anything, so bad inputs leave no
     # partial output set.
-    captions_text = _captions_text(a_models, b_models, degradation)
+    captions_text = _captions_text(a_models, b_models, failures)
     out_dir.mkdir(parents=True, exist_ok=True)
-    fs1 = _plot_fs1(a_models, out_dir, png_preview=png_preview)
+    fs1 = _plot_fs1(a_models, failures, out_dir, png_preview=png_preview)
     fs2 = _plot_fs2(b_models, out_dir, png_preview=png_preview)
     captions = out_dir / CAPTIONS_NAME
     captions.write_text(captions_text, encoding="utf-8")

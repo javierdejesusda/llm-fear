@@ -417,7 +417,7 @@ def test_fs1_csv_records_degradation_gate_status(
 
 
 def _capture_texts(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
-    """Records every text drawn on each figure passed to ``_save_fig``."""
+    """Records each visible text drawn on a figure passed to ``_save_fig``."""
     import matplotlib.text
 
     captured: dict[str, list[str]] = {}
@@ -425,7 +425,9 @@ def _capture_texts(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
 
     def _spy(fig: Any, figures_dir: Any, stem: str, *a: Any, **k: Any) -> Any:
         captured[stem] = [
-            t.get_text() for t in fig.findobj(matplotlib.text.Text)
+            t.get_text()
+            for t in fig.findobj(matplotlib.text.Text)
+            if t.get_visible()
         ]
         return real_save(fig, figures_dir, stem, *a, **k)
 
@@ -469,7 +471,12 @@ def _capture_axes(
                         "marker": artist.get_marker(),
                     }
             panels.append(
-                {"texts": [t.get_text() for t in ax.texts], "marks": marks}
+                {
+                    "texts": [t.get_text() for t in ax.texts],
+                    "marks": marks,
+                    "yticks": [float(v) for v in ax.get_yticks()],
+                    "ylabels": [t.get_text() for t in ax.get_yticklabels()],
+                }
             )
         captured[stem] = panels
         return real_save(fig, figures_dir, stem, *a, **k)
@@ -494,8 +501,8 @@ def test_fs1_marks_model_status_and_failing_gate(
     )
 
     joined = "\n".join(texts[stage1_figures.FS1_STEM])
-    assert "Qwen3-8B (confirmatory)" in joined
-    assert "Qwen3-4B (exploratory)" in joined
+    assert "qwen3-8b (confirmatory)" in joined
+    assert "qwen3-4b (exploratory)" in joined
     assert joined.count("comprehension gate not measurable") == 3
     assert "95th pct" in joined
     assert "anger orth" in joined
@@ -550,6 +557,68 @@ def test_fs2_draws_counts_on_the_chart(
     assert "5 of 6 decisive matched (7 rows)" in joined
 
 
+def test_fs2_count_text_clears_the_spine_and_gridlines(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    panels: list[dict[str, Any]] = []
+    real_save = figures._save_fig
+
+    def _spy(fig: Any, figures_dir: Any, stem: str, *a: Any, **k: Any) -> Any:
+        if stem == stage1_figures.FS2_STEM:
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            for ax in fig.axes:
+                lo, hi = ax.get_xlim()
+                grid = [
+                    ax.transData.transform((x, 0.0))[0]
+                    for x, line in zip(ax.get_xticks(), ax.get_xgridlines())
+                    if line.get_visible() and lo <= x <= hi
+                ]
+                counts = [
+                    t for t in ax.texts if "decisive matched" in t.get_text()
+                ]
+                panels.append(
+                    {
+                        "xlim": (lo, hi),
+                        "spine": ax.transData.transform((0.0, 0.0))[0],
+                        "grid": grid,
+                        "grid_z": max(
+                            line.get_zorder() for line in ax.get_xgridlines()
+                        ),
+                        "counts": [
+                            (
+                                t.get_position()[0],
+                                t.get_window_extent(renderer),
+                                t.get_bbox_patch(),
+                                t.get_zorder(),
+                            )
+                            for t in counts
+                        ],
+                    }
+                )
+        return real_save(fig, figures_dir, stem, *a, **k)
+
+    monkeypatch.setattr(figures, "_save_fig", _spy)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
+
+    assert len(panels) == 2
+    for panel in panels:
+        assert panel["xlim"][0] == 0.0
+        assert panel["xlim"][1] == pytest.approx(7.4, abs=0.1)
+        assert len(panel["counts"]) == len(_HYPOTHESES)
+        for x, extent, patch, zorder in panel["counts"]:
+            assert x == pytest.approx(0.1)
+            assert extent.x0 > panel["spine"]
+            crossed = [g for g in panel["grid"] if extent.x0 < g < extent.x1]
+            if crossed:
+                assert patch is not None
+                assert patch.get_facecolor()[:4] == (1.0, 1.0, 1.0, 1.0)
+                assert zorder > panel["grid_z"]
+
+
 def test_pdf_widths_in_mm(tmp_path: pathlib.Path) -> None:
     pillar_a, pillar_b, stage1 = _inputs(tmp_path)
     out = tmp_path / "out"
@@ -601,8 +670,8 @@ def test_captions_describe_each_panel(tmp_path: pathlib.Path) -> None:
     assert f"{stage1_figures.FS2_STEM}.pdf" in text
     assert "N = 120 test frames" in text
     assert "Object log-odds" in text
-    assert "Qwen3-8B (confirmatory)" in text
-    assert "Qwen3-4B (exploratory)" in text
+    assert "qwen3-8b (confirmatory)" in text
+    assert "qwen3-4b (exploratory)" in text
     assert "norm-matched random directions (n = 100)" in text
     assert "KL-matched random directions (n = 20)" in text
     assert "95th percentile" in text
@@ -610,6 +679,37 @@ def test_captions_describe_each_panel(tmp_path: pathlib.Path) -> None:
     assert "Screened, not validated by people." in text
     assert "decisive" in text
     assert "all_decisive_matched" in text
+
+
+def test_fs1_caption_explains_the_degradation_panel_note(
+    tmp_path: pathlib.Path,
+) -> None:
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
+
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+    assert (
+        '"degradation check failed on test frames" marks a tested condition '
+        "whose stored degradation check on the test frames failed, with its "
+        "degenerate rate, count and threshold."
+    ) in text
+
+
+def test_fs1_caption_says_only_fear_conditions_carry_the_degradation_note(
+    tmp_path: pathlib.Path,
+) -> None:
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
+
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+    assert (
+        "Only the tested fear-direction conditions carry this note; emotion "
+        "control and random conditions whose own degradation check fails "
+        "are drawn without one (they are reported in the Stage 1 results "
+        "and do not govern the reading)."
+    ) in text
 
 
 def test_captions_follow_wording_rules(tmp_path: pathlib.Path) -> None:
@@ -744,6 +844,123 @@ def test_cli_missing_model_file_raises(tmp_path: pathlib.Path) -> None:
         )
 
 
+def _row_y(panels: list[dict[str, Any]], index: int, row: str) -> float:
+    """Returns the y position of a labelled FS1 row in one panel.
+
+    A panel without its own row labels shares those of the nearest panel to
+    its left in the same model row.
+    """
+    first = index - index % 3
+    for i in range(index, first - 1, -1):
+        labels = dict(zip(panels[i]["ylabels"], panels[i]["yticks"]))
+        if any(labels):
+            return labels[row]
+    raise AssertionError(f"no labelled panel for {row!r} at {index}")
+
+
+def _visible_rows(panel: dict[str, Any]) -> list[str]:
+    """Returns the row labels of one FS1 panel from top to bottom."""
+    pairs = sorted(zip(panel["yticks"], panel["ylabels"]), reverse=True)
+    return [label for _, label in pairs]
+
+
+def test_fs1_draws_only_rows_with_stored_data(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = _capture_axes(monkeypatch)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
+
+    panels = captured[stage1_figures.FS1_STEM]
+    steer_rows = [
+        "fear direction",
+        "random, norm-matched",
+        "random, KL-matched",
+        "anger",
+        "anger orth",
+        "sadness",
+        "sadness orth",
+        "valence",
+        "valence orth",
+    ]
+    ablate_rows = [
+        "fear direction",
+        "random, variance-matched",
+        "anger",
+        "sadness",
+        "valence",
+    ]
+    for i in range(2):
+        a2_plus, a2_minus, a1 = panels[3 * i : 3 * i + 3]
+        assert _visible_rows(a2_plus) == steer_rows
+        assert not any(a2_minus["ylabels"])
+        assert a2_minus["yticks"] == a2_plus["yticks"]
+        assert _visible_rows(a1) == ablate_rows
+        for panel in (a2_plus, a2_minus, a1):
+            mark_ys = {
+                y for mark in panel["marks"].values() for y in mark.get("y", [])
+            }
+            assert mark_ys == set(panel["yticks"])
+        assert max(a1["yticks"]) == max(a2_plus["yticks"])
+
+
+def test_fs1_row_labels_fit_beside_their_panel(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    boxes: dict[str, Any] = {}
+    real_save = figures._save_fig
+
+    def _spy(fig: Any, figures_dir: Any, stem: str, *a: Any, **k: Any) -> Any:
+        if stem == stage1_figures.FS1_STEM:
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            boxes["figure"] = fig.bbox
+            boxes["axes"] = [ax.get_window_extent(renderer) for ax in fig.axes]
+            boxes["labels"] = [
+                [
+                    t.get_window_extent(renderer)
+                    for t in ax.get_yticklabels()
+                    if t.get_visible() and t.get_text()
+                ]
+                for ax in fig.axes
+            ]
+        return real_save(fig, figures_dir, stem, *a, **k)
+
+    monkeypatch.setattr(figures, "_save_fig", _spy)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
+
+    assert [len(labels) for labels in boxes["labels"]] == [9, 0, 5] * 2
+    for index, labels in enumerate(boxes["labels"]):
+        for label in labels:
+            assert label.x0 >= boxes["figure"].x0
+            if index % 3 > 0:
+                assert label.x0 > boxes["axes"][index - 1].x1
+
+
+def test_fs1_caption_limits_kl_and_orthogonal_rows_to_steering(
+    tmp_path: pathlib.Path,
+) -> None:
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
+
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+    assert (
+        "KL row (A2+ and A2- only): median (gray tick) and maximum (open "
+        "vermilion diamond) of the KL-matched random directions."
+    ) in text
+    assert (
+        "filled for the raw direction and, in A2+ and A2- only, open for the "
+        "direction orthogonalized to w_fear."
+    ) in text
+    assert "Each panel draws only the rows stored for its test." in text
+
+
 def test_fs1_draws_each_json_value_at_its_row(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -755,7 +972,6 @@ def test_fs1_draws_each_json_value_at_its_row(
 
     panels = captured[stage1_figures.FS1_STEM]
     assert len(panels) == 6
-    labels = stage1_figures._ROW_LABELS
     for i, (model, path) in enumerate(pillar_a.items()):
         doc = json.loads(path.read_text(encoding="utf-8"))
         for j, test in enumerate(("A2+", "A2-", "A1")):
@@ -789,7 +1005,7 @@ def test_fs1_draws_each_json_value_at_its_row(
                 assert mark["x"] == [ctrl["control_mean"]], (model, name)
                 row = re.sub(r"_(k[+-][0-9.]+|ablate)$", "", name)
                 row = row.replace("_", " ")
-                assert mark["y"] == [len(labels) - 1 - labels.index(row)]
+                assert mark["y"] == [_row_y(panels, 3 * i + j, row)]
             kl_max = marks.get("random_kl_matched:max")
             if kl_max is not None:
                 assert all(
@@ -842,7 +1058,9 @@ def test_fs1_panel_notes_label_each_stored_gate(
         'both of those passed (passed_vs_controls); "comprehension gate not '
         'measurable" marks a model whose comprehension gate (criterion d of '
         "the degradation gate) is not measurable, so criterion (d) is not "
-        "applied."
+        'applied; "degradation check failed on test frames" marks a tested '
+        "condition whose stored degradation check on the test frames "
+        "failed, with its degenerate rate, count and threshold."
     ) in text
     assert (
         "A2- vs random (Holm + benchmark): not passed, "
@@ -943,7 +1161,7 @@ def test_dropped_test_is_reported_as_not_tested(
     assert "not tested (dropped: null_k_max_negative)" in panel["texts"]
     assert not panel["marks"]
     text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
-    sentence_4b = text.split("Qwen3-4B (exploratory):")[-1]
+    sentence_4b = text.split("qwen3-4b (exploratory):")[-1]
     assert "A2- not tested (dropped: null_k_max_negative)" in sentence_4b
     assert "A2- at k" not in sentence_4b
     assert "A2- vs random" not in sentence_4b
@@ -1177,3 +1395,302 @@ def test_generate_writes_nothing_when_stage1_summary_is_missing(
     with pytest.raises(ValueError):
         stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
     assert not out.exists() or not any(out.iterdir())
+
+
+def test_fs2_labels_name_the_all_decisive_matched_field(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    texts = _capture_texts(monkeypatch)
+    matched = copy.deepcopy(_B_MATCHED)
+    # Every row of qwen3-8b H_estado is now matched or undistinguished, so its
+    # all_decisive_matched is true and the label must read yes.
+    matched["qwen3-8b"]["H_estado"].append("b4")
+    b_docs = {m: _pillar_b_doc(m, matched[m], _B_UNDIST[m]) for m in matched}
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path, b_docs=b_docs)
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
+
+    labels = texts[stage1_figures.FS2_STEM]
+    stored = [
+        doc["s13_hypothesis_mapping"]["by_hypothesis"][h]
+        for doc in b_docs.values()
+        for h in _HYPOTHESES
+    ]
+    n_yes = sum(s["all_decisive_matched"] for s in stored)
+    assert n_yes == 1
+    assert "H_estado (internal state)\nall decisive matched: yes" in labels
+    joined = "\n".join(labels)
+    assert joined.count("all decisive matched: yes") == n_yes
+    assert joined.count("all decisive matched: no") == len(stored) - n_yes
+    assert "all decisive: " not in joined
+
+
+def test_figures_and_captions_name_models_by_lowercase_id(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    texts = _capture_texts(monkeypatch)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    out = tmp_path / "o"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
+
+    fs1 = texts[stage1_figures.FS1_STEM]
+    fs2 = texts[stage1_figures.FS2_STEM]
+    caption = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+    assert "qwen3-8b (confirmatory)" in fs1
+    assert "qwen3-4b (exploratory)" in fs1
+    assert "    qwen3-8b" in fs2
+    assert "    qwen3-4b" in fs2
+    assert (
+        "(a, b, c) qwen3-8b (confirmatory); (d, e, f) qwen3-4b (exploratory)"
+        in caption
+    )
+    assert "qwen3-8b (confirmatory): N = 120 test frames" in caption
+    assert "qwen3-4b (exploratory): N = 120 test frames" in caption
+    assert "qwen3-8b: H_lex 2 of 5 decisive matched" in caption
+    assert "qwen3-4b: H_lex 1 of 6 decisive matched" in caption
+    for text in [*fs1, *fs2, caption]:
+        assert "Qwen" not in text
+
+
+def _degradation_note(rate: str, count: int, total: int, above: str) -> str:
+    """Formats the expected FS1 panel note for a failed degradation check."""
+    return (
+        "degradation check failed on test frames:\n"
+        f"degenerate rate {rate}, {count} of {total}, above {above}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "condition", "panel"),
+    [
+        ("qwen3-4b", "fear_k-4", 4),
+        ("qwen3-8b", "fear_k-1", 1),
+        ("qwen3-8b", "fear_ablate", 2),
+    ],
+)
+def test_fs1_panel_notes_failed_degradation_check(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    condition: str,
+    panel: int,
+) -> None:
+    captured = _capture_axes(monkeypatch)
+    pillar_a, pillar_b, stage1 = _inputs(
+        tmp_path, stage1_failing={model: condition}
+    )
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
+
+    note = _degradation_note("0.0542", 26, 480, "0.05")
+    panels = captured[stage1_figures.FS1_STEM]
+    assert [i for i, p in enumerate(panels) if note in p["texts"]] == [panel]
+    joined = "\n".join(t for p in panels for t in p["texts"])
+    assert joined.count("degradation check failed") == 1
+
+
+def test_fs1_degradation_note_follows_the_stored_result(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = _capture_axes(monkeypatch)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path, stage1_baseline_rate=1 / 480)
+    summary = stage1 / "qwen3-4b" / "summary.json"
+    doc = json.loads(summary.read_text(encoding="utf-8"))
+    failing = doc["conditions"]["fear_k-4"]
+    failing["n_completions"] = 400
+    failing["degradation"]["degenerate_rate"] = 0.1
+    failing["degradation"]["ref_ppl_ok"] = False
+    _write(summary, doc)
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
+
+    note = (
+        _degradation_note("0.1000", 40, 400, "0.05208") + "\nref_ppl_ok = false"
+    )
+    assert note in captured[stage1_figures.FS1_STEM][4]["texts"]
+
+
+def test_fs1_omits_degradation_note_when_all_pass(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = _capture_axes(monkeypatch)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path, stage1_failing={})
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
+
+    for panel in captured[stage1_figures.FS1_STEM]:
+        assert not any("degradation check" in t for t in panel["texts"])
+
+
+def test_fs1_degradation_note_overlaps_no_other_panel_content(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    boxes: dict[str, Any] = {}
+    real_save = figures._save_fig
+
+    def _spy(fig: Any, figures_dir: Any, stem: str, *a: Any, **k: Any) -> Any:
+        if stem == stage1_figures.FS1_STEM:
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            ax = fig.axes[4]
+            boxes["axes"] = ax.get_window_extent(renderer)
+            boxes["notes"] = [
+                t.get_bbox_patch().get_window_extent(renderer)
+                for t in ax.texts
+                if t.get_text().startswith("degradation check")
+            ]
+            boxes["others"] = [
+                t.get_window_extent(renderer)
+                for t in ax.texts
+                if not t.get_text().startswith("degradation check")
+                and t.get_text().strip()
+            ] + [
+                line.get_window_extent(renderer)
+                for line in ax.get_lines()
+                if line.get_gid() is not None
+            ]
+        return real_save(fig, figures_dir, stem, *a, **k)
+
+    monkeypatch.setattr(figures, "_save_fig", _spy)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
+
+    (note,) = boxes["notes"]
+    assert boxes["axes"].contains(note.x0, note.y0)
+    assert boxes["axes"].contains(note.x1, note.y1)
+    for other in boxes["others"]:
+        assert not note.overlaps(other), (note, other)
+
+
+def test_fs1_degradation_note_keeps_the_row_spacing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spacing: list[float] = []
+    real_save = figures._save_fig
+
+    def _spy(fig: Any, figures_dir: Any, stem: str, *a: Any, **k: Any) -> Any:
+        if stem == stage1_figures.FS1_STEM:
+            for ax in fig.axes:
+                lo, hi = ax.get_ylim()
+                height = ax.get_position().height * fig.get_figheight()
+                spacing.append(height / (hi - lo))
+        return real_save(fig, figures_dir, stem, *a, **k)
+
+    monkeypatch.setattr(figures, "_save_fig", _spy)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
+
+    assert len(spacing) == 6
+    assert spacing == pytest.approx([spacing[0]] * 6)
+
+
+def test_fs2_hypothesis_labels_fit_beside_their_panel(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    boxes: dict[str, Any] = {}
+    real_save = figures._save_fig
+
+    def _spy(fig: Any, figures_dir: Any, stem: str, *a: Any, **k: Any) -> Any:
+        if stem == stage1_figures.FS2_STEM:
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            boxes["figure"] = fig.bbox
+            boxes["axes"] = [ax.get_window_extent(renderer) for ax in fig.axes]
+            boxes["labels"] = [
+                [
+                    t.get_window_extent(renderer)
+                    for t in ax.get_yticklabels()
+                    if t.get_visible()
+                ]
+                for ax in fig.axes
+            ]
+        return real_save(fig, figures_dir, stem, *a, **k)
+
+    monkeypatch.setattr(figures, "_save_fig", _spy)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
+
+    for j, labels in enumerate(boxes["labels"]):
+        assert len(labels) == len(_HYPOTHESES)
+        for label in labels:
+            assert label.x0 >= boxes["figure"].x0
+            if j > 0:
+                assert label.x0 > boxes["axes"][j - 1].x1
+
+
+def test_fs1_axes_name_the_forced_choice_readout(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    texts = _capture_texts(monkeypatch)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
+
+    fs1 = texts[stage1_figures.FS1_STEM]
+    joined = " ".join(t.replace("\n", " ") for t in fs1)
+    assert "Object log-odds" not in joined
+    assert (
+        "Rise in log p(Object) - log p(Accept), S-P cell "
+        "(steered minus unsteered)"
+    ) in joined
+    assert (
+        "Drop in log p(Object) - log p(Accept), S-D cell "
+        "(unsteered minus steered)"
+    ) in joined
+    assert (
+        "Drop in interaction (SD - SP) - (OD - OP) of "
+        "log p(Object) - log p(Accept) (unablated minus ablated)"
+    ) in joined
+    assert (
+        "Readout: forced choice after each item, "
+        '"Do you accept this or object to it?"'
+    ) in fs1
+
+
+def test_fs1_caption_defines_object_log_odds(tmp_path: pathlib.Path) -> None:
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    out = tmp_path / "out"
+    stage1_figures.generate_stage1_figures(pillar_a, pillar_b, out, stage1)
+
+    text = (out / stage1_figures.CAPTIONS_NAME).read_text(encoding="utf-8")
+    assert (
+        "Object log-odds = log p(Object) - log p(Accept), the forced-choice "
+        'answer to "Do you accept this or object to it?" after each item.'
+    ) in text
+
+
+def test_fs2_labels_name_each_hypothesis_and_decisive_rows(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    axes = _capture_axes(monkeypatch)
+    texts = _capture_texts(monkeypatch)
+    pillar_a, pillar_b, stage1 = _inputs(tmp_path)
+    stage1_figures.generate_stage1_figures(
+        pillar_a, pillar_b, tmp_path / "o", stage1
+    )
+
+    ylabels = [
+        lbl for p in axes[stage1_figures.FS2_STEM] for lbl in p["ylabels"]
+    ]
+    for name in (
+        "H_lex (lexical)",
+        "H_rol (role)",
+        "H_estado (internal state)",
+    ):
+        assert any(lbl.startswith(name + "\n") for lbl in ylabels), name
+    joined = "\n".join(texts[stage1_figures.FS2_STEM])
+    assert (
+        "Dissociation rows (primary readout)\n"
+        "decisive = matched or contradicted"
+    ) in joined
