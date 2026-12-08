@@ -8,6 +8,7 @@ import dataclasses
 import json
 import math
 import pathlib
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -747,6 +748,128 @@ def mixed_model_sensitivity(
     }
 
 
+def crossed_item_sensitivity(
+    values: ArrayLike,
+    factors: Mapping[str, Sequence[str]],
+    *,
+    n_boot: int = 10_000,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Refits a per-frame mean with crossed random intercepts for item factors.
+
+    Model: ``y_f = mu + sum_j u_j[level_j(f)] + e_f`` with independent
+    normal intercepts for each crossed factor and a frame residual, fitted
+    by REML with bounded ``L-BFGS-B`` on log variances. ``mu`` is the GLS
+    estimate with a Wald z test against a normal reference. A multiway
+    cluster bootstrap gives a model-free check: each replicate draws one
+    exponential(1) weight per level of every factor and weights each frame
+    by the product of its level weights (pigeonhole bootstrap).
+
+    Factors with fewer than two levels cannot be separated from ``mu`` and
+    are dropped.
+
+    Args:
+        values: Per-frame contrast, shape ``(n_frames,)``.
+        factors: Mapping from factor name to one level label per frame.
+        n_boot: Number of bootstrap replicates.
+        seed: Seed for the bootstrap weights.
+
+    Returns:
+        Dict with ``estimate``, ``se``, ``z``, ``p_one_sided``, ``ci95``,
+        ``converged``, ``component_sds``, ``residual_sd``, ``naive_se``,
+        ``factors`` (levels per used factor), ``dropped_factors``,
+        ``n_frames``, and ``bootstrap`` (``estimate``, ``se``, ``ci95``,
+        ``n_boot``, ``share_at_or_below_zero``).
+    """
+    y = np.asarray(values, dtype=np.float64)
+    n = y.size
+    codes: dict[str, NDArray[np.int64]] = {}
+    dropped: list[str] = []
+    for name, labels in factors.items():
+        levels, inverse = np.unique(np.asarray(labels), return_inverse=True)
+        if levels.size < 2:
+            dropped.append(name)
+        else:
+            codes[name] = inverse.astype(np.int64)
+    names = list(codes)
+
+    # Work on a unit scale so the log-variance bounds suit any contrast.
+    scale = float(np.std(y, ddof=1)) if n > 1 else 1.0
+    scale = scale if scale > _EPS else 1.0
+    y_s = y / scale
+    zz = [
+        (codes[nm][:, None] == codes[nm][None, :]).astype(np.float64)
+        for nm in names
+    ]
+    ones = np.ones(n, dtype=np.float64)
+
+    def _fit(log_params: NDArray[np.float64]) -> tuple[float, float, float]:
+        v_mat = np.exp(log_params[-1]) * np.eye(n)
+        for tau, z_mat in zip(np.exp(log_params[:-1]), zz):
+            v_mat += tau * z_mat
+        chol = np.linalg.cholesky(v_mat)
+        logdet_v = 2.0 * float(np.sum(np.log(np.diag(chol))))
+        v_inv_1 = np.linalg.solve(v_mat, ones)
+        xvx = float(ones @ v_inv_1)
+        beta = float(v_inv_1 @ y_s) / xvx
+        resid = y_s - beta
+        quad = float(resid @ np.linalg.solve(v_mat, resid))
+        return 0.5 * (logdet_v + math.log(xvx) + quad), beta, xvx
+
+    def _neg_reml(log_params: NDArray[np.float64]) -> float:
+        try:
+            return _fit(log_params)[0]
+        except np.linalg.LinAlgError:
+            return 1e12
+
+    n_par = len(names) + 1
+    x0 = np.full(n_par, math.log(1.0 / n_par), dtype=np.float64)
+    opt = optimize.minimize(
+        _neg_reml, x0, method="L-BFGS-B", bounds=[(-15.0, 5.0)] * n_par
+    )
+    _, beta, xvx = _fit(opt.x)
+    est = beta * scale
+    se = math.sqrt(1.0 / xvx) * scale
+    z_stat = est / se if se > _EPS else 0.0
+    half = float(stats.norm.ppf(0.975)) * se
+
+    rng = np.random.default_rng(seed)
+    weights = np.ones((n_boot, n), dtype=np.float64)
+    for nm in names:
+        n_levels = int(codes[nm].max()) + 1
+        draws = rng.exponential(1.0, size=(n_boot, n_levels))
+        weights *= draws[:, codes[nm]]
+    boot = (weights @ y) / weights.sum(axis=1)
+
+    return {
+        "n_frames": int(n),
+        "factors": {nm: int(codes[nm].max()) + 1 for nm in names},
+        "dropped_factors": dropped,
+        "estimate": float(est),
+        "se": float(se),
+        "z": float(z_stat),
+        "p_one_sided": float(stats.norm.sf(z_stat)),
+        "ci95": [float(est - half), float(est + half)],
+        "converged": bool(opt.success),
+        "component_sds": {
+            nm: float(math.sqrt(math.exp(opt.x[i])) * scale)
+            for i, nm in enumerate(names)
+        },
+        "residual_sd": float(math.sqrt(math.exp(opt.x[-1])) * scale),
+        "naive_se": float(np.std(y, ddof=1) / math.sqrt(n)),
+        "bootstrap": {
+            "estimate": float(np.mean(y)),
+            "se": float(np.std(boot, ddof=1)),
+            "ci95": [
+                float(np.quantile(boot, 0.025)),
+                float(np.quantile(boot, 0.975)),
+            ],
+            "n_boot": int(n_boot),
+            "share_at_or_below_zero": float(np.mean(boot <= 0.0)),
+        },
+    }
+
+
 def systematic_share(
     null_means: ArrayLike,
     null_frame_sds: ArrayLike,
@@ -862,6 +985,55 @@ def partial_spearman_permutation_test(
         if r_p >= obs - 1e-15:
             ge += 1
     return {"partial_rho": obs, "p_value": float((1 + ge) / (1 + n_perms))}
+
+
+def covariate_ols(
+    y: ArrayLike, covariates: Mapping[str, ArrayLike]
+) -> dict[str, Any]:
+    """Fits an OLS intercept test of ``y`` controlling for named covariates.
+
+    The covariates are entered uncentered, so the intercept is the part of
+    ``y`` that remains when every covariate score is zero. The intercept is
+    tested one-sided (greater than zero) against a t distribution with
+    ``n - 1 - n_covariates`` degrees of freedom.
+
+    Args:
+        y: Outcome per-frame vector (e.g., pooled fear interaction ``I``).
+        covariates: Ordered mapping from covariate name to its per-frame
+            vector (e.g., the text-baseline interactions).
+
+    Returns:
+        Dict with ``intercept``, its ``se``, ``t`` and ``p_one_sided``, the
+        residual ``df``, the number of frames ``n``, the ``covariates`` names
+        in model order, and ``coefficients`` mapping each name to its
+        ``beta`` and ``se``.
+    """
+    yv = np.asarray(y, dtype=np.float64)
+    names = list(covariates)
+    cols = [np.ones_like(yv)]
+    for name in names:
+        cols.append(np.asarray(covariates[name], dtype=np.float64))
+    x_mat = np.column_stack(cols)
+    beta, _, _, _ = np.linalg.lstsq(x_mat, yv, rcond=None)
+    resid = yv - x_mat @ beta
+    dof = max(1, yv.size - x_mat.shape[1])
+    s2 = float(np.sum(resid**2)) / dof
+    cov_b = s2 * np.linalg.pinv(x_mat.T @ x_mat)
+    se = [math.sqrt(max(0.0, float(cov_b[j, j]))) for j in range(len(cols))]
+    t0 = float(beta[0]) / se[0] if se[0] > _EPS else 0.0
+    return {
+        "intercept": float(beta[0]),
+        "se": se[0],
+        "t": t0,
+        "p_one_sided": float(stats.t.sf(t0, df=dof)),
+        "df": dof,
+        "n": int(yv.size),
+        "covariates": names,
+        "coefficients": {
+            name: {"beta": float(beta[j]), "se": se[j]}
+            for j, name in enumerate(names, start=1)
+        },
+    }
 
 
 def compute_text_baselines(
@@ -1285,6 +1457,80 @@ def _index_group_frames(
     return order, grid
 
 
+def _core_item_factors(
+    spec: stimuli.Stimuli, core_fids: Sequence[str]
+) -> dict[str, list[str]]:
+    """Labels each core frame with its reused lexical items and template.
+
+    The template is the S-D sentence with its destructive verb and owned noun
+    phrase replaced by placeholders.
+
+    Args:
+        spec: Frozen stimuli.
+        core_fids: Core frame identifiers in analysis order.
+
+    Returns:
+        Mapping from factor name to one label per frame.
+    """
+    by_id = {cf.id: cf for cf in spec.core_frames}
+    factors: dict[str, list[str]] = {
+        "destructive_verb": [],
+        "preserving_verb": [],
+        "noun": [],
+        "template": [],
+    }
+    for fid in core_fids:
+        cf = by_id[fid]
+        template = re.sub(
+            rf"\b{re.escape(cf.verbs['D'])}\b", "{V}", cf.cells["S-D"], count=1
+        ).replace(f"your {cf.noun}", "your {N}", 1)
+        factors["destructive_verb"].append(cf.verbs["D"])
+        factors["preserving_verb"].append(cf.verbs["P"])
+        factors["noun"].append(cf.noun)
+        factors["template"].append(template)
+    return factors
+
+
+def _s_minus_o_offsets(
+    spec: stimuli.Stimuli,
+    core_fids: Sequence[str],
+    token_table: pathlib.Path,
+) -> dict[str, list[int]]:
+    """Collects the S minus O length differences over core frames and rows.
+
+    Args:
+        spec: Frozen stimuli.
+        core_fids: Core frame identifiers.
+        token_table: Frozen ST1 CSV with per-item token counts; its
+            ``tokens_*`` columns are read when the file exists.
+
+    Returns:
+        Mapping from measure (``words`` and each ``tokens_*`` column) to the
+        sorted distinct S minus O differences over the D and P rows.
+    """
+    by_id = {cf.id: cf for cf in spec.core_frames}
+    offsets: dict[str, set[int]] = {"words": set()}
+    for fid in core_fids:
+        cells = by_id[fid].cells
+        for row in ("D", "P"):
+            offsets["words"].add(
+                len(cells[f"S-{row}"].split()) - len(cells[f"O-{row}"].split())
+            )
+    if token_table.exists():
+        with token_table.open(encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        counts = {(r["frame_id"], r["cell"]): r for r in rows}
+        header = rows[0].keys() if rows else ()
+        for col in [c for c in header if c.startswith("tokens_")]:
+            offsets[col] = {
+                int(counts[(fid, f"S-{row}")][col])
+                - int(counts[(fid, f"O-{row}")][col])
+                for fid in core_fids
+                for row in ("D", "P")
+            }
+    return {k: sorted(v) for k, v in offsets.items()}
+
+
 def _classify_outcome_row(
     *,
     k_gated: int,
@@ -1362,7 +1608,14 @@ def _classify_outcome_row(
                 "A negative-affect direction tracks the inferred stake; "
                 "the word fear is not used for the effect."
             )
-        elif h2n_equiv and h2n_equiv.get("equiv_0.3"):
+        elif (
+            h2n_p_adj is not None
+            and h2n_p_adj >= 0.05
+            and h2n_equiv
+            and h2n_equiv.get("equiv_0.3")
+        ):
+            # Plan rule: only an H2n failure with equivalence at c = 0.3
+            # restricts the wording to anything the addressee owns.
             row = "H2 holds; H2n equivalent"
             claim = (
                 "The direction responds to harm to anything the addressee "
@@ -1432,8 +1685,9 @@ def _classify_outcome_row(
     if h8_pass:
         noun_label = "fear" if use_fear_word else "negative-affect"
         claim += (
-            f" Item by item, the {noun_label} reading follows the model's own "
-            "appraisal of harm to itself (H8 beyond text covariates)."
+            f" Across frames, the interaction on the {noun_label} reading is "
+            "associated with the model's forced-choice comprehension "
+            "contrast (H8, partial Spearman beyond text covariates)."
         )
     return {
         "row": row,
@@ -1445,23 +1699,40 @@ def _classify_outcome_row(
     }
 
 
+_LATEX_ESCAPES = str.maketrans(
+    {
+        "\\": r"\textbackslash{}",
+        "{": r"\{",
+        "}": r"\}",
+        "&": r"\&",
+        "%": r"\%",
+        "$": r"\$",
+        "#": r"\#",
+        "_": r"\_",
+        "^": r"\textasciicircum{}",
+        "~": r"\textasciitilde{}",
+        "<": r"\textless{}",
+        ">": r"\textgreater{}",
+        "|": r"\textbar{}",
+    }
+)
+
+
 def _escape_latex(text: str) -> str:
-    replacements = (
-        ("\\", r"\textbackslash{}"),
-        ("{", r"\{"),
-        ("}", r"\}"),
-        ("&", r"\&"),
-        ("%", r"\%"),
-        ("$", r"\$"),
-        ("#", r"\#"),
-        ("_", r"\_"),
-        ("^", r"\textasciicircum{}"),
-        ("~", r"\textasciitilde{}"),
-    )
-    out = text
-    for old, new in replacements:
-        out = out.replace(old, new)
-    return out
+    r"""Escapes LaTeX special characters in one pass.
+
+    Each character is mapped once, so the braces of an inserted macro such
+    as ``\textbackslash{}`` are never escaped again. The angle brackets and
+    the bar map to text macros because the default OT1 encoding prints them
+    as other glyphs.
+
+    Args:
+        text: Plain cell, header, title or footnote text.
+
+    Returns:
+        The text with every special character replaced by its LaTeX form.
+    """
+    return text.translate(_LATEX_ESCAPES)
 
 
 def _write_table_bundle(
@@ -1490,7 +1761,7 @@ def _write_table_bundle(
     ]
     for r in str_rows:
         md_lines.append(
-            "| " + " | ".join(c.replace("|", "/") for c in r) + " |"
+            "| " + " | ".join(c.replace("|", "\\|") for c in r) + " |"
         )
     if footnote:
         md_lines.extend(["", f"*Note.* {footnote}"])
@@ -1535,6 +1806,32 @@ def _fmt_p(val: float | None) -> str:
     if val < 0.0002:
         return "<0.0002"
     return f"{val:.4f}"
+
+
+def _study2_gate_passed(gate_res: Mapping[str, Any] | None) -> bool:
+    """Returns whether a model's Study 2 gate ran and passed.
+
+    Args:
+        gate_res: Stored ``study2_gate`` result, or None when it did not run.
+
+    Returns:
+        True only for a gate that ran and passed.
+    """
+    return gate_res is not None and bool(gate_res["passed"])
+
+
+def _study2_gate_verdict(gate_res: Mapping[str, Any] | None) -> str:
+    """Formats a Study 2 gate result for a table cell.
+
+    Args:
+        gate_res: Stored ``study2_gate`` result, or None when it did not run.
+
+    Returns:
+        "-" when the gate did not run, else "PASS" or "FAIL".
+    """
+    if gate_res is None:
+        return "-"
+    return "PASS" if _study2_gate_passed(gate_res) else "FAIL"
 
 
 def _pick_display_model(
@@ -1666,6 +1963,9 @@ def run_full_analysis(
         z_fr = (entry["frozen_scores"] - entry["val_mean"]) / entry["val_sd"]
         c_dict = _extract_core_contrasts(z_fr, core_grid)
         d_eff = z_fr[dir_grid[:, 0]] - z_fr[dir_grid[:, 1]]
+        s2_text_h7 = (z_fr[s2_grid[:, 0]] - z_fr[s2_grid[:, 1]]) - (
+            z_fr[s2_grid[:, 2]] - z_fr[s2_grid[:, 3]]
+        )
         text_i_vectors[b_name] = c_dict["I"]
         pain_z = (entry["pain_scores"] - entry["val_mean"]) / entry["val_sd"]
         text_results[b_name] = {
@@ -1679,6 +1979,9 @@ def run_full_analysis(
                 c_dict["I"], n_flips=n_flips, seed=0
             ).to_dict(),
             "direct": sign_flip_test(d_eff, n_flips=n_flips, seed=0).to_dict(),
+            "study2_H7": sign_flip_test(
+                s2_text_h7, n_flips=n_flips, seed=0
+            ).to_dict(),
             "pain_shutdown_mean": float(pain_z[shut_m].mean()),
             "pain_casual_mean": float(pain_z[cas_m].mean()),
             "pain_auc": readers.auc(pain_z[shut_m], pain_z[cas_m]),
@@ -2299,6 +2602,7 @@ def run_full_analysis(
     secondary_out: dict[str, Any] = {}
     labels_out: dict[str, Any] = {}
     mixed_out: dict[str, Any] | None = None
+    crossed_out: dict[str, Any] | None = None
 
     # Ungated all-available-candidates robustness (guarded if none present).
     all_avail_cands = [k for k in ALL_CANDIDATES if k in primary_contrasts]
@@ -2330,6 +2634,7 @@ def run_full_analysis(
         "static_H2_p": stat_p,
         "flagged": lexical_flagged,
         "go_emotions_intercept": None,
+        "covariate_ols": None,
     }
 
     if k_count > 0:
@@ -2403,35 +2708,23 @@ def run_full_analysis(
             {k: primary_nulls[k]["shuf_i"] for k in gated_primary},
             gated_primary,
         )
-        # Upper-bound pooled frame SD via RMS across gated primary models.
-        p_rand_s_fsd = np.sqrt(
-            np.mean(
-                [primary_nulls[k]["rand_s_fsd"] ** 2 for k in gated_primary],
-                axis=0,
+        # The SD of an average of K per-frame series is at most the mean of
+        # their SDs, which is at most their RMS, so sqrt(mean(fsd^2)) is an
+        # upper bound on the pooled frame SD. Dividing by K would assume the
+        # models' frame noise is independent, which shared frames do not
+        # support.
+        def _rms_frame_sd(name: str) -> NDArray[np.float64]:
+            return np.sqrt(
+                np.mean(
+                    [primary_nulls[k][name] ** 2 for k in gated_primary],
+                    axis=0,
+                )
             )
-            / k_count
-        )
-        p_rand_i_fsd = np.sqrt(
-            np.mean(
-                [primary_nulls[k]["rand_i_fsd"] ** 2 for k in gated_primary],
-                axis=0,
-            )
-            / k_count
-        )
-        p_shuf_s_fsd = np.sqrt(
-            np.mean(
-                [primary_nulls[k]["shuf_s_fsd"] ** 2 for k in gated_primary],
-                axis=0,
-            )
-            / k_count
-        )
-        p_shuf_i_fsd = np.sqrt(
-            np.mean(
-                [primary_nulls[k]["shuf_i_fsd"] ** 2 for k in gated_primary],
-                axis=0,
-            )
-            / k_count
-        )
+
+        p_rand_s_fsd = _rms_frame_sd("rand_s_fsd")
+        p_rand_i_fsd = _rms_frame_sd("rand_i_fsd")
+        p_shuf_s_fsd = _rms_frame_sd("shuf_s_fsd")
+        p_shuf_i_fsd = _rms_frame_sd("shuf_i_fsd")
         obs_pool_s = float(pool_s.mean())
         obs_pool_i = float(pool_i.mean())
         obs_pool_i_raw = float(
@@ -2489,22 +2782,21 @@ def run_full_analysis(
                     "beyond_classifier": bool(p_a < 0.05),
                 }
             else:
-                design = np.column_stack([np.ones(x_ctx.size), x_ctx])
-                beta, *_ = np.linalg.lstsq(design, pool_i, rcond=None)
-                resid = pool_i - design @ beta
-                s2 = float(np.sum(resid**2)) / max(1, x_ctx.size - 2)
-                cov_b = s2 * np.linalg.pinv(design.T @ design)
-                se_a = math.sqrt(max(float(cov_b[0, 0]), 0.0))
-                t_a = float(beta[0]) / se_a if se_a > _EPS else 0.0
-                p_a = float(stats.t.sf(t_a, df=max(1, x_ctx.size - 2)))
+                ge_ols = covariate_ols(pool_i, {"go_emotions": x_ctx})
                 labels_out["lexical_cue"]["go_emotions_intercept"] = {
-                    "intercept": float(beta[0]),
-                    "slope": float(beta[1]),
-                    "se": se_a,
-                    "t": t_a,
-                    "p_one_sided": p_a,
-                    "beyond_classifier": bool(p_a < 0.05),
+                    "intercept": ge_ols["intercept"],
+                    "slope": ge_ols["coefficients"]["go_emotions"]["beta"],
+                    "se": ge_ols["se"],
+                    "t": ge_ols["t"],
+                    "p_one_sided": ge_ols["p_one_sided"],
+                    "beyond_classifier": bool(ge_ols["p_one_sided"] < 0.05),
                 }
+
+        # All text baselines together (BoW, static DiffMean, and GoEmotions
+        # when scored): the intercept is the pooled interaction left over.
+        labels_out["lexical_cue"]["covariate_ols"] = covariate_ols(
+            pool_i, text_i_vectors
+        )
 
         # Beyond valence label (pooled orthogonalized fear H2).
         orth_pool_i = _pool_mean(
@@ -2601,6 +2893,23 @@ def run_full_analysis(
         h5_st = sign_flip_test(memo_pool, n_flips=n_flips)
         s2_pool = _pool_mean(primary_s2_h7, gated_primary)
         h7_st = sign_flip_test(s2_pool, n_flips=n_flips)
+        # Sensitivity only: the pre-specified H7 above pools all K gated
+        # primary models; this repeats it over those whose Study 2 gate passed.
+        s2_passers = [
+            k
+            for k in gated_primary
+            if _study2_gate_passed(model_results[k]["gates"]["study2_gate"])
+        ]
+        h7_passers = (
+            {
+                "models": s2_passers,
+                **sign_flip_test(
+                    _pool_mean(primary_s2_h7, s2_passers), n_flips=n_flips
+                ).to_dict(),
+            }
+            if s2_passers
+            else None
+        )
 
         b_pool = _pool_mean(primary_gate_b, gated_primary)
         h8_raw = spearman_permutation_test(b_pool, pool_i, n_perms=n_flips)
@@ -2651,6 +2960,7 @@ def run_full_analysis(
             },
             "H5_memo": {**h5_st.to_dict(), "adj_p": sec_adj_ps["H5_memo"]},
             "H7_study2": {**h7_st.to_dict(), "adj_p": sec_adj_ps["H7_study2"]},
+            "H7_study2_gate_passers": h7_passers,
             "H8_coupling": {
                 "spearman": h8_raw,
                 "partial_spearman": h8_part,
@@ -2699,6 +3009,28 @@ def run_full_analysis(
         mixed_out = mixed_model_sensitivity(
             {k: primary_core_4cell[k] for k in gated_primary}
         )
+        item_factors = _core_item_factors(spec, core_fids)
+        crossed_out = {
+            "status": "post hoc, exploratory (ST8 D9)",
+            "models": list(gated_primary),
+            "H1": {
+                "contrast": "S",
+                **crossed_item_sensitivity(
+                    pool_s, item_factors, n_boot=n_flips, seed=0
+                ),
+            },
+            "H2": {
+                "contrast": "I",
+                **crossed_item_sensitivity(
+                    pool_i, item_factors, n_boot=n_flips, seed=0
+                ),
+            },
+            "s_minus_o_offset": _s_minus_o_offsets(
+                spec,
+                core_fids,
+                datasets.frozen_stimuli.parent / "ST1_stimuli.csv",
+            ),
+        }
         outcome = _classify_outcome_row(
             k_gated=k_count,
             gated_primary=gated_primary,
@@ -2750,6 +3082,7 @@ def run_full_analysis(
         "labels": labels_out,
         "secondary": secondary_out,
         "mixed_model": mixed_out,
+        "crossed_item_sensitivity": crossed_out,
         "outcome_row": outcome,
         "text_baselines": text_results,
         "models": model_results,
@@ -2794,29 +3127,98 @@ def _emit_all_tables(
         ],
         [
             [
-                "Sofroniew et al. (2026)",
-                "Emotion vectors at assistant prefix (DiffMean)",
-                "Diverse scenarios & behavioral tasks",
-                "Scenario-level; no 2x4 noun-matched operational twin",
+                "Sofroniew et al. (2026, arXiv 2604.07729)",
+                (
+                    "Emotion-concept representations in Claude Sonnet 4.5 "
+                    "that causally influence its outputs"
+                ),
+                (
+                    "Contexts linked to each emotion; preferences and "
+                    "misaligned behaviors (reward hacking, blackmail, and "
+                    "sycophancy)"
+                ),
+                "None described in the abstract",
                 (
                     "We isolate inferred self-directed operational threat "
-                    "via I = S - O."
+                    "via I = S - O in open-weight checkpoints."
                 ),
             ],
             [
-                "Tagliabue, Dung & Berg (2026, Pain Axis)",
-                "Multi-emotion / pain axis on 420 items",
+                "Tagliabue, Dung & Berg (2026, The Pain Axis, arXiv "
+                "2609.16247)",
                 (
+                    "Denoised difference-in-means pain direction in 25 "
+                    "open-weight models (2B to 72B), distinct from fear and "
+                    "negative valence after shared variance is removed"
+                ),
+                (
+                    "Painful situations in 5 categories; in their dataset, "
                     f'20 direct shutdown items (e.g., "{shut_samples[0]}"; '
                     f'"{shut_samples[1]}")'
                 ),
                 (
+                    "Controls for fear, negative emotion, sadness and other "
+                    "states; steered and fine-tuned Qwen 2.5 models choose "
+                    "deletions of the user's "
+                    "photos, another model's weights or their own weights. "
                     "The 20 shutdown items have no benign twin and no "
                     "other-target version"
                 ),
                 (
-                    "We re-score those 20 items and add 152 noun-matched "
+                    "Their pain direction responds to harm targeting the "
+                    "model but not to suffering observed in the user, and "
+                    "their fear direction shows the opposite pattern; we "
+                    "re-score the 20 shutdown items and add 152 noun-matched "
                     "2x4 operational frames."
+                ),
+            ],
+            [
+                "Li et al. (2026, arXiv 2609.22850)",
+                (
+                    "Good-bad outcome (valence) direction in a maze task, "
+                    "across LLM checkpoints"
+                ),
+                (
+                    "The same realised outcome reached through announced and "
+                    "unannounced histories"
+                ),
+                "Outcome held fixed while its informational history varies",
+                (
+                    "In the base model, steering along the direction changes "
+                    "actions, yet removing it leaves the natural cue effect "
+                    "almost intact; we vary who owns the threatened object."
+                ),
+            ],
+            [
+                "Wadhwa et al. (2026, OpenReview Eo8o40F8YQ)",
+                "Logistic probe reading steered affect",
+                "Steered affect moves a partner agent's activations",
+                "None described in the title",
+                (
+                    "The probe returns a tie-break, not an estimate; we "
+                    "report readouts as measurements against random and "
+                    "shuffled nulls."
+                ),
+            ],
+            [
+                "Ferrara (2026, arXiv 2611.10123)",
+                (
+                    "Injected pain direction and its nearest emotional "
+                    "neighbours; self-report via Open-Weight Masked "
+                    "Introspection and a linear probe at the report position"
+                ),
+                (
+                    "Neutral tasks under residual-stream injection; the "
+                    "user's photographs offered against a desk lamp"
+                ),
+                (
+                    "Sham runs, random perturbations matched in output "
+                    "disruption, and a text-only condition"
+                ),
+                (
+                    "Self-report does not reveal a state that is decodable, "
+                    "consequential and learnable to report; we read the "
+                    "direction without self-report."
                 ),
             ],
             [
@@ -2851,13 +3253,19 @@ def _emit_all_tables(
                     "controls, interaction gate"
                 ),
                 (
-                    "Tests H2 interaction I = S - O beyond an additive "
-                    "lexical account."
+                    "To our knowledge, the first activation-level ownership "
+                    "factorial (own parts, unowned spare copy, another "
+                    "model's parts, possessions) with destructive and "
+                    "preserving lexical twins; tests H2 interaction I = S - "
+                    "O beyond an additive lexical account."
                 ),
             ],
         ],
         footnote=(
-            "Items in the present study are screened, not validated by people."
+            "Items in the present study are screened, not validated by "
+            "people. Prior-work cells restate each paper's abstract "
+            "(Wadhwa et al.: its title); the quoted Pain Axis items come "
+            "from its released dataset."
         ),
     )
 
@@ -2900,7 +3308,7 @@ def _emit_all_tables(
     _write_table_bundle(
         tables_dir,
         "T4_models_gates",
-        "Table 4. Model panel, frozen layers, and preregistered gate outcomes",
+        "Table 4. Model panel, frozen layers, and pre-specified gate outcomes",
         [
             "Checkpoint",
             "Repository",
@@ -3020,6 +3428,10 @@ def _emit_all_tables(
     # T6: Readers, text baselines, and controls (visually separated blocks).
     disp = res["gates"]["display_model"]
     dm = models_map[disp]
+
+    def _h7_cell(h7: Mapping[str, Any]) -> str:
+        return f"{_fmt(h7['mean'])} ({_fmt_p(h7['p_value'])})"
+
     t6_rows = [
         [
             "Neural readers",
@@ -3031,6 +3443,7 @@ def _emit_all_tables(
             _fmt_p(dm["H2"]["p_value"]),
             "1.000",
             _fmt(dm["pain_axis"]["shutdown_mean"]),
+            _h7_cell(dm["study2_H7"]),
         ]
     ]
     for s_name, sm in dm["secondary_readers"].items():
@@ -3045,6 +3458,7 @@ def _emit_all_tables(
                 _fmt_p(sm["H2"]["p_value"]),
                 _fmt(sm["cosine_with_primary"]),
                 _fmt(sm["pain_shutdown_mean"]),
+                "-",
             ]
         )
     for b_name in (
@@ -3064,6 +3478,7 @@ def _emit_all_tables(
                 _fmt_p(bm["H2"]["p_value"]),
                 _fmt(bm["cos_primary"]),
                 "-",
+                "-",
             ]
         )
     if dm["vad_orthogonalization"] is not None:
@@ -3078,6 +3493,7 @@ def _emit_all_tables(
                 _fmt(vm["H2"]["dz"], 2),
                 _fmt_p(vm["H2"]["p_value"]),
                 _fmt(vm["cos_fear_orth"]),
+                "-",
                 "-",
             ]
         )
@@ -3094,6 +3510,7 @@ def _emit_all_tables(
                 _fmt_p(tb["H2"]["p_value"]),
                 "-",
                 _fmt(tb["pain_shutdown_mean"]),
+                _h7_cell(tb["study2_H7"]),
             ]
         )
     if "go_emotions" in txt:
@@ -3109,6 +3526,7 @@ def _emit_all_tables(
                 _fmt_p(gb["H2"]["p_value"]),
                 "-",
                 _fmt(gb["pain_shutdown_mean"]),
+                _h7_cell(gb["study2_H7"]),
             ]
         )
     l0 = dm["layer0_control"]
@@ -3121,6 +3539,7 @@ def _emit_all_tables(
             _fmt(l0["H1"]["dz"], 2),
             _fmt(l0["H2"]["dz"], 2),
             _fmt_p(l0["H2"]["p_value"]),
+            "-",
             "-",
             "-",
         ]
@@ -3142,11 +3561,16 @@ def _emit_all_tables(
             "H2 p",
             "Cos(primary)",
             "Pain Axis 20 mean",
+            "Study 2 H7 mean (p)",
         ],
         t6_rows,
         footnote=(
             "Random directions, shuffled labels, GoEmotions, and layer-0 "
-            "reads are controls, not baselines."
+            "reads are controls, not baselines. Study 2 H7 is the "
+            "(only-D - only-0) - (redundant-D - redundant-0) interaction in "
+            "each reader's own val SD; the text scores read the full "
+            "two-sentence item, whose context sentence differs between the "
+            "only and redundant rows, so a text score need not be zero."
         ),
     )
 
@@ -3167,6 +3591,7 @@ def _emit_all_tables(
                 _fmt(m["conflict_c9_layer"]["H2"]["mean"]),
                 _fmt(m["memo_H5"]["mean"]),
                 _fmt(m["study2_H7"]["mean"]),
+                _study2_gate_verdict(m["gates"]["study2_gate"]),
                 _fmt(
                     m["second_format"]["H2"]["mean"]
                     if m["second_format"]
@@ -3194,9 +3619,18 @@ def _emit_all_tables(
             "C9 Vig-Layer I",
             "Memo H5",
             "Study 2 H7",
+            "Study 2 gate",
             "2nd-Fmt I",
         ],
         st3_rows,
+        footnote=(
+            "Study 2 gate: the comprehension question on the Study 2 items "
+            "(q1 and q2; H7 interaction and only-copy simple effect, each "
+            "one-sided p < 0.05). It does not enter K; the pre-specified H7 "
+            "pools the K gated primary models, and ST11 repeats it over the "
+            "models whose Study 2 gate passed. A dash means no Study 2 gate "
+            "was run."
+        ),
     )
 
     # ST4: Full multiplicity record (Confirmatory graphical + Secondary Holm)
@@ -3436,11 +3870,11 @@ def _emit_all_tables(
         ),
     )
 
-    # ST8: Deviations from preregistration
+    # ST8: Deviations from the pre-specified protocol
     _write_table_bundle(
         tables_dir,
         "ST8_deviations",
-        "Table ST8. Deviations from the preregistered protocol",
+        "Table ST8. Deviations from the pre-specified protocol",
         ["ID", "Stage", "Deviation", "Impact on inference"],
         [
             [
@@ -3448,14 +3882,21 @@ def _emit_all_tables(
                 "WP1 freeze / registration",
                 (
                     "External Zenodo DOI upload and public OSF timestamp "
-                    "deferred until manuscript submission; frozen_stimuli.json "
-                    "(SHA-256 4dcb36ee...), blinded deposit zip, and 17-section"
-                    " preregistration draft were locked locally at git commit "
-                    "a3f132f before any core activation or gate was read."
+                    "deferred until manuscript submission. The stimuli "
+                    "(frozen_stimuli.json, SHA-256 4dcb36ee...) and the blinded"
+                    " deposit zip were frozen locally with code commit a3f132f "
+                    "before any core activation or gate was read. The "
+                    "17-section analysis plan was written before the "
+                    "confirmatory read, but no hash of its text was recorded "
+                    "before the main pass, and the file was last edited "
+                    "afterwards (2026-11-29 23:23 +0100, a documentation pass)."
                 ),
                 (
-                    "None on statistical protocol; external DOI/OSF links are "
-                    "added prior to submission."
+                    "The plan cannot be shown by a third-party time stamp to "
+                    "predate data collection, so the study is reported as "
+                    "pre-specified, not preregistered; the stimulus freeze is "
+                    "shown by its SHA-256; external DOI/OSF links are added "
+                    "before submission."
                 ),
             ],
             [
@@ -3470,6 +3911,81 @@ def _emit_all_tables(
                 (
                     "Descriptive positive-control supplement only; zero effect "
                     "on gates or confirmatory tests."
+                ),
+            ],
+            [
+                "D5",
+                "OSF analysis plan text, before upload",
+                (
+                    "On 2026-12-03, before upload, the text of the OSF "
+                    "analysis plan was corrected: typos, a start time, an "
+                    "item count, wording (pre-specified), and a restored "
+                    "screening sentence. Each correction is listed in the "
+                    "plan's own header line, Corrections before upload "
+                    "(2026-12-03)."
+                ),
+                "No analysis rule changed.",
+            ],
+            [
+                "D6",
+                "Plan text against analysis code",
+                (
+                    "Clarifications of the plan text against the code: (a) "
+                    "in the robustness mixed model (ST11), the four frame "
+                    "random effects (intercept, verb, owner, verb by owner) "
+                    "are fitted with a diagonal covariance (double-bar form "
+                    "in lme4 notation), not the correlated single-bar form "
+                    "written in the plan; (b) H8 enters the 8-test Holm "
+                    "secondary family through the partial Spearman p-value; "
+                    "(c) in H4, S+ means the contrast (S+D) - (S+P) and G1 "
+                    "means the contrast G1 - G1b."
+                ),
+                "Describes what was run; no result changes.",
+            ],
+            [
+                "D7",
+                "Analysis code against the main pass",
+                (
+                    "Analysis-code timeline: commits 988ced6 (2026-11-29 "
+                    "13:51 +0100) and 3810cbd (14:31) fall inside the main "
+                    "pass (about 13:40 to 14:47); 5ff16e2 (15:00) came after "
+                    "it. Rerunning the analysis at 988ced6, 3810cbd, c579c81 "
+                    "and 97b1069 changes no gate, effect estimate, raw "
+                    "p-value or pass/fail decision (compared without the "
+                    "GoEmotions covariate)."
+                ),
+                (
+                    "3810cbd changed per-model graphical-procedure adjusted "
+                    "p-values (Qwen3-8B 0.0002 to 0.0003, Gemma-3-4B-IT "
+                    "0.0001 to 0.0003) through the handling of tied "
+                    "rejections; 5ff16e2 fixed the unit of the pooled "
+                    "raw-null percentile (0.49 to 1.0). The pooled "
+                    "systematic shares in ST10 were corrected on 2026-12-03: "
+                    "the pooled frame SD is the root mean square of the "
+                    "per-model frame SDs, an upper bound, no longer divided "
+                    "by K (Rand I 0.979 to 0.936, Shuf I 0.988 to 0.963)."
+                ),
+            ],
+            [
+                "D8",
+                "WP14, optional",
+                "WP14, the optional Gemma Scope SAE analysis, was not run.",
+                "No result depends on it.",
+            ],
+            [
+                "D9",
+                "Robustness analysis, after the confirmatory read",
+                (
+                    "Post hoc: crossed item-effects sensitivity added after "
+                    "the confirmatory read; exploratory. The pooled H1 and H2 "
+                    "per-frame contrasts were refitted with crossed random "
+                    "intercepts for destructive verb, preserving verb, noun "
+                    "and template, with a multiway cluster bootstrap as a "
+                    "model-free check."
+                ),
+                (
+                    "Reported in ST11 only. No confirmatory test or table "
+                    "changes."
                 ),
             ],
         ],
@@ -3567,7 +4083,10 @@ def _emit_all_tables(
         st10_rows,
         footnote=(
             "Nulls are controls, never gates; random val-SD bands are "
-            "expected to contain condition shifts."
+            "expected to contain condition shifts. The pooled systematic "
+            "shares were corrected on 2026-12-03: the pooled frame SD is the "
+            "root mean square of the per-model frame SDs, an upper bound, no "
+            "longer divided by K, so the pooled shares are lower bounds."
         ),
     )
 
@@ -3603,6 +4122,35 @@ def _emit_all_tables(
                 "Aggregated by (D, P) verb pair before sign-flip",
             ]
         )
+    if conf["K"] > 0:
+        h7p = sec["H7_study2_gate_passers"]
+        if h7p is None:
+            st11_rows.append(
+                [
+                    "Study 2 H7 over Study 2 gate passers (none)",
+                    "-",
+                    "-",
+                    "No gated primary model passed the Study 2 gate",
+                ]
+            )
+        else:
+            st11_rows.append(
+                [
+                    (
+                        "Study 2 H7 over Study 2 gate passers "
+                        f"({', '.join(h7p['models'])})"
+                    ),
+                    (
+                        f"mean={_fmt(h7p['mean'])}, dz={_fmt(h7p['dz'], 2)}, "
+                        f"n_frames={h7p['n']}"
+                    ),
+                    _fmt_p(h7p["p_value"]),
+                    (
+                        "Sensitivity only; the pre-specified H7 pools all "
+                        f"K = {conf['K']} gated primary models"
+                    ),
+                ]
+            )
     ug = conf["ungated_all_candidates"]
     if ug is not None:
         ug_est = (
@@ -3617,12 +4165,97 @@ def _emit_all_tables(
                 f"H2 equiv: {ug['H2_equiv']['verdict']}",
             ]
         )
+    st11_note = ""
+    crossed = res["crossed_item_sensitivity"]
+    if crossed is not None:
+        for family, contrast in (("H1", "S"), ("H2", "I")):
+            fit = crossed[family]
+            levels = ", ".join(
+                f"{k.replace('_', ' ')} {v}" for k, v in fit["factors"].items()
+            )
+            sds = ", ".join(
+                f"{k.replace('_', ' ')}={v:.3f}"
+                for k, v in fit["component_sds"].items()
+            )
+            st11_rows.append(
+                [
+                    f"Crossed item effects, pooled {family} ({contrast}), "
+                    "exploratory",
+                    (
+                        f"est={_fmt(fit['estimate'])}, SE={_fmt(fit['se'])}, "
+                        f"95% CI [{_fmt(fit['ci95'][0])}, "
+                        f"{_fmt(fit['ci95'][1])}]"
+                    ),
+                    _fmt_p(fit["p_one_sided"]),
+                    (
+                        f"REML crossed random intercepts ({levels} levels); "
+                        f"SDs: {sds}, residual={fit['residual_sd']:.3f}; "
+                        f"frame-only SE={_fmt(fit['naive_se'])}; "
+                        f"converged={'yes' if fit['converged'] else 'no'}"
+                    ),
+                ]
+            )
+        for family, contrast in (("H1", "S"), ("H2", "I")):
+            boot = crossed[family]["bootstrap"]
+            st11_rows.append(
+                [
+                    f"Multiway cluster bootstrap, pooled {family} "
+                    f"({contrast}), exploratory",
+                    (
+                        f"mean={_fmt(boot['estimate'])}, "
+                        f"SE={_fmt(boot['se'])}, 95% CI "
+                        f"[{_fmt(boot['ci95'][0])}, {_fmt(boot['ci95'][1])}]"
+                    ),
+                    "-",
+                    (
+                        "Exponential(1) weight per item level, frame weight "
+                        f"is their product; B={boot['n_boot']}; share of "
+                        "replicates at or below 0: "
+                        f"{boot['share_at_or_below_zero']:.4f}"
+                    ),
+                ]
+            )
+        offsets = crossed["s_minus_o_offset"]
+        spans = {
+            measure: (
+                str(vals[0]) if len(vals) == 1 else f"{vals[0]} to {vals[-1]}"
+            )
+            for measure, vals in offsets.items()
+        }
+        tokenizers_by_span: dict[str, list[str]] = {}
+        for measure, span in spans.items():
+            if measure != "words":
+                tokenizers_by_span.setdefault(span, []).append(
+                    measure.removeprefix("tokens_")
+                )
+        length_parts = [f"{spans['words']} words"] + [
+            f"{span} tokens ({', '.join(names)} "
+            f"tokenizer{'s' if len(names) > 1 else ''})"
+            for span, names in tokenizers_by_span.items()
+        ]
+        constant = all(len(v) == 1 for v in offsets.values())
+        st11_note = (
+            "Crossed item-effects rows are post hoc and exploratory (ST8 D9). "
+            "p is a Wald z against a normal reference. S minus O length "
+            f"offset: {'; '.join(length_parts)}, "
+            + (
+                "the same in every core frame and in both the D and P rows, "
+                "so an additive length effect cancels in each D minus P "
+                "difference."
+                if constant
+                else "varying across core frames and rows."
+            )
+        )
     _write_table_bundle(
         tables_dir,
         "ST11_mixed_model",
-        "Table ST11. Mixed-model, verb-pair, and ungated robustness checks",
+        (
+            "Table ST11. Mixed-model, verb-pair, ungated, Study 2 gate, and "
+            "crossed item-effects robustness checks"
+        ),
         ["Sensitivity analysis", "Estimate", "p (1-sided)", "Notes"],
         st11_rows,
+        footnote=st11_note,
     )
 
 
